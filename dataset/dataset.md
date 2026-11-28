@@ -1,4 +1,4 @@
-<!--2026-11-28 07:00:04-->
+<!--2026-11-28 19:44:55-->
 # Path: hyperlane/CLAUDE.md
 # CLAUDE.md
 See [AGENTS.md](AGENTS.md) for workspace architecture, public API and security invariants, Rust coding standards, and verification commands.
