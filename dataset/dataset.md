@@ -1,4 +1,4 @@
-<!--2026-11-29 06:28:26-->
+<!--2026-11-29 20:10:13-->
 # Path: hyperlane/CLAUDE.md
 # CLAUDE.md
 See [README.md](README.md) for workspace overview, crate architecture, quick start, and local verification commands.
@@ -19965,6 +19965,57 @@ async fn websocket_rejects_half_closed_partial_frame_without_hanging() {
             .is_err()
     );
 }
+#[tokio::test]
+async fn websocket_keeps_parser_state_unallocated_when_idle_and_replies_to_ping() {
+    let (mut client, server): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut stream: Stream = Stream::from_transport(
+        TestTransport::new(server),
+        RequestConfig::low_security(),
+        false,
+    );
+    let mut idle_read: Pin<Box<dyn Future<Output = Result<Vec<u8>, RequestError>> + '_>> =
+        Box::pin(stream.try_get_websocket_request());
+    assert!(
+        poll_fn(|cx: &mut Context<'_>| Poll::Ready(idle_read.as_mut().poll(cx).is_pending())).await
+    );
+    drop(idle_read);
+    assert!(!stream.has_websocket_state());
+    let mut wire: Vec<u8> = vec![0x89, 0x04, b'p', b'i', b'n', b'g'];
+    wire.extend(WebSocketFrame::create_frame_list(b"hello").concat());
+    client.write_all(&wire).await.unwrap();
+    let msg: Vec<u8> = timeout(Duration::from_secs(1), stream.try_get_websocket_request())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg, b"hello");
+    assert!(!stream.has_websocket_state());
+    let mut pong: [u8; 6] = [0u8; 6];
+    let n: usize = timeout(Duration::from_secs(1), client.read_exact(&mut pong))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 6);
+    assert_eq!(pong, [0x8A, 0x04, b'p', b'i', b'n', b'g']);
+}
+#[tokio::test]
+async fn websocket_short_read_timeout_emits_ping_then_times_out() {
+    let (mut client, server): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut cfg: RequestConfig = RequestConfig::default();
+    cfg.set_read_timeout_ms(60);
+    let mut stream: Stream = Stream::from_transport(TestTransport::new(server), cfg, false);
+    let read_res: Result<Vec<u8>, RequestError> =
+        timeout(Duration::from_secs(1), stream.try_get_websocket_request())
+            .await
+            .unwrap();
+    assert!(matches!(read_res, Err(RequestError::ReadTimeout(_))));
+    let mut ping: [u8; 2] = [0u8; 2];
+    let n: usize = timeout(Duration::from_secs(1), client.read_exact(&mut ping))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(ping, PING_FRAME);
+}
 ```
 # Path: hyperlane/type/tests/status/mod.rs
 ```rust
@@ -22102,8 +22153,8 @@ use std::{
     str::{FromStr, Split, from_utf8, from_utf8_unchecked},
     string::FromUtf8Error,
     sync::{
-        Arc,
-        atomic::{self, AtomicBool, AtomicUsize},
+        self, Arc, OnceLock,
+        atomic::{self, AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     thread_local,
@@ -22121,16 +22172,22 @@ use {
             ReadBuf,
         },
         net::TcpStream,
-        runtime::Handle,
+        runtime::{Handle, Id},
+        select, spawn,
         sync::{
-            Mutex, Notify, RwLock,
+            Mutex, Notify, RwLock, RwLockReadGuard, RwLockWriteGuard,
             mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+            watch::{self, Receiver, Sender},
         },
-        task::{JoinError, LocalSet, spawn_blocking, spawn_local},
-        time::{Instant, Sleep, error::Elapsed, sleep_until, timeout},
+        task::{JoinError, JoinHandle, LocalSet, spawn_blocking, spawn_local},
+        time::{
+            Instant, Interval, MissedTickBehavior, Sleep, error::Elapsed, interval, sleep_until,
+        },
     },
     url::{ParseError, Url},
 };
+#[cfg(test)]
+use tokio::time::timeout;
 ```
 # Path: hyperlane/type/src/methods/impl.rs
 ```rust
@@ -23351,7 +23408,19 @@ pub struct PanicData {
 # Path: hyperlane/type/src/response/type.rs
 ```rust
 use super::*;
-pub type ResponseHeaders = HashMapXxHash3_64<String, VecDeque<String>>;
+pub type ResponseBody = Vec<u8>;
+pub type ResponseBodyString = String;
+pub type ResponseHeadersKey = String;
+pub type ResponseHeadersValueItem = String;
+pub type ResponseHeadersValue = VecDeque<ResponseHeadersValueItem>;
+pub type ResponseHeaders = HashMapXxHash3_64<ResponseHeadersKey, ResponseHeadersValue>;
+pub type ResponseVersion = HttpVersion;
+pub type ResponseStatusCode = usize;
+pub type ResponseReasonPhrase = String;
+pub type ResponseData = Vec<u8>;
+pub type ResponseDataString = String;
+pub type RwLockReadGuardResponse<'a> = RwLockReadGuard<'a, Response>;
+pub type RwLockWriteGuardResponse<'a> = RwLockWriteGuard<'a, Response>;
 ```
 # Path: hyperlane/type/src/response/impl.rs
 ```rust
@@ -24064,14 +24133,14 @@ use super::*;
 use super::*;
 #[derive(Clone, Data, Debug, Deserialize, DisplayDebug, Eq, PartialEq, Serialize)]
 pub struct Response {
-    pub(crate) version: HttpVersion,
+    pub(crate) version: ResponseVersion,
     #[get(type(copy))]
-    pub(crate) status_code: usize,
+    pub(crate) status_code: ResponseStatusCode,
     #[set(skip)]
-    pub(crate) reason_phrase: String,
+    pub(crate) reason_phrase: ResponseReasonPhrase,
     pub(crate) headers: ResponseHeaders,
     #[set(skip)]
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: ResponseBody,
 }
 ```
 # Path: hyperlane/type/src/response/fn.rs
@@ -24670,6 +24739,11 @@ pub fn arc_mutex<T>(data: T) -> Arc<Mutex<T>> {
     Arc::new(Mutex::new(data))
 }
 ```
+# Path: hyperlane/type/src/stream/type.rs
+```rust
+use super::*;
+pub(crate) type WsHeartbeatRegistry = sync::Mutex<HashMap<(Id, u64), Arc<WsHeartbeatWheel>>>;
+```
 # Path: hyperlane/type/src/stream/impl.rs
 ```rust
 use super::*;
@@ -24792,6 +24866,39 @@ impl AsyncBufRead for PooledReader<'_> {
         this.set_start(new_start);
     }
 }
+impl WsHeartbeatWheel {
+    pub(crate) fn new(bucket_count: usize) -> Self {
+        let mut buckets: Vec<Sender<u64>> = Vec::with_capacity(bucket_count);
+        for _ in 0..bucket_count {
+            let (tx, _): (Sender<u64>, Receiver<u64>) = watch::channel(0u64);
+            buckets.push(tx);
+        }
+        Self {
+            buckets: buckets.into_boxed_slice(),
+            phase: AtomicUsize::new(0),
+            alive: AtomicBool::new(true),
+        }
+    }
+    #[inline]
+    pub(crate) fn subscribe_staggered(&self) -> Receiver<u64> {
+        let Self { buckets, phase, .. } = self;
+        let len: usize = buckets.len();
+        let cur: usize = phase.load(Ordering::Acquire);
+        let bucket_idx: usize = (cur.wrapping_add(len - 1)) % len;
+        let mut rx: Receiver<u64> = buckets[bucket_idx].subscribe();
+        let _: u64 = *rx.borrow_and_update();
+        rx
+    }
+    #[inline]
+    pub(crate) fn total_receivers(&self) -> usize {
+        let Self { buckets, .. } = self;
+        let mut total: usize = 0;
+        for bucket in buckets.iter() {
+            total += bucket.receiver_count();
+        }
+        total
+    }
+}
 impl Default for WebSocketReadState {
     #[inline(always)]
     fn default() -> Self {
@@ -24800,7 +24907,6 @@ impl Default for WebSocketReadState {
             cursor: 0,
             full_frame: Vec::new(),
             fragment_opcode: None,
-            is_client_response: true,
         }
     }
 }
@@ -24813,13 +24919,14 @@ impl Stream {
             stream: Box::new(transport),
             request_config,
             closed,
+            ws_client_response: true,
             leftover: Vec::new(),
             leftover_start: 0,
             leftover_end: 0,
             line_buffer: String::new(),
             header_line_buffer: String::new(),
             websocket_state: None,
-            read_timer: None,
+            read_timer: StreamTimer::None,
         }
     }
     pub fn new(stream: TcpStream, request_config: RequestConfig, closed: bool) -> Self {
@@ -25107,14 +25214,20 @@ impl Stream {
         let duration: Duration = Duration::from_millis(timeout_ms);
         let mut timer_slot: Option<Pin<Box<Sleep>>> = {
             let Stream { read_timer, .. } = self;
-            read_timer.take()
+            match mem::replace(read_timer, StreamTimer::None) {
+                StreamTimer::Sleep(sleep) => Some(sleep),
+                StreamTimer::None | StreamTimer::WsHeartbeat { .. } => None,
+            }
         };
         let outcome: Option<Result<(), RequestError>> = {
             let mut reading: Pin<&mut _> = pin!(self.fill_http_from_stream(request));
             poll_with_timeout(reading.as_mut(), &mut timer_slot, duration).await
         };
         let Stream { read_timer, .. } = self;
-        *read_timer = timer_slot;
+        *read_timer = match timer_slot {
+            Some(sleep) => StreamTimer::Sleep(sleep),
+            None => StreamTimer::None,
+        };
         match outcome {
             Some(result) => result,
             None => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
@@ -25125,58 +25238,89 @@ impl Stream {
         self.try_fill_http_request(&mut request).await?;
         Ok(request)
     }
+    #[cold]
+    async fn send_ws_pong(&mut self, payload: &[u8]) -> Result<(), RequestError> {
+        let len: usize = payload.len();
+        let mut pong: [u8; WS_PONG_STACK_CAP] = [0u8; WS_PONG_STACK_CAP];
+        pong[0] = WS_PONG_FIRST_BYTE;
+        pong[1] = len as u8;
+        pong[2..2 + len].copy_from_slice(payload);
+        self.try_send(&pong[..2 + len]).await?;
+        self.try_flush().await?;
+        Ok(())
+    }
     pub async fn try_get_websocket_request(&mut self) -> Result<Vec<u8>, RequestError> {
         if self.get_closed() {
             return self.reset_websocket_state_on_error(Err(RequestError::ServerClosedConnection(
                 HttpStatus::BadRequest,
             )));
         }
-        let config: RequestConfig = *self.get_request_config();
-        let read_timeout_ms: u64 = config.get_read_timeout_ms();
-        if self.get_mut_websocket_state().is_none() {
-            let mut buffer: Vec<u8> = mem::take(self.get_mut_leftover());
-            buffer.truncate(self.get_leftover_end());
-            buffer.drain(..self.get_leftover_start());
+        if self.get_line_buffer().capacity() > 0 {
+            self.set_line_buffer(String::new());
+        }
+        if self.get_header_line_buffer().capacity() > 0 {
+            self.set_header_line_buffer(String::new());
+        }
+        let leftover_start: usize = self.get_leftover_start();
+        let leftover_end: usize = self.get_leftover_end();
+        if leftover_start < leftover_end {
+            let leftover: Vec<u8> = mem::take(self.get_mut_leftover());
             self.set_leftover_start(0);
             self.set_leftover_end(0);
+            let unread: Vec<u8> = leftover[leftover_start..leftover_end].to_vec();
+            return_read_buffer(leftover);
             self.set_websocket_state(Some(Box::new(WebSocketReadState {
-                buffer,
+                buffer: unread,
                 ..WebSocketReadState::default()
             })));
+        } else if !self.get_leftover().is_empty() {
+            let leftover: Vec<u8> = mem::take(self.get_mut_leftover());
+            self.set_leftover_start(0);
+            self.set_leftover_end(0);
+            return_read_buffer(leftover);
         }
-        let duration_opt: Option<Duration> =
+        let read_timeout_ms: u64 = self.get_request_config().get_read_timeout_ms();
+        let adjusted_timeout_opt: Option<u64> =
             if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
                 None
             } else {
-                let adjusted_timeout_ms: u64 = (read_timeout_ms >> 1) + (read_timeout_ms & 1);
-                Some(Duration::from_millis(adjusted_timeout_ms))
+                Some((read_timeout_ms >> 1) + (read_timeout_ms & 1))
             };
         loop {
-            let parsed: Result<WebSocketParseStep, RequestError> =
-                self.try_parse_websocket_request();
-            match self.reset_websocket_state_on_error(parsed)? {
+            if self.try_get_websocket_state().is_some() {
+                let parsed: Result<WebSocketParseStep, RequestError> =
+                    self.try_parse_websocket_request();
+                match self.reset_websocket_state_on_error(parsed)? {
+                    WebSocketParseStep::Message(body) => return Ok(body),
+                    WebSocketParseStep::Ping(payload) => {
+                        let send_res: Result<(), RequestError> =
+                            Box::pin(self.send_ws_pong(&payload)).await;
+                        self.reset_websocket_state_on_error(send_res)?;
+                        continue;
+                    }
+                    WebSocketParseStep::NeedMore => {}
+                    WebSocketParseStep::Eof => {
+                        return self.reset_websocket_state_on_error(Err(
+                            RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
+                        ));
+                    }
+                }
+            }
+            let step: Result<WebSocketParseStep, RequestError> =
+                self.read_next_websocket_step(adjusted_timeout_opt).await;
+            match self.reset_websocket_state_on_error(step)? {
                 WebSocketParseStep::Message(body) => return Ok(body),
                 WebSocketParseStep::Ping(payload) => {
-                    let mut pong: Vec<u8> = Vec::with_capacity(2 + payload.len());
-                    pong.push(0x8A);
-                    pong.push(payload.len() as u8);
-                    pong.extend_from_slice(&payload);
-                    let send_result: Result<(), RequestError> =
-                        self.try_send(&pong).await.map_err(Into::into);
-                    self.reset_websocket_state_on_error(send_result)?;
-                    let flush_result: Result<(), RequestError> =
-                        self.try_flush().await.map_err(Into::into);
-                    self.reset_websocket_state_on_error(flush_result)?;
-                    continue;
+                    let send_res: Result<(), RequestError> =
+                        Box::pin(self.send_ws_pong(&payload)).await;
+                    self.reset_websocket_state_on_error(send_res)?;
                 }
                 WebSocketParseStep::NeedMore => {}
-            }
-            let read: Result<Option<usize>, RequestError> =
-                self.get_websocket_from_stream(duration_opt).await;
-            if matches!(self.reset_websocket_state_on_error(read)?, Some(0)) {
-                return self.reset_websocket_state_on_error(Err(
-                    RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
-                ));
+                WebSocketParseStep::Eof => {
+                    return self.reset_websocket_state_on_error(Err(
+                        RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
+                    ));
+                }
             }
         }
     }
@@ -25186,213 +25330,175 @@ impl Stream {
         result: Result<T, RequestError>,
     ) -> Result<T, RequestError> {
         if result.is_err() {
-            drop(self.get_mut_websocket_state().take());
+            let Stream {
+                websocket_state,
+                ws_client_response,
+                ..
+            } = self;
+            drop(websocket_state.take());
+            *ws_client_response = true;
         }
         result
     }
     fn try_parse_websocket_request(&mut self) -> Result<WebSocketParseStep, RequestError> {
         let max_body_size: usize = self.get_request_config().get_max_body_size();
-        let state: &mut WebSocketReadState = self.get_mut_websocket_state().as_deref_mut().ok_or(
-            RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
-        )?;
-        let WebSocketReadState {
-            buffer,
-            cursor,
-            full_frame,
-            fragment_opcode,
-            is_client_response,
-        }: &mut WebSocketReadState = state;
-        while let Some((frame, consumed)) =
-            WebSocketFrame::decode_ws_frame_checked(&buffer[*cursor..], max_body_size)?
-        {
-            *is_client_response = true;
-            *cursor += consumed;
-            if *cursor >= buffer.len() {
-                *cursor = 0;
-                let mut recycled: Vec<u8> = mem::take(buffer);
-                recycled.resize(recycled.capacity().min(MAX_POOLED_READ_BUFFER_SIZE), 0);
-                return_read_buffer(recycled);
-            } else if *cursor >= MAX_POOLED_READ_BUFFER_SIZE {
-                buffer.drain(..*cursor);
-                *cursor = 0;
-            }
-            match frame.get_opcode() {
-                WebSocketOpcode::Close => {
-                    let payload: &[u8] = frame.get_payload_data();
-                    if payload.len() == 1 {
-                        return Err(RequestError::WebSocketInvalidCloseCode(
-                            HttpStatus::BadRequest,
-                        ));
-                    }
-                    if payload.len() >= 2 {
-                        let code: u16 = u16::from_be_bytes([payload[0], payload[1]]);
-                        let is_std_close: bool =
-                            (1000..=1003).contains(&code) || (1007..=1011).contains(&code);
-                        let valid_code: bool = is_std_close || (3000..=4999).contains(&code);
-                        if !valid_code {
-                            return Err(RequestError::WebSocketInvalidCloseCode(
-                                HttpStatus::BadRequest,
-                            ));
+        let Stream {
+            websocket_state,
+            ws_client_response,
+            ..
+        } = self;
+        loop {
+            let next_frame: Option<WebSocketFrame> = {
+                let Some(state) = websocket_state.as_deref_mut() else {
+                    return Ok(WebSocketParseStep::NeedMore);
+                };
+                let WebSocketReadState { buffer, cursor, .. }: &mut WebSocketReadState = state;
+                match WebSocketFrame::decode_ws_frame_checked(&buffer[*cursor..], max_body_size)? {
+                    Some((frame, consumed)) => {
+                        *ws_client_response = true;
+                        *cursor += consumed;
+                        if *cursor >= buffer.len() {
+                            *cursor = 0;
+                            *buffer = Vec::new();
+                        } else if *cursor >= MAX_POOLED_READ_BUFFER_SIZE {
+                            buffer.drain(..*cursor);
+                            *cursor = 0;
                         }
-                        if from_utf8(&payload[2..]).is_err() {
-                            return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
-                        }
+                        Some(frame)
                     }
-                    return Err(RequestError::ClientClosedConnection(HttpStatus::BadRequest));
-                }
-                WebSocketOpcode::Ping => {
-                    let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
-                    return Ok(WebSocketParseStep::Ping(payload_data));
-                }
-                WebSocketOpcode::Pong => continue,
-                WebSocketOpcode::Text | WebSocketOpcode::Binary => {
-                    if fragment_opcode.is_some() {
-                        return Err(RequestError::WebSocketPayloadCorrupted(
-                            HttpStatus::BadRequest,
-                        ));
-                    }
-                    let is_text: bool = frame.is_text_opcode();
-                    if frame.get_fin() {
-                        let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
-                        if is_text && from_utf8(&payload_data).is_err() {
-                            return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
-                        }
-                        return Ok(WebSocketParseStep::Message(payload_data));
-                    }
-                    let opcode: WebSocketOpcode = *frame.get_opcode();
-                    let payload: &[u8] = frame.get_payload_data();
-                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                        && payload.len() > max_body_size
-                    {
-                        return Err(RequestError::WebSocketFrameTooLarge(
-                            HttpStatus::PayloadTooLarge,
-                        ));
-                    }
-                    full_frame.clear();
-                    full_frame.extend_from_slice(payload);
-                    *fragment_opcode = Some(opcode);
-                }
-                WebSocketOpcode::Continuation => {
-                    let Some(active_opcode) = fragment_opcode.as_ref() else {
-                        return Err(RequestError::WebSocketPayloadCorrupted(
-                            HttpStatus::BadRequest,
-                        ));
-                    };
-                    let is_text: bool = active_opcode.is_text();
-                    let payload: &[u8] = frame.get_payload_data();
-                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                        && payload.len() > max_body_size.saturating_sub(full_frame.len())
-                    {
-                        return Err(RequestError::WebSocketFrameTooLarge(
-                            HttpStatus::PayloadTooLarge,
-                        ));
-                    }
-                    full_frame.extend_from_slice(payload);
-                    if frame.get_fin() {
-                        *fragment_opcode = None;
-                        let body: Vec<u8> = mem::take(full_frame);
-                        if is_text && from_utf8(&body).is_err() {
-                            return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
-                        }
-                        return Ok(WebSocketParseStep::Message(body));
-                    }
-                }
-                WebSocketOpcode::Reserved(_) => {
-                    return Err(RequestError::WebSocketOpcodeUnsupported(
-                        HttpStatus::NotImplemented,
-                    ));
-                }
-            }
-        }
-        Ok(WebSocketParseStep::NeedMore)
-    }
-    fn poll_websocket_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let capacity: usize = self.get_request_config().get_buffer_size();
-        let max_body_size: usize = self.get_request_config().get_max_body_size();
-        if let Some(state) = self.try_get_websocket_state().as_deref() {
-            let unread: usize = state.get_buffer().len().saturating_sub(state.get_cursor());
-            if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                && unread > max_body_size.saturating_add(14)
-            {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    WEBSOCKET_FRAME_TOO_LARGE_ERROR,
-                )));
-            }
-        }
-        let mut temporary: Vec<u8> = take_read_buffer(capacity);
-        let mut read_buffer: ReadBuf<'_> = ReadBuf::new(&mut temporary[..capacity]);
-        match Pin::new(&mut **self.get_mut_stream()).poll_read(cx, &mut read_buffer) {
-            Poll::Ready(Ok(())) => {
-                let len: usize = read_buffer.filled().len();
-                temporary.truncate(len);
-                let state: &mut WebSocketReadState =
-                    match self.get_mut_websocket_state().as_deref_mut() {
-                        Some(state) => state,
-                        None => {
-                            return_read_buffer(temporary);
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                WEBSOCKET_STATE_ERROR,
-                            )));
-                        }
-                    };
-                let cursor: usize = state.get_cursor();
-                if cursor >= state.get_buffer().len() {
-                    state.set_cursor(0);
-                    state.get_mut_buffer().clear();
-                } else if cursor > 0 {
-                    state.get_mut_buffer().drain(..cursor);
-                    state.set_cursor(0);
-                }
-                if state.get_buffer().is_empty() {
-                    mem::swap(state.get_mut_buffer(), &mut temporary);
-                } else {
-                    state.get_mut_buffer().extend_from_slice(&temporary);
-                }
-                return_read_buffer(temporary);
-                Poll::Ready(Ok(len))
-            }
-            Poll::Ready(Err(error)) => {
-                return_read_buffer(temporary);
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => {
-                return_read_buffer(temporary);
-                Poll::Pending
-            }
-        }
-    }
-    pub(crate) async fn get_websocket_from_stream(
-        &mut self,
-        duration_opt: Option<Duration>,
-    ) -> Result<Option<usize>, RequestError> {
-        if let Some(duration) = duration_opt {
-            return match timeout(
-                duration,
-                future::poll_fn(|cx: &mut Context<'_>| self.poll_websocket_read(cx)),
-            )
-            .await
-            {
-                Ok(result) => result.map(Some).map_err(Into::into),
-                Err(error) => {
-                    let state: &mut WebSocketReadState =
-                        self.get_mut_websocket_state().as_deref_mut().ok_or(
-                            RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
-                        )?;
-                    if !state.get_is_client_response() {
-                        return Err(error.into());
-                    }
-                    state.set_is_client_response(false);
-                    self.try_send(&PING_FRAME).await?;
-                    Ok(None)
+                    None => None,
                 }
             };
+            let Some(frame) = next_frame else {
+                release_empty_ws_state(websocket_state);
+                return Ok(WebSocketParseStep::NeedMore);
+            };
+            if let Some(step) = process_ws_frame(frame, max_body_size, websocket_state)? {
+                release_empty_ws_state(websocket_state);
+                return Ok(step);
+            }
         }
-        future::poll_fn(|cx: &mut Context<'_>| self.poll_websocket_read(cx))
-            .await
-            .map(Some)
-            .map_err(Into::into)
+    }
+    #[cold]
+    async fn read_ws_step_short_timeout(
+        &mut self,
+        duration: Duration,
+    ) -> Result<WebSocketParseStep, RequestError> {
+        let mut timer_slot: Option<Pin<Box<Sleep>>> = {
+            let Stream { read_timer, .. } = self;
+            match mem::replace(read_timer, StreamTimer::None) {
+                StreamTimer::Sleep(sleep) => Some(sleep),
+                StreamTimer::None | StreamTimer::WsHeartbeat { .. } => None,
+            }
+        };
+        let outcome: Option<Result<WebSocketParseStep, RequestError>> = {
+            let Stream {
+                stream,
+                request_config,
+                websocket_state,
+                ws_client_response,
+                ..
+            } = self;
+            let mut reading: Pin<&mut _> = pin!(future::poll_fn(|cx: &mut Context<'_>| {
+                poll_websocket_transport_step(
+                    stream,
+                    request_config,
+                    websocket_state,
+                    ws_client_response,
+                    cx,
+                )
+            }));
+            poll_with_timeout(reading.as_mut(), &mut timer_slot, duration).await
+        };
+        let Stream { read_timer, .. } = self;
+        *read_timer = match timer_slot {
+            Some(sleep) => StreamTimer::Sleep(sleep),
+            None => StreamTimer::None,
+        };
+        match outcome {
+            Some(result) => result,
+            None => self.handle_ws_heartbeat_tick().await,
+        }
+    }
+    #[cold]
+    async fn handle_ws_heartbeat_tick(&mut self) -> Result<WebSocketParseStep, RequestError> {
+        let Stream {
+            ws_client_response, ..
+        } = self;
+        if !*ws_client_response {
+            return Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout));
+        }
+        *ws_client_response = false;
+        self.try_send(&PING_FRAME).await?;
+        Ok(WebSocketParseStep::NeedMore)
+    }
+    async fn read_next_websocket_step(
+        &mut self,
+        adjusted_timeout_opt: Option<u64>,
+    ) -> Result<WebSocketParseStep, RequestError> {
+        if let Some(timeout_ms) = adjusted_timeout_opt
+            && timeout_ms < WS_HEARTBEAT_MIN_WHEEL_MS
+        {
+            return Box::pin(self.read_ws_step_short_timeout(Duration::from_millis(timeout_ms)))
+                .await;
+        }
+        let timed_out: bool = {
+            let Stream {
+                stream,
+                request_config,
+                websocket_state,
+                ws_client_response,
+                read_timer,
+                ..
+            } = self;
+            let hb_rx: Option<&mut Receiver<u64>> = match adjusted_timeout_opt {
+                None => {
+                    if !matches!(read_timer, StreamTimer::None) {
+                        *read_timer = StreamTimer::None;
+                    }
+                    None
+                }
+                Some(timeout_ms) => {
+                    let needs_subscribe: bool = !matches!(
+                        read_timer,
+                        StreamTimer::WsHeartbeat { interval_ms, .. } if *interval_ms == timeout_ms
+                    );
+                    if needs_subscribe {
+                        *read_timer = StreamTimer::WsHeartbeat {
+                            rx: subscribe_ws_heartbeat(timeout_ms),
+                            interval_ms: timeout_ms,
+                        };
+                    }
+                    match read_timer {
+                        StreamTimer::WsHeartbeat { rx, .. } => Some(rx),
+                        StreamTimer::None | StreamTimer::Sleep(_) => None,
+                    }
+                }
+            };
+            let mut reading: Pin<&mut _> = pin!(future::poll_fn(|cx: &mut Context<'_>| {
+                poll_websocket_transport_step(
+                    stream,
+                    request_config,
+                    websocket_state,
+                    ws_client_response,
+                    cx,
+                )
+            }));
+            match hb_rx {
+                None => return reading.await,
+                Some(rx) => {
+                    select! {
+                        biased;
+                        step = reading.as_mut() => return step,
+                        tick = rx.changed() => tick.is_ok(),
+                    }
+                }
+            }
+        };
+        if timed_out {
+            return Box::pin(self.handle_ws_heartbeat_tick()).await;
+        }
+        Ok(WebSocketParseStep::NeedMore)
     }
     pub async fn try_send<D>(&mut self, data: D) -> Result<(), ResponseError>
     where
@@ -25439,6 +25545,10 @@ impl Stream {
     pub async fn flush(&mut self) {
         self.try_flush().await.unwrap();
     }
+    #[cfg(test)]
+    pub(crate) fn has_websocket_state(&self) -> bool {
+        self.websocket_state.is_some()
+    }
 }
 ```
 # Path: hyperlane/type/src/stream/enum.rs
@@ -25446,8 +25556,18 @@ impl Stream {
 use super::*;
 pub(crate) enum WebSocketParseStep {
     NeedMore,
+    Eof,
     Message(Vec<u8>),
     Ping(Vec<u8>),
+}
+#[derive(Debug)]
+pub(super) enum StreamTimer {
+    None,
+    Sleep(Pin<Box<Sleep>>),
+    WsHeartbeat {
+        rx: Receiver<u64>,
+        interval_ms: u64,
+    },
 }
 pub(super) enum FastHttpRead {
     Complete,
@@ -25459,6 +25579,7 @@ pub(super) enum FastHttpRead {
 # Path: hyperlane/type/src/stream/static.rs
 ```rust
 use super::*;
+pub(crate) static WS_HEARTBEAT_WHEELS: OnceLock<WsHeartbeatRegistry> = OnceLock::new();
 thread_local! {
     pub(crate) static READ_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     pub(crate) static HEADER_ENTRY_POOL: RefCell<Vec<(String, VecDeque<String>)>> =
@@ -25477,6 +25598,19 @@ pub(crate) const MAX_POOLED_HEADER_ENTRIES: usize = B_128;
 pub(crate) const MAX_POOLED_HEADER_STRING_CAPACITY: usize = 4 * 1024;
 pub(crate) const MAX_POOLED_HEADER_VALUE_CAPACITY: usize = B_4;
 pub(crate) const STACK_READ_BUF_SIZE: usize = DEFAULT_BUFFER_SIZE;
+pub(crate) const WS_HEARTBEAT_BUCKETS: usize = 16;
+pub(crate) const WS_HEARTBEAT_MIN_WHEEL_MS: u64 = 1_000;
+pub(crate) const WS_MICROS_PER_MS: u64 = 1_000;
+pub(crate) const WS_HEARTBEAT_MIN_STEP_MICROS: u64 = 1_000;
+pub(crate) const WS_PONG_FIRST_BYTE: u8 = 0x8A;
+pub(crate) const WS_PONG_STACK_CAP: usize = 127;
+pub(crate) const WS_MAX_FRAME_HEADER_BYTES: usize = 14;
+pub(crate) const WS_CLOSE_STD_RANGE_1_START: u16 = 1000;
+pub(crate) const WS_CLOSE_STD_RANGE_1_END: u16 = 1003;
+pub(crate) const WS_CLOSE_STD_RANGE_2_START: u16 = 1007;
+pub(crate) const WS_CLOSE_STD_RANGE_2_END: u16 = 1011;
+pub(crate) const WS_CLOSE_APP_RANGE_START: u16 = 3000;
+pub(crate) const WS_CLOSE_APP_RANGE_END: u16 = 4999;
 ```
 # Path: hyperlane/type/src/stream/mod.rs
 ```rust
@@ -25487,8 +25621,9 @@ mod r#impl;
 mod r#static;
 mod r#struct;
 mod r#trait;
+mod r#type;
 pub use {r#struct::*, r#trait::*};
-pub(crate) use {r#const::*, r#enum::*, r#fn::*, r#static::*};
+pub(crate) use {r#const::*, r#enum::*, r#fn::*, r#static::*, r#type::*};
 use super::*;
 ```
 # Path: hyperlane/type/src/stream/struct.rs
@@ -25503,6 +25638,10 @@ pub struct Stream {
     #[get(type(copy))]
     #[get_mut(pub(super))]
     pub(super) closed: bool,
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) ws_client_response: bool,
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) leftover: Vec<u8>,
@@ -25527,7 +25666,12 @@ pub struct Stream {
     #[get(skip)]
     #[get_mut(skip)]
     #[set(skip)]
-    pub(super) read_timer: Option<Pin<Box<Sleep>>>,
+    pub(super) read_timer: StreamTimer,
+}
+pub(crate) struct WsHeartbeatWheel {
+    pub(crate) buckets: Box<[Sender<u64>]>,
+    pub(crate) phase: AtomicUsize,
+    pub(crate) alive: AtomicBool,
 }
 #[derive(Clone, Data, Debug)]
 pub(super) struct WebSocketReadState {
@@ -25547,10 +25691,6 @@ pub(super) struct WebSocketReadState {
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) fragment_opcode: Option<WebSocketOpcode>,
-    #[get(pub(super), type(copy))]
-    #[get_mut(pub(super))]
-    #[set(pub(super))]
-    pub(super) is_client_response: bool,
 }
 #[derive(Data, New)]
 pub(crate) struct PooledReader<'a> {
@@ -25750,6 +25890,277 @@ pub(crate) fn return_read_buffer(buffer: Vec<u8>) {
             pool.push(buffer);
         }
     });
+}
+#[cold]
+pub(super) fn validate_ws_close_frame(payload: &[u8]) -> RequestError {
+    if payload.len() == 1 {
+        return RequestError::WebSocketInvalidCloseCode(HttpStatus::BadRequest);
+    }
+    if payload.len() >= 2 {
+        let code: u16 = u16::from_be_bytes([payload[0], payload[1]]);
+        let is_std_close: bool = (WS_CLOSE_STD_RANGE_1_START..=WS_CLOSE_STD_RANGE_1_END)
+            .contains(&code)
+            || (WS_CLOSE_STD_RANGE_2_START..=WS_CLOSE_STD_RANGE_2_END).contains(&code);
+        let valid_code: bool =
+            is_std_close || (WS_CLOSE_APP_RANGE_START..=WS_CLOSE_APP_RANGE_END).contains(&code);
+        if !valid_code {
+            return RequestError::WebSocketInvalidCloseCode(HttpStatus::BadRequest);
+        }
+        if from_utf8(&payload[2..]).is_err() {
+            return RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest);
+        }
+    }
+    RequestError::ClientClosedConnection(HttpStatus::BadRequest)
+}
+#[inline]
+pub(super) fn process_ws_frame(
+    frame: WebSocketFrame,
+    max_body_size: usize,
+    websocket_state: &mut Option<Box<WebSocketReadState>>,
+) -> Result<Option<WebSocketParseStep>, RequestError> {
+    match frame.get_opcode() {
+        WebSocketOpcode::Close => Err(validate_ws_close_frame(frame.get_payload_data())),
+        WebSocketOpcode::Ping => {
+            let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
+            Ok(Some(WebSocketParseStep::Ping(payload_data)))
+        }
+        WebSocketOpcode::Pong => Ok(None),
+        WebSocketOpcode::Text | WebSocketOpcode::Binary => {
+            if websocket_state
+                .as_deref()
+                .is_some_and(|st: &WebSocketReadState| st.try_get_fragment_opcode().is_some())
+            {
+                return Err(RequestError::WebSocketPayloadCorrupted(
+                    HttpStatus::BadRequest,
+                ));
+            }
+            let is_text: bool = frame.is_text_opcode();
+            if frame.get_fin() {
+                let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
+                if is_text && from_utf8(&payload_data).is_err() {
+                    return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
+                }
+                return Ok(Some(WebSocketParseStep::Message(payload_data)));
+            }
+            let opcode: WebSocketOpcode = *frame.get_opcode();
+            let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
+            if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                && payload_data.len() > max_body_size
+            {
+                return Err(RequestError::WebSocketFrameTooLarge(
+                    HttpStatus::PayloadTooLarge,
+                ));
+            }
+            let state: &mut WebSocketReadState =
+                websocket_state.get_or_insert_with(|| Box::new(WebSocketReadState::default()));
+            state.set_full_frame(payload_data);
+            state.set_fragment_opcode(Some(opcode));
+            Ok(None)
+        }
+        WebSocketOpcode::Continuation => {
+            let Some(state) = websocket_state.as_deref_mut() else {
+                return Err(RequestError::WebSocketPayloadCorrupted(
+                    HttpStatus::BadRequest,
+                ));
+            };
+            let WebSocketReadState {
+                full_frame,
+                fragment_opcode,
+                ..
+            }: &mut WebSocketReadState = state;
+            let Some(active_opcode) = fragment_opcode.as_ref() else {
+                return Err(RequestError::WebSocketPayloadCorrupted(
+                    HttpStatus::BadRequest,
+                ));
+            };
+            let is_text: bool = active_opcode.is_text();
+            let payload: &[u8] = frame.get_payload_data();
+            if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                && payload.len() > max_body_size.saturating_sub(full_frame.len())
+            {
+                return Err(RequestError::WebSocketFrameTooLarge(
+                    HttpStatus::PayloadTooLarge,
+                ));
+            }
+            full_frame.extend_from_slice(payload);
+            if frame.get_fin() {
+                *fragment_opcode = None;
+                let body: Vec<u8> = mem::take(full_frame);
+                if is_text && from_utf8(&body).is_err() {
+                    return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
+                }
+                return Ok(Some(WebSocketParseStep::Message(body)));
+            }
+            Ok(None)
+        }
+        WebSocketOpcode::Reserved(_) => Err(RequestError::WebSocketOpcodeUnsupported(
+            HttpStatus::NotImplemented,
+        )),
+    }
+}
+#[inline(always)]
+pub(super) fn release_empty_ws_state(websocket_state: &mut Option<Box<WebSocketReadState>>) {
+    let is_empty: bool = websocket_state
+        .as_deref()
+        .is_some_and(|st: &WebSocketReadState| {
+            st.get_cursor() >= st.get_buffer().len()
+                && st.get_full_frame().is_empty()
+                && st.try_get_fragment_opcode().is_none()
+        });
+    if is_empty {
+        *websocket_state = None;
+    }
+}
+pub(super) fn poll_websocket_transport_step(
+    transport: &mut Box<dyn Transport>,
+    config: &RequestConfig,
+    websocket_state: &mut Option<Box<WebSocketReadState>>,
+    ws_client_response: &mut bool,
+    cx: &mut Context<'_>,
+) -> Poll<Result<WebSocketParseStep, RequestError>> {
+    let capacity: usize = config.get_buffer_size();
+    let max_body_size: usize = config.get_max_body_size();
+    if let Some(state) = websocket_state.as_deref() {
+        let unread: usize = state.get_buffer().len().saturating_sub(state.get_cursor());
+        if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+            && unread > max_body_size.saturating_add(WS_MAX_FRAME_HEADER_BYTES)
+        {
+            return Poll::Ready(Err(RequestError::from(io::Error::new(
+                io::ErrorKind::InvalidData,
+                WEBSOCKET_FRAME_TOO_LARGE_ERROR,
+            ))));
+        }
+    }
+    let mut temporary: Vec<u8> = take_read_buffer(capacity);
+    let mut read_buffer: ReadBuf<'_> = ReadBuf::new(&mut temporary[..capacity]);
+    match Pin::new(&mut **transport).poll_read(cx, &mut read_buffer) {
+        Poll::Pending => {
+            return_read_buffer(temporary);
+            Poll::Pending
+        }
+        Poll::Ready(Err(error)) => {
+            return_read_buffer(temporary);
+            Poll::Ready(Err(error.into()))
+        }
+        Poll::Ready(Ok(())) => {
+            let len: usize = read_buffer.filled().len();
+            if len == 0 {
+                return_read_buffer(temporary);
+                return Poll::Ready(Ok(WebSocketParseStep::Eof));
+            }
+            if websocket_state.is_none() {
+                let decoded: Result<Option<(WebSocketFrame, usize)>, RequestError> =
+                    WebSocketFrame::decode_ws_frame_checked(&temporary[..len], max_body_size);
+                match decoded {
+                    Err(error) => {
+                        return_read_buffer(temporary);
+                        return Poll::Ready(Err(error));
+                    }
+                    Ok(Some((frame, consumed))) => {
+                        *ws_client_response = true;
+                        if consumed < len {
+                            *websocket_state = Some(Box::new(WebSocketReadState {
+                                buffer: temporary[consumed..len].to_vec(),
+                                ..WebSocketReadState::default()
+                            }));
+                        }
+                        return_read_buffer(temporary);
+                        let step: Result<Option<WebSocketParseStep>, RequestError> =
+                            process_ws_frame(frame, max_body_size, websocket_state);
+                        release_empty_ws_state(websocket_state);
+                        return match step {
+                            Ok(Some(parsed)) => Poll::Ready(Ok(parsed)),
+                            Ok(None) => Poll::Ready(Ok(WebSocketParseStep::NeedMore)),
+                            Err(error) => Poll::Ready(Err(error)),
+                        };
+                    }
+                    Ok(None) => {
+                        *websocket_state = Some(Box::new(WebSocketReadState {
+                            buffer: temporary[..len].to_vec(),
+                            ..WebSocketReadState::default()
+                        }));
+                        return_read_buffer(temporary);
+                        return Poll::Ready(Ok(WebSocketParseStep::NeedMore));
+                    }
+                }
+            }
+            let Some(state) = websocket_state.as_deref_mut() else {
+                return_read_buffer(temporary);
+                return Poll::Ready(Err(RequestError::from(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    WEBSOCKET_STATE_ERROR,
+                ))));
+            };
+            let cursor: usize = state.get_cursor();
+            if cursor >= state.get_buffer().len() {
+                state.set_cursor(0);
+                state.get_mut_buffer().clear();
+            } else if cursor > 0 {
+                state.get_mut_buffer().drain(..cursor);
+                state.set_cursor(0);
+            }
+            state.get_mut_buffer().extend_from_slice(&temporary[..len]);
+            return_read_buffer(temporary);
+            Poll::Ready(Ok(WebSocketParseStep::NeedMore))
+        }
+    }
+}
+pub(super) fn subscribe_ws_heartbeat(interval_ms: u64) -> Receiver<u64> {
+    let registry: &WsHeartbeatRegistry =
+        WS_HEARTBEAT_WHEELS.get_or_init(|| sync::Mutex::new(HashMap::new()));
+    let key: (Id, u64) = (Handle::current().id(), interval_ms);
+    let Ok(mut map) = registry.lock() else {
+        let (tx, rx): (Sender<u64>, Receiver<u64>) = watch::channel(0u64);
+        drop(tx);
+        return rx;
+    };
+    if let Some(existing) = map.get(&key)
+        && existing.alive.load(Ordering::Acquire)
+    {
+        return existing.subscribe_staggered();
+    }
+    let wheel: Arc<WsHeartbeatWheel> = Arc::new(WsHeartbeatWheel::new(WS_HEARTBEAT_BUCKETS));
+    let rx: Receiver<u64> = wheel.subscribe_staggered();
+    let _: Option<Arc<WsHeartbeatWheel>> = map.insert(key, Arc::clone(&wheel));
+    let step_micros: u64 = interval_ms
+        .saturating_mul(WS_MICROS_PER_MS)
+        .checked_div(WS_HEARTBEAT_BUCKETS as u64)
+        .unwrap_or(WS_HEARTBEAT_MIN_STEP_MICROS)
+        .max(WS_HEARTBEAT_MIN_STEP_MICROS);
+    let step: Duration = Duration::from_micros(step_micros);
+    let _: JoinHandle<()> = spawn(drive_ws_heartbeat_wheel(key, wheel, step));
+    rx
+}
+async fn drive_ws_heartbeat_wheel(key: (Id, u64), wheel: Arc<WsHeartbeatWheel>, step: Duration) {
+    let mut ticker: Interval = interval(step);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let _: Instant = ticker.tick().await;
+    let bucket_count: usize = wheel.buckets.len();
+    loop {
+        let _: Instant = ticker.tick().await;
+        if wheel.total_receivers() == 0 {
+            let Some(registry) = WS_HEARTBEAT_WHEELS.get() else {
+                wheel.alive.store(false, Ordering::Release);
+                return;
+            };
+            if let Ok(mut map) = registry.lock()
+                && wheel.total_receivers() == 0
+            {
+                wheel.alive.store(false, Ordering::Release);
+                if map
+                    .get(&key)
+                    .is_some_and(|cur: &Arc<WsHeartbeatWheel>| Arc::ptr_eq(cur, &wheel))
+                {
+                    let _: Option<Arc<WsHeartbeatWheel>> = map.remove(&key);
+                }
+                return;
+            }
+        }
+        let step_idx: usize = wheel.phase.fetch_add(1, Ordering::AcqRel) % bucket_count;
+        wheel.buckets[step_idx].send_modify(|tick: &mut u64| {
+            *tick = tick.wrapping_add(1);
+        });
+    }
 }
 ```
 # Path: hyperlane/type/src/stream/trait.rs
@@ -26199,8 +26610,22 @@ pub fn hash_set_xx_hash3_64<K: Eq + Hash>() -> HashSetXxHash3_64<K> {
 # Path: hyperlane/type/src/request/type.rs
 ```rust
 use super::*;
-pub type RequestQuerys = HashMapXxHash3_64<String, VecDeque<String>>;
-pub type RequestHeaders = HashMapXxHash3_64<String, VecDeque<String>>;
+pub type RequestMethod = Method;
+pub type RequestHost = String;
+pub type RequestVersion = HttpVersion;
+pub type RequestPath = String;
+pub type RequestQuerysKey = String;
+pub type RequestQuerysValueItem = String;
+pub type RequestQuerysValue = VecDeque<RequestQuerysValueItem>;
+pub type RequestQuerys = HashMapXxHash3_64<RequestQuerysKey, RequestQuerysValue>;
+pub type RequestBody = Vec<u8>;
+pub type RequestBodyString = String;
+pub type RequestHeadersKey = String;
+pub type RequestHeadersValueItem = String;
+pub type RequestHeadersValue = VecDeque<RequestHeadersValueItem>;
+pub type RequestHeaders = HashMapXxHash3_64<RequestHeadersKey, RequestHeadersValue>;
+pub type RwLockReadGuardRequest<'a> = RwLockReadGuard<'a, Request>;
+pub type RwLockWriteGuardRequest<'a> = RwLockWriteGuard<'a, Request>;
 pub(super) type ParsedHttpFirstLine<'a> =
     (Method, &'a str, Option<usize>, Option<usize>, HttpVersion);
 ```
@@ -27679,13 +28104,13 @@ pub struct RequestConfig {
 }
 #[derive(Clone, Data, Debug, Deserialize, DisplayDebug, Eq, PartialEq, Serialize)]
 pub struct Request {
-    pub(crate) method: Method,
-    pub(crate) host: String,
-    pub(crate) version: HttpVersion,
-    pub(crate) path: String,
+    pub(crate) method: RequestMethod,
+    pub(crate) host: RequestHost,
+    pub(crate) version: RequestVersion,
+    pub(crate) path: RequestPath,
     pub(crate) querys: RequestQuerys,
     pub(crate) headers: RequestHeaders,
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: RequestBody,
 }
 ```
 # Path: hyperlane/type/src/request/fn.rs
@@ -37051,12 +37476,70 @@ use {
 ```rust
 mod sse;
 use super::*;
-use hyperlane::tokio;
+use std::{
+    io,
+    net::SocketAddr,
+    task::{self, Poll},
+};
+use hyperlane::{
+    RequestConfig, Transport,
+    tokio::{
+        self,
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex},
+        task::JoinError,
+        time::timeout,
+    },
+};
+```
+# Path: hyperlane/plugin/sse/tests/sse/impl.rs
+```rust
+use super::*;
+impl Transport for TestSseTransport {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::ErrorKind::AddrNotAvailable.into())
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::ErrorKind::AddrNotAvailable.into())
+    }
+}
+impl AsyncRead for TestSseTransport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for TestSseTransport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 ```
 # Path: hyperlane/plugin/sse/tests/sse/mod.rs
 ```rust
 mod r#fn;
+mod r#impl;
+mod r#struct;
+use r#struct::*;
 use super::*;
+```
+# Path: hyperlane/plugin/sse/tests/sse/struct.rs
+```rust
+use super::*;
+#[derive(Debug)]
+pub(super) struct TestSseTransport(pub(super) DuplexStream);
 ```
 # Path: hyperlane/plugin/sse/tests/sse/fn.rs
 ```rust
@@ -37114,12 +37597,122 @@ async fn test_sse_hub_pubsub_replay_topic_limit_and_cleanup() {
         Some(SSE_CACHE_CONTROL)
     );
 }
+#[tokio::test]
+async fn test_sse_sparse_ring_reclaims_handles_lag_and_topic_removal() {
+    let mut cfg: SseConfig = SseConfig::default();
+    cfg.set_channel_capacity(2)
+        .set_replay_capacity(0)
+        .set_max_topics(16);
+    let hub: SseHub = SseHub::new(cfg);
+    let mut fast: SseSubscription = hub.subscribe("sparse", None).unwrap();
+    let mut slow: SseSubscription = hub.subscribe("sparse", None).unwrap();
+    assert_eq!(fast.state.ring.lock().unwrap().entries.capacity(), 0usize);
+    let _: u64 = hub.publish("sparse", SseEvent::new("one")).unwrap();
+    let _: u64 = hub.publish("sparse", SseEvent::new("two")).unwrap();
+    let _: u64 = hub.publish("sparse", SseEvent::new("three")).unwrap();
+    assert_eq!(slow.recv().await, Err(SseError::Lagged(1)));
+    assert_eq!(slow.recv().await.unwrap().get_data(), "two");
+    assert_eq!(fast.recv().await, Err(SseError::Lagged(1)));
+    assert_eq!(fast.recv().await.unwrap().get_data(), "two");
+    assert_eq!(fast.recv().await.unwrap().get_data(), "three");
+    drop(slow);
+    assert_eq!(fast.state.ring.lock().unwrap().entries.capacity(), 0usize);
+    let close_task: JoinHandle<Result<SseEvent, SseError>> =
+        spawn(async move { fast.recv().await });
+    tokio::task::yield_now().await;
+    assert!(hub.remove_topic("sparse"));
+    let close_result: Result<SseEvent, SseError> = timeout(Duration::from_secs(1), close_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(close_result, Err(SseError::ChannelClosed));
+}
+#[tokio::test]
+async fn test_sse_shared_heartbeat_wheel_and_sparse_burst_coalescing() {
+    let mut cfg: SseConfig = SseConfig::default();
+    cfg.set_max_topics(128)
+        .set_heartbeat_ms(30)
+        .set_retry_ms(1_500)
+        .set_replay_capacity(0);
+    let hub: SseHub = SseHub::new(cfg.clone());
+    let cfg_arc: Arc<SseConfig> = Arc::new(cfg);
+    let mut idle_clients: Vec<DuplexStream> = Vec::with_capacity(16);
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(17);
+    for idx in 0..16usize {
+        let (server_io, client_io): (DuplexStream, DuplexStream) = duplex(1024);
+        let sub: SseSubscription = hub.subscribe(format!("idle:{idx}"), None).unwrap();
+        let cfg_clone: Arc<SseConfig> = Arc::clone(&cfg_arc);
+        handles.push(spawn(async move {
+            let mut stream: Stream = Stream::from_transport(
+                TestSseTransport(server_io),
+                RequestConfig::low_security(),
+                false,
+            );
+            let mut ctx: Context = Context::default();
+            let _: Result<(), SseError> =
+                SseStream::serve_subscription(&mut stream, &mut ctx, sub, &cfg_clone).await;
+        }));
+        idle_clients.push(client_io);
+    }
+    let (active_server, mut active_client): (DuplexStream, DuplexStream) = duplex(2048);
+    let active_sub: SseSubscription = hub.subscribe("active:0", None).unwrap();
+    let cfg_active: Arc<SseConfig> = Arc::clone(&cfg_arc);
+    handles.push(spawn(async move {
+        let mut stream: Stream = Stream::from_transport(
+            TestSseTransport(active_server),
+            RequestConfig::low_security(),
+            false,
+        );
+        let mut ctx: Context = Context::default();
+        let _: Result<(), SseError> =
+            SseStream::serve_subscription(&mut stream, &mut ctx, active_sub, &cfg_active).await;
+    }));
+    let _: Option<u64> = hub
+        .publish_many(
+            "active:0",
+            vec![SseEvent::new("alpha"), SseEvent::new("beta")],
+        )
+        .unwrap();
+    let mut wire: String = String::new();
+    let mut buf: [u8; 512] = [0u8; 512];
+    while !wire.contains("data: beta\n\n") || !wire.contains(": keep-alive\n\n") {
+        let n: usize = timeout(Duration::from_secs(2), active_client.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        wire.push_str(from_utf8(&buf[..n]).unwrap());
+    }
+    assert!(wire.contains("retry: 1500\n\n"));
+    assert!(wire.contains("data: alpha\n\n"));
+    assert!(wire.contains("data: beta\n\n"));
+    let mut idle_wire: String = String::new();
+    while !idle_wire.contains(": keep-alive\n\n") {
+        let n: usize = timeout(Duration::from_secs(2), idle_clients[0].read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        idle_wire.push_str(from_utf8(&buf[..n]).unwrap());
+    }
+    drop(active_client);
+    drop(idle_clients);
+    for idx in 0..16usize {
+        let _: bool = hub.remove_topic(&format!("idle:{idx}"));
+    }
+    let _: bool = hub.remove_topic("active:0");
+    for handle in handles {
+        let _: Result<(), JoinError> = timeout(Duration::from_secs(2), handle).await.unwrap();
+    }
+    assert_eq!(hub.topic_count(), 0usize);
+}
 ```
 # Path: hyperlane/plugin/sse/src/type.rs
 ```rust
 use super::*;
-pub(crate) type SseShardMap = HashMap<String, Arc<TopicState>, BuildHasherDefault<FxHasher>>;
+pub(crate) type SseShardMap = HashMap<Arc<str>, Arc<TopicState>, BuildHasherDefault<FxHasher>>;
 pub(crate) type SseReplayQueue = VecDeque<(u64, Arc)>;
+pub(crate) type SseHeartbeatMap = HashMap<(Id, u64), Arc<SseHeartbeatWheel>>;
 ```
 # Path: hyperlane/plugin/sse/src/impl.rs
 ```rust
@@ -37446,6 +38039,209 @@ impl SharedSseEvent {
             .as_ref()
     }
 }
+impl Drop for SseScratchBuf {
+    fn drop(&mut self) {
+        let Self { buf } = self;
+        return_sse_coalesce_buf(take(buf));
+    }
+}
+impl SseTopicRing {
+    #[inline]
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            head_seq: 0,
+            next_seq: 0,
+            subscribers: 0,
+            capacity: capacity.max(1),
+            closed: false,
+        }
+    }
+    #[inline]
+    fn reclaim_consumed_front(&mut self) {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            ..
+        } = self;
+        while entries
+            .front()
+            .is_some_and(|entry: &SseRingEntry| entry.unread == 0)
+        {
+            let _: Option<SseRingEntry> = entries.pop_front();
+        }
+        *head_seq = entries
+            .front()
+            .map_or(*next_seq, |entry: &SseRingEntry| entry.seq);
+        if entries.is_empty() && entries.capacity() > 0 {
+            *entries = VecDeque::new();
+        }
+    }
+    #[inline]
+    pub(crate) fn subscribe(&mut self) -> u64 {
+        let Self {
+            subscribers,
+            next_seq,
+            ..
+        } = self;
+        *subscribers += 1;
+        *next_seq
+    }
+    #[inline]
+    pub(crate) fn push(&mut self, event: Arc) -> bool {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            subscribers,
+            capacity,
+            closed,
+        } = self;
+        if *subscribers == 0 || *closed {
+            return false;
+        }
+        if entries.len() >= *capacity {
+            let _: Option<SseRingEntry> = entries.pop_front();
+            *head_seq = entries
+                .front()
+                .map_or(*next_seq, |entry: &SseRingEntry| entry.seq);
+        }
+        let seq: u64 = *next_seq;
+        if entries.is_empty() {
+            *head_seq = seq;
+        }
+        entries.push_back(SseRingEntry {
+            seq,
+            event,
+            unread: *subscribers,
+        });
+        *next_seq = seq + 1;
+        true
+    }
+    #[inline]
+    pub(crate) fn try_pop(
+        &mut self,
+        cursor: &mut u64,
+    ) -> Option<Result<Arc, SseError>> {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            closed,
+            ..
+        } = self;
+        if *cursor < *head_seq {
+            let skipped: u64 = *head_seq - *cursor;
+            *cursor = *head_seq;
+            return Some(Err(SseError::Lagged(skipped)));
+        }
+        if *cursor >= *next_seq {
+            if *closed {
+                return Some(Err(SseError::ChannelClosed));
+            }
+            return None;
+        }
+        let offset: usize = (*cursor - *head_seq) as usize;
+        let event: Arc = Arc::clone(&entries[offset].event);
+        entries[offset].unread = entries[offset].unread.saturating_sub(1);
+        *cursor += 1;
+        if offset == 0 && entries[0].unread == 0 {
+            self.reclaim_consumed_front();
+        }
+        Some(Ok(event))
+    }
+    #[inline]
+    pub(crate) fn unsubscribe(&mut self, cursor: u64) {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            subscribers,
+            ..
+        } = self;
+        *subscribers = subscribers.saturating_sub(1);
+        let start_seq: u64 = cursor.max(*head_seq);
+        if start_seq < *next_seq {
+            let start_idx: usize = (start_seq - *head_seq) as usize;
+            for entry in entries.iter_mut().skip(start_idx) {
+                entry.unread = entry.unread.saturating_sub(1);
+            }
+            self.reclaim_consumed_front();
+        }
+    }
+    #[inline]
+    pub(crate) fn close(&mut self) {
+        let Self { closed, .. } = self;
+        *closed = true;
+    }
+}
+impl SseHeartbeatWheel {
+    pub(crate) fn new(bucket_count: usize) -> Self {
+        let mut buckets: Vec<Sender<u64>> = Vec::with_capacity(bucket_count);
+        for _ in 0..bucket_count {
+            let (tx, _): (Sender<u64>, Receiver<u64>) = watch::channel(0u64);
+            buckets.push(tx);
+        }
+        Self {
+            buckets: buckets.into_boxed_slice(),
+            phase: AtomicUsize::new(0),
+            alive: AtomicBool::new(true),
+        }
+    }
+    #[inline]
+    pub(crate) fn subscribe_staggered(&self) -> Receiver<u64> {
+        let Self { buckets, phase, .. } = self;
+        let len: usize = buckets.len();
+        let cur: usize = phase.load(Ordering::Acquire);
+        let bucket_idx: usize = (cur.wrapping_add(len - 1)) % len;
+        let mut rx: Receiver<u64> = buckets[bucket_idx].subscribe();
+        let _: u64 = *rx.borrow_and_update();
+        rx
+    }
+    #[inline]
+    pub(crate) fn total_receivers(&self) -> usize {
+        let Self { buckets, .. } = self;
+        let mut total: usize = 0;
+        for bucket in buckets.iter() {
+            total += bucket.receiver_count();
+        }
+        total
+    }
+}
+impl SseHubInner {
+    pub(crate) fn subscribe_heartbeat(self: &Arc<Self>, heartbeat_ms: u64) -> Receiver<u64> {
+        let Self { heartbeats, .. } = self.as_ref();
+        let key: (Id, u64) = (Handle::current().id(), heartbeat_ms);
+        let Ok(mut map) = heartbeats.lock() else {
+            let (tx, rx): (Sender<u64>, Receiver<u64>) = watch::channel(0u64);
+            drop(tx);
+            return rx;
+        };
+        if let Some(existing) = map.get(&key)
+            && existing.alive.load(Ordering::Acquire)
+        {
+            return existing.subscribe_staggered();
+        }
+        let bucket_count: usize = if heartbeat_ms >= SSE_HEARTBEAT_MULTI_BUCKET_MIN_MS {
+            SSE_HEARTBEAT_BUCKETS
+        } else {
+            1
+        };
+        let wheel: Arc<SseHeartbeatWheel> = Arc::new(SseHeartbeatWheel::new(bucket_count));
+        let rx: Receiver<u64> = wheel.subscribe_staggered();
+        let _: Option<Arc<SseHeartbeatWheel>> = map.insert(key, Arc::clone(&wheel));
+        let step_micros: u64 = heartbeat_ms
+            .saturating_mul(SSE_MICROS_PER_MS)
+            .checked_div(bucket_count as u64)
+            .unwrap_or(SSE_HEARTBEAT_MIN_STEP_MICROS)
+            .max(SSE_HEARTBEAT_MIN_STEP_MICROS);
+        let step: Duration = Duration::from_micros(step_micros);
+        let hub_weak: Weak<SseHubInner> = Arc::downgrade(self);
+        let _: JoinHandle<()> = spawn(drive_sse_heartbeat_wheel(hub_weak, key, wheel, step));
+        rx
+    }
+}
 impl SseHub {
     pub fn new(config: SseConfig) -> Self {
         let shards: Box<[SseShard; SSE_SHARD_COUNT]> = Box::new(from_fn(|_: usize| SseShard {
@@ -37457,6 +38253,7 @@ impl SseHub {
                 next_seq: AtomicU64::new(1),
                 active_topics: AtomicUsize::new(0),
                 shards,
+                heartbeats: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -37465,20 +38262,23 @@ impl SseHub {
         &inner.config
     }
     #[inline]
-    fn get_or_create_topic(&self, topic_name: &str) -> Result<Arc<TopicState>, SseError> {
+    fn get_or_create_topic(
+        &self,
+        topic_name: &str,
+    ) -> Result<(Arc<str>, Arc<TopicState>), SseError> {
         let Self { inner } = self;
         let shard_idx: usize = sse_shard_index(topic_name);
         let shard: &RwLock<SseShardMap> = &inner.shards[shard_idx].map;
         if let Ok(read_map) = shard.read()
-            && let Some(existing) = read_map.get(topic_name)
+            && let Some((existing_key, existing_state)) = read_map.get_key_value(topic_name)
         {
-            return Ok(Arc::clone(existing));
+            return Ok((Arc::clone(existing_key), Arc::clone(existing_state)));
         }
         let Ok(mut write_map) = shard.write() else {
             return Err(SseError::ChannelClosed);
         };
-        if let Some(existing) = write_map.get(topic_name) {
-            return Ok(Arc::clone(existing));
+        if let Some((existing_key, existing_state)) = write_map.get_key_value(topic_name) {
+            return Ok((Arc::clone(existing_key), Arc::clone(existing_state)));
         }
         let max_topics: usize = inner.config.get_max_topics();
         let mut current: usize = inner.active_topics.load(Ordering::Acquire);
@@ -37497,16 +38297,16 @@ impl SseHub {
             }
         }
         let chan_cap: usize = inner.config.get_channel_capacity().max(1);
-        let replay_cap: usize = inner.config.get_replay_capacity();
-        let (tx, _): (Sender<Arc>, Receiver<Arc>) =
-            broadcast::channel(chan_cap);
         let state: Arc<TopicState> = Arc::new(TopicState {
             subscribers: AtomicUsize::new(0),
-            sender: tx,
-            replay: Mutex::new(VecDeque::with_capacity(replay_cap)),
+            notify: Notify::new(),
+            ring: Mutex::new(SseTopicRing::new(chan_cap)),
+            replay: Mutex::new(VecDeque::new()),
         });
-        write_map.insert(topic_name.to_owned(), Arc::clone(&state));
-        Ok(state)
+        let topic_key: Arc<str> = Arc::from(topic_name);
+        let _: Option<Arc<TopicState>> =
+            write_map.insert(Arc::clone(&topic_key), Arc::clone(&state));
+        Ok((topic_key, state))
     }
     pub fn publish<T>(&self, topic: T, mut event: SseEvent) -> Result<u64, SseError>
     where
@@ -37514,10 +38314,10 @@ impl SseHub {
     {
         let Self { inner } = self;
         let topic_name: String = topic.into();
-        let state: Arc<TopicState> = self.get_or_create_topic(&topic_name)?;
+        let (_, state): (Arc<str>, Arc<TopicState>) = self.get_or_create_topic(&topic_name)?;
         let seq: u64 = inner.next_seq.fetch_add(1, Ordering::Relaxed);
         let replay_cap: usize = inner.config.get_replay_capacity();
-        let has_subs: bool = state.subscribers.load(Ordering::Relaxed) > 0;
+        let has_subs: bool = state.subscribers.load(Ordering::Acquire) > 0;
         if replay_cap == 0 && !has_subs {
             return Ok(seq);
         }
@@ -37534,8 +38334,13 @@ impl SseHub {
                     }
                     replay.push_back((seq, Arc::clone(&shared)));
                 }
-                let _: Result<usize, broadcast::error::SendError<Arc>> =
-                    state.sender.send(shared);
+                let pushed: bool = state
+                    .ring
+                    .lock()
+                    .is_ok_and(|mut ring: MutexGuard<'_, SseTopicRing>| ring.push(shared));
+                if pushed {
+                    state.notify.notify_waiters();
+                }
             } else if let Ok(mut replay) = state.replay.lock() {
                 if replay.len() >= replay_cap {
                     let _: Option<(u64, Arc)> = replay.pop_front();
@@ -37543,8 +38348,13 @@ impl SseHub {
                 replay.push_back((seq, shared));
             }
         } else {
-            let _: Result<usize, broadcast::error::SendError<Arc>> =
-                state.sender.send(shared);
+            let pushed: bool = state
+                .ring
+                .lock()
+                .is_ok_and(|mut ring: MutexGuard<'_, SseTopicRing>| ring.push(shared));
+            if pushed {
+                state.notify.notify_waiters();
+            }
         }
         Ok(seq)
     }
@@ -37560,9 +38370,9 @@ impl SseHub {
             return Ok(None);
         };
         let topic_name: String = topic.into();
-        let state: Arc<TopicState> = self.get_or_create_topic(&topic_name)?;
+        let (_, state): (Arc<str>, Arc<TopicState>) = self.get_or_create_topic(&topic_name)?;
         let replay_cap: usize = inner.config.get_replay_capacity();
-        let has_subs: bool = state.subscribers.load(Ordering::Relaxed) > 0;
+        let has_subs: bool = state.subscribers.load(Ordering::Acquire) > 0;
         let exact_batch_base: Option<u64> = if upper == Some(lower) && lower > 0 {
             Some(inner.next_seq.fetch_add(lower as u64, Ordering::Relaxed))
         } else {
@@ -37573,6 +38383,12 @@ impl SseHub {
         } else {
             None
         };
+        let mut ring_guard: Option<MutexGuard<'_, SseTopicRing>> = if has_subs {
+            state.ring.lock().ok()
+        } else {
+            None
+        };
+        let mut pushed_any: bool = false;
         let mut idx: u64 = 0;
         let mut last_seq: u64 = 0;
         let mut current: Option<SseEvent> = Some(first_event);
@@ -37589,15 +38405,16 @@ impl SseHub {
                     *id = Some(format_u64_string(seq));
                 }
                 let shared: Arc = Arc::new(SharedSseEvent::new(event));
-                if has_subs {
+                if let Some(ring) = ring_guard.as_mut() {
                     if let Some(replay) = replay_guard.as_mut() {
                         if replay.len() >= replay_cap {
                             let _: Option<(u64, Arc)> = replay.pop_front();
                         }
                         replay.push_back((seq, Arc::clone(&shared)));
                     }
-                    let _: Result<usize, broadcast::error::SendError<Arc>> =
-                        state.sender.send(shared);
+                    if ring.push(shared) {
+                        pushed_any = true;
+                    }
                 } else if let Some(replay) = replay_guard.as_mut() {
                     if replay.len() >= replay_cap {
                         let _: Option<(u64, Arc)> = replay.pop_front();
@@ -37606,6 +38423,11 @@ impl SseHub {
                 }
             }
             current = iter.next();
+        }
+        drop(ring_guard);
+        drop(replay_guard);
+        if pushed_any {
+            state.notify.notify_waiters();
         }
         Ok(Some(last_seq))
     }
@@ -37620,38 +38442,52 @@ impl SseHub {
         let Self { inner } = self;
         let topic_name: String = topic.into();
         let after_seq: Option<u64> = parse_last_event_id(last_event_id);
-        let state: Arc<TopicState> = self.get_or_create_topic(&topic_name)?;
-        let receiver: Receiver<Arc> = state.sender.subscribe();
-        state.subscribers.fetch_add(1, Ordering::Relaxed);
-        let mut replayed: VecDeque<Arc> = VecDeque::new();
-        if let Some(cursor) = after_seq
+        let (topic_key, state): (Arc<str>, Arc<TopicState>) =
+            self.get_or_create_topic(&topic_name)?;
+        let cursor: u64 = match state.ring.lock() {
+            Ok(mut ring) => ring.subscribe(),
+            Err(_) => return Err(SseError::ChannelClosed),
+        };
+        state.subscribers.fetch_add(1, Ordering::Release);
+        let mut replayed: Option<Box<SseReplayBatch>> = None;
+        if let Some(last_id) = after_seq
             && let Ok(replay) = state.replay.lock()
         {
             let start_idx: usize =
-                replay.partition_point(|(seq, _): &(u64, Arc)| *seq <= cursor);
+                replay.partition_point(|(seq, _): &(u64, Arc)| *seq <= last_id);
             let count: usize = replay.len().saturating_sub(start_idx);
             if count > 0 {
-                replayed.reserve(count);
+                let mut items: Vec<Arc> = Vec::with_capacity(count);
                 for (_, ev) in replay.range(start_idx..) {
-                    replayed.push_back(Arc::clone(ev));
+                    items.push(Arc::clone(ev));
                 }
+                replayed = Some(Box::new(SseReplayBatch {
+                    items: items.into_boxed_slice(),
+                    next: 0,
+                }));
             }
         }
         Ok(SseSubscription {
-            topic: topic_name,
+            topic: topic_key,
             state,
             hub: Arc::clone(inner),
             replayed,
-            receiver,
+            cursor,
         })
     }
     pub fn remove_topic(&self, topic: &str) -> bool {
         let Self { inner } = self;
         let shard_idx: usize = sse_shard_index(topic);
-        if let Ok(mut write_map) = inner.shards[shard_idx].map.write()
-            && write_map.remove(topic).is_some()
-        {
+        let removed: Option<Arc<TopicState>> =
+            inner.shards[shard_idx].map.write().ok().and_then(
+                |mut write_map: RwLockWriteGuard<'_, SseShardMap>| write_map.remove(topic),
+            );
+        if let Some(state) = removed {
             inner.active_topics.fetch_sub(1, Ordering::AcqRel);
+            if let Ok(mut ring) = state.ring.lock() {
+                ring.close();
+            }
+            state.notify.notify_waiters();
             return true;
         }
         false
@@ -37661,7 +38497,11 @@ impl SseHub {
         let mut names: Vec<String> = Vec::with_capacity(self.topic_count());
         for shard in inner.shards.iter() {
             if let Ok(read_map) = shard.map.read() {
-                names.extend(read_map.keys().cloned());
+                names.extend(
+                    read_map
+                        .keys()
+                        .map(|key: &Arc<str>| key.as_ref().to_owned()),
+                );
             }
         }
         names
@@ -37694,33 +38534,85 @@ impl SseSubscription {
         let Self { topic, .. } = self;
         topic
     }
+    #[inline]
+    fn pop_replayed(&mut self) -> Option<Arc> {
+        let Self { replayed, .. } = self;
+        let batch: &mut SseReplayBatch = replayed.as_deref_mut()?;
+        let item: Arc = Arc::clone(&batch.items[batch.next]);
+        batch.next += 1;
+        if batch.next >= batch.items.len() {
+            *replayed = None;
+        }
+        Some(item)
+    }
     pub(crate) async fn recv_shared(&mut self) -> Result<Arc, SseError> {
-        let Self {
-            replayed, receiver, ..
-        } = self;
-        if let Some(shared) = replayed.pop_front() {
+        if let Some(shared) = self.pop_replayed() {
             return Ok(shared);
         }
-        match receiver.recv().await {
-            Ok(shared) => Ok(shared),
-            Err(RecvError::Lagged(skipped)) => Err(SseError::Lagged(skipped)),
-            Err(RecvError::Closed) => Err(SseError::ChannelClosed),
+        let Self { state, cursor, .. } = self;
+        loop {
+            if let Some(res) = match state.ring.lock() {
+                Ok(mut ring) => ring.try_pop(cursor),
+                Err(_) => Some(Err(SseError::ChannelClosed)),
+            } {
+                return res;
+            }
+            let notified: Notified<'_> = state.notify.notified();
+            let mut pinned: Pin<&mut Notified<'_>> = pin!(notified);
+            pinned.as_mut().enable();
+            if let Some(res) = match state.ring.lock() {
+                Ok(mut ring) => ring.try_pop(cursor),
+                Err(_) => Some(Err(SseError::ChannelClosed)),
+            } {
+                return res;
+            }
+            pinned.await;
+        }
+    }
+    #[inline]
+    fn try_recv_live(&mut self) -> Option<Result<Arc, SseError>> {
+        let Self { state, cursor, .. } = self;
+        match state.ring.lock() {
+            Ok(mut ring) => ring.try_pop(cursor),
+            Err(_) => Some(Err(SseError::ChannelClosed)),
         }
     }
     #[inline]
     pub(crate) fn try_recv_shared(&mut self) -> Option<Result<Arc, SseError>> {
-        let Self {
-            replayed, receiver, ..
-        } = self;
-        if let Some(shared) = replayed.pop_front() {
+        if let Some(shared) = self.pop_replayed() {
             return Some(Ok(shared));
         }
-        match receiver.try_recv() {
-            Ok(shared) => Some(Ok(shared)),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Lagged(skipped)) => Some(Err(SseError::Lagged(skipped))),
-            Err(TryRecvError::Closed) => Some(Err(SseError::ChannelClosed)),
+        self.try_recv_live()
+    }
+    #[inline]
+    pub(crate) fn drain_queued_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> Result<bool, SseError> {
+        while out.len() < max_bytes {
+            let Some(ev) = self.pop_replayed() else {
+                break;
+            };
+            out.extend_from_slice(ev.encoded_bytes());
         }
+        if out.len() >= max_bytes {
+            return Ok(false);
+        }
+        let Self { state, cursor, .. } = self;
+        let Ok(mut ring) = state.ring.lock() else {
+            return Ok(true);
+        };
+        while out.len() < max_bytes {
+            match ring.try_pop(cursor) {
+                Some(Ok(ev)) => out.extend_from_slice(ev.encoded_bytes()),
+                Some(Err(SseError::Lagged(_))) => continue,
+                Some(Err(SseError::ChannelClosed)) => return Ok(true),
+                Some(Err(err)) => return Err(err),
+                None => break,
+            }
+        }
+        Ok(false)
     }
     pub async fn recv(&mut self) -> Result<SseEvent, SseError> {
         let shared: Arc = self.recv_shared().await?;
@@ -37730,8 +38622,15 @@ impl SseSubscription {
 impl Drop for SseSubscription {
     fn drop(&mut self) {
         let Self {
-            hub, topic, state, ..
+            hub,
+            topic,
+            state,
+            cursor,
+            ..
         } = self;
+        if let Ok(mut ring) = state.ring.lock() {
+            ring.unsubscribe(*cursor);
+        }
         if state.subscribers.fetch_sub(1, Ordering::AcqRel) > 1 {
             return;
         }
@@ -37744,14 +38643,15 @@ impl Drop for SseSubscription {
         }
         let shard_idx: usize = sse_shard_index(topic);
         if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
-            && let Some(current) = write_map.get(topic)
+            && let Some(current) = write_map.get(topic.as_ref())
+            && Arc::ptr_eq(current, state)
             && current.subscribers.load(Ordering::Acquire) == 0
             && current
                 .replay
                 .lock()
                 .is_ok_and(|replay: MutexGuard<'_, SseReplayQueue>| replay.is_empty())
         {
-            write_map.remove(topic);
+            let _: Option<Arc<TopicState>> = write_map.remove(topic.as_ref());
             hub.active_topics.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -37816,12 +38716,30 @@ impl SseStream {
             .await
             .map_err(|err: ResponseError| SseError::Transport(err.to_string()))
     }
-    #[inline]
+    #[cold]
+    async fn send_coalesced_burst(
+        stream: &mut Stream,
+        subscription: &mut SseSubscription,
+        first: Arc,
+        second: Arc,
+    ) -> Result<bool, SseError> {
+        let mut scratch: SseScratchBuf = take_sse_coalesce_buf();
+        scratch.buf.extend_from_slice(first.encoded_bytes());
+        drop(first);
+        scratch.buf.extend_from_slice(second.encoded_bytes());
+        drop(second);
+        let closed_after: bool =
+            subscription.drain_queued_into(&mut scratch.buf, SSE_COALESCE_MAX_BYTES)?;
+        stream
+            .try_send(&scratch.buf)
+            .await
+            .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
+        Ok(closed_after)
+    }
     async fn send_coalesced_events(
         stream: &mut Stream,
         subscription: &mut SseSubscription,
         first: Arc,
-        coalesce_buf: &mut Vec<u8>,
     ) -> Result<bool, SseError> {
         let first_bytes: &[u8] = first.encoded_bytes();
         let mut closed_after: bool = false;
@@ -37850,26 +38768,24 @@ impl SseStream {
                 .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
             return Ok(closed_after);
         };
-        coalesce_buf.clear();
-        coalesce_buf.extend_from_slice(first_bytes);
-        coalesce_buf.extend_from_slice(second.encoded_bytes());
-        while coalesce_buf.len() < SSE_COALESCE_MAX_BYTES {
-            match subscription.try_recv_shared() {
-                Some(Ok(ev)) => coalesce_buf.extend_from_slice(ev.encoded_bytes()),
-                Some(Err(SseError::Lagged(_))) => continue,
-                Some(Err(SseError::ChannelClosed)) => {
-                    closed_after = true;
-                    break;
-                }
-                Some(Err(err)) => return Err(err),
-                None => break,
-            }
-        }
+        Box::pin(Self::send_coalesced_burst(
+            stream,
+            subscription,
+            first,
+            second,
+        ))
+        .await
+    }
+    async fn send_initial_head(
+        stream: &mut Stream,
+        ctx: &mut Context,
+        retry_ms: u64,
+    ) -> Result<(), SseError> {
+        let head: Vec<u8> = build_initial_sse_head(ctx, retry_ms);
         stream
-            .try_send(coalesce_buf)
+            .try_send(&head)
             .await
-            .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
-        Ok(closed_after)
+            .map_err(|err: ResponseError| SseError::Transport(err.to_string()))
     }
     pub async fn serve_subscription(
         stream: &mut Stream,
@@ -37877,98 +38793,31 @@ impl SseStream {
         mut subscription: SseSubscription,
         config: &SseConfig,
     ) -> Result<(), SseError> {
-        Self::prepare(ctx);
-        let head: Vec<u8> = ctx.get_mut_response().build_head();
-        stream
-            .try_send(&head)
-            .await
-            .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
-        if config.get_retry_ms() > 0 {
-            let mut stack: [u8; SSE_RETRY_HINT_STACK_CAP] = [0u8; SSE_RETRY_HINT_STACK_CAP];
-            let c_pfx: &[u8] = SSE_COMMENT_PREFIX.as_bytes();
-            let c_txt: &[u8] = SSE_HEARTBEAT_COMMENT.as_bytes();
-            let r_pfx: &[u8] = SSE_FIELD_RETRY.as_bytes();
-            let mut pos: usize = 0;
-            stack[pos..pos + c_pfx.len()].copy_from_slice(c_pfx);
-            pos += c_pfx.len();
-            stack[pos..pos + c_txt.len()].copy_from_slice(c_txt);
-            pos += c_txt.len();
-            stack[pos] = BYTE_LF;
-            pos += 1;
-            stack[pos..pos + r_pfx.len()].copy_from_slice(r_pfx);
-            pos += r_pfx.len();
-            if let Some(end_digits) =
-                write_u64_decimal_slice(config.get_retry_ms(), &mut stack, pos)
-                && end_digits + 2 <= SSE_RETRY_HINT_STACK_CAP
-            {
-                stack[end_digits] = BYTE_LF;
-                stack[end_digits + 1] = BYTE_LF;
-                stream
-                    .try_send(&stack[..end_digits + 2])
-                    .await
-                    .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
-            }
-        }
-        let mut coalesce_buf: Vec<u8> = Vec::new();
+        let retry_ms: u64 = config.get_retry_ms();
         let heartbeat_ms: u64 = config.get_heartbeat_ms();
-        if heartbeat_ms == 0 {
-            loop {
-                match subscription.recv_shared().await {
-                    Ok(shared) => {
-                        if Self::send_coalesced_events(
-                            stream,
-                            &mut subscription,
-                            shared,
-                            &mut coalesce_buf,
-                        )
-                        .await?
-                        {
-                            stream.set_closed(true);
-                            return Ok(());
-                        }
-                    }
-                    Err(SseError::Lagged(_)) => continue,
-                    Err(SseError::ChannelClosed) => {
+        Self::send_initial_head(stream, ctx, retry_ms).await?;
+        let mut heartbeat: Option<Receiver<u64>> = if heartbeat_ms > 0 {
+            Some(subscription.hub.subscribe_heartbeat(heartbeat_ms))
+        } else {
+            None
+        };
+        loop {
+            match next_sse_action(&mut subscription, &mut heartbeat).await? {
+                SseLoopAction::Event(shared) => {
+                    if Self::send_coalesced_events(stream, &mut subscription, shared).await? {
                         stream.set_closed(true);
                         return Ok(());
                     }
-                    Err(err) => return Err(err),
                 }
-            }
-        }
-        let mut ticker: Interval = interval(Duration::from_millis(heartbeat_ms));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let _: Instant = ticker.tick().await;
-        loop {
-            select! {
-                _ = ticker.tick() => {
+                SseLoopAction::Heartbeat => {
                     stream
                         .try_send(SSE_HEARTBEAT_FRAME)
                         .await
                         .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
                 }
-                next = subscription.recv_shared() => {
-                    match next {
-                        Ok(shared) => {
-                            if Self::send_coalesced_events(
-                                stream,
-                                &mut subscription,
-                                shared,
-                                &mut coalesce_buf,
-                            )
-                            .await?
-                            {
-                                stream.set_closed(true);
-                                return Ok(());
-                            }
-                        }
-                        Err(SseError::Lagged(_)) => continue,
-                        Err(SseError::ChannelClosed) => {
-                            stream.set_closed(true);
-                            return Ok(());
-                        }
-                        Err(err) => return Err(err),
-                    }
+                SseLoopAction::Closed => {
+                    stream.set_closed(true);
+                    return Ok(());
                 }
             }
         }
@@ -37996,6 +38845,7 @@ impl SsePlugin {
 ```
 # Path: hyperlane/plugin/sse/src/enum.rs
 ```rust
+use super::*;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SseError {
     TopicLimitReached,
@@ -38003,11 +38853,19 @@ pub enum SseError {
     Lagged(u64),
     Transport(String),
 }
+pub(crate) enum SseLoopAction {
+    Event(Arc),
+    Heartbeat,
+    Closed,
+}
 ```
 # Path: hyperlane/plugin/sse/src/static.rs
 ```rust
 use super::*;
 pub(crate) static SSE_PLUGIN: OnceLock<SsePlugin> = OnceLock::new();
+thread_local! {
+    pub(crate) static SSE_COALESCE_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
 ```
 # Path: hyperlane/plugin/sse/src/const.rs
 ```rust
@@ -38043,6 +38901,12 @@ pub(crate) const SSE_EVENT_STACK_CAP: usize = 512;
 pub(crate) const SSE_COMMENT_STACK_CAP: usize = 256;
 pub(crate) const SSE_RETRY_HINT_STACK_CAP: usize = 64;
 pub(crate) const SSE_COALESCE_MAX_BYTES: usize = 32 * 1024;
+pub(crate) const SSE_COALESCE_MAX_RETAIN: usize = 64 * 1024;
+pub(crate) const SSE_MAX_POOLED_COALESCE_BUFS: usize = 16;
+pub(crate) const SSE_HEARTBEAT_BUCKETS: usize = 16;
+pub(crate) const SSE_HEARTBEAT_MULTI_BUCKET_MIN_MS: u64 = 256;
+pub(crate) const SSE_MICROS_PER_MS: u64 = 1_000;
+pub(crate) const SSE_HEARTBEAT_MIN_STEP_MICROS: u64 = 1_000;
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\
 20212223242526272829\
@@ -38095,9 +38959,31 @@ pub(crate) struct SharedSseEvent {
     pub(crate) event: SseEvent,
     pub(crate) encoded: OnceLock<Box<[u8]>>,
 }
+pub(crate) struct SseRingEntry {
+    pub(crate) seq: u64,
+    pub(crate) event: Arc,
+    pub(crate) unread: usize,
+}
+pub(crate) struct SseTopicRing {
+    pub(crate) entries: VecDeque<SseRingEntry>,
+    pub(crate) head_seq: u64,
+    pub(crate) next_seq: u64,
+    pub(crate) subscribers: usize,
+    pub(crate) capacity: usize,
+    pub(crate) closed: bool,
+}
+pub(crate) struct SseHeartbeatWheel {
+    pub(crate) buckets: Box<[Sender<u64>]>,
+    pub(crate) phase: AtomicUsize,
+    pub(crate) alive: AtomicBool,
+}
+pub(crate) struct SseScratchBuf {
+    pub(crate) buf: Vec<u8>,
+}
 pub(crate) struct TopicState {
     pub(crate) subscribers: AtomicUsize,
-    pub(crate) sender: Sender<Arc>,
+    pub(crate) notify: Notify,
+    pub(crate) ring: Mutex<SseTopicRing>,
     pub(crate) replay: Mutex<SseReplayQueue>,
 }
 pub(crate) struct SseHubInner {
@@ -38105,17 +38991,22 @@ pub(crate) struct SseHubInner {
     pub(crate) next_seq: AtomicU64,
     pub(crate) active_topics: AtomicUsize,
     pub(crate) shards: Box<[SseShard; SSE_SHARD_COUNT]>,
+    pub(crate) heartbeats: Mutex<SseHeartbeatMap>,
 }
 #[derive(Clone)]
 pub struct SseHub {
     pub(crate) inner: Arc<SseHubInner>,
 }
+pub(crate) struct SseReplayBatch {
+    pub(crate) items: Box<[Arc]>,
+    pub(crate) next: usize,
+}
 pub struct SseSubscription {
-    pub(crate) topic: String,
+    pub(crate) topic: Arc<str>,
     pub(crate) state: Arc<TopicState>,
     pub(crate) hub: Arc<SseHubInner>,
-    pub(crate) replayed: VecDeque<Arc>,
-    pub(crate) receiver: Receiver<Arc>,
+    pub(crate) replayed: Option<Box<SseReplayBatch>>,
+    pub(crate) cursor: u64,
 }
 pub struct SseStream;
 #[derive(Clone)]
@@ -38274,6 +39165,115 @@ pub(crate) fn format_u64_string(value: u64) -> String {
 pub(crate) fn parse_last_event_id(raw: Option<&str>) -> Option<u64> {
     raw.and_then(|text: &str| text.trim().parse::<u64>().ok())
 }
+#[inline]
+pub(crate) fn take_sse_coalesce_buf() -> SseScratchBuf {
+    let buf: Vec<u8> = SSE_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        match guard.pop() {
+            Some(mut existing) => {
+                existing.clear();
+                existing
+            }
+            None => Vec::new(),
+        }
+    });
+    SseScratchBuf { buf }
+}
+#[inline]
+pub(crate) fn return_sse_coalesce_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > SSE_COALESCE_MAX_RETAIN {
+        return;
+    }
+    buf.clear();
+    SSE_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        if guard.len() < SSE_MAX_POOLED_COALESCE_BUFS {
+            guard.push(buf);
+        }
+    });
+}
+pub(crate) fn build_initial_sse_head(ctx: &mut Context, retry_ms: u64) -> Vec<u8> {
+    SseStream::prepare(ctx);
+    let mut head: Vec<u8> = ctx.get_mut_response().build_head();
+    if retry_ms > 0 {
+        head.reserve(SSE_RETRY_HINT_STACK_CAP);
+        head.extend_from_slice(SSE_COMMENT_PREFIX.as_bytes());
+        head.extend_from_slice(SSE_HEARTBEAT_COMMENT.as_bytes());
+        head.push(BYTE_LF);
+        head.extend_from_slice(SSE_FIELD_RETRY.as_bytes());
+        write_u64_decimal(retry_ms, &mut head);
+        head.push(BYTE_LF);
+        head.push(BYTE_LF);
+    }
+    head
+}
+pub(crate) async fn next_sse_action(
+    subscription: &mut SseSubscription,
+    heartbeat: &mut Option<Receiver<u64>>,
+) -> Result<SseLoopAction, SseError> {
+    loop {
+        match heartbeat {
+            None => match subscription.recv_shared().await {
+                Ok(shared) => return Ok(SseLoopAction::Event(shared)),
+                Err(SseError::Lagged(_)) => continue,
+                Err(SseError::ChannelClosed) => return Ok(SseLoopAction::Closed),
+                Err(err) => return Err(err),
+            },
+            Some(hb_rx) => {
+                select! {
+                    biased;
+                    next = subscription.recv_shared() => match next {
+                        Ok(shared) => return Ok(SseLoopAction::Event(shared)),
+                        Err(SseError::Lagged(_)) => continue,
+                        Err(SseError::ChannelClosed) => return Ok(SseLoopAction::Closed),
+                        Err(err) => return Err(err),
+                    },
+                    tick = hb_rx.changed() => {
+                        if tick.is_ok() {
+                            return Ok(SseLoopAction::Heartbeat);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+pub(crate) async fn drive_sse_heartbeat_wheel(
+    hub: Weak<SseHubInner>,
+    key: (Id, u64),
+    wheel: Arc<SseHeartbeatWheel>,
+    step: Duration,
+) {
+    let mut ticker: Interval = interval(step);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let _: Instant = ticker.tick().await;
+    let bucket_count: usize = wheel.buckets.len();
+    loop {
+        let _: Instant = ticker.tick().await;
+        if wheel.total_receivers() == 0 {
+            let Some(hub_arc) = hub.upgrade() else {
+                wheel.alive.store(false, Ordering::Release);
+                return;
+            };
+            if let Ok(mut map) = hub_arc.heartbeats.lock()
+                && wheel.total_receivers() == 0
+            {
+                wheel.alive.store(false, Ordering::Release);
+                if map
+                    .get(&key)
+                    .is_some_and(|cur: &Arc<SseHeartbeatWheel>| Arc::ptr_eq(cur, &wheel))
+                {
+                    let _: Option<Arc<SseHeartbeatWheel>> = map.remove(&key);
+                }
+                return;
+            }
+        }
+        let step_idx: usize = wheel.phase.fetch_add(1, Ordering::AcqRel) % bucket_count;
+        wheel.buckets[step_idx].send_modify(|tick: &mut u64| {
+            *tick = tick.wrapping_add(1);
+        });
+    }
+}
 ```
 # Path: hyperlane/plugin/sse/src/lib.rs
 ```rust
@@ -38291,14 +39291,17 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*, r#type::*};
 use std::{
     array::from_fn,
+    cell::{RefCell, RefMut},
     collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     hash::{BuildHasherDefault, Hasher},
+    mem::take,
+    pin::{Pin, pin},
     str::from_utf8,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -38306,11 +39309,14 @@ use {
     hyperlane::{
         CACHE_CONTROL, CONTENT_TYPE, Context, ResponseError, Stream,
         tokio::{
-            select,
-            sync::broadcast::{
-                self, Receiver, Sender,
-                error::{RecvError, TryRecvError},
+            runtime::{Handle, Id},
+            select, spawn,
+            sync::{
+                Notify,
+                futures::Notified,
+                watch::{self, Receiver, Sender},
             },
+            task::JoinHandle,
             time::{Instant, Interval, MissedTickBehavior, interval},
         },
     },
@@ -57603,17 +58609,25 @@ use super::*;
 use std::{
     collections::HashSet,
     convert::Infallible,
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{
         NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
         NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
     },
     sync::OnceLock,
+    task::{self, Poll},
     time::Duration,
 };
 use {
     hyperlane::*,
-    tokio::{spawn, sync::broadcast::error::RecvError, time::sleep},
+    tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
+        spawn,
+        sync::broadcast::error::RecvError,
+        task::{JoinHandle, yield_now},
+        time::{sleep, timeout},
+    },
     tokio_broadcast::*,
 };
 ```
@@ -57887,10 +58901,75 @@ fn broadcast_type_trait_covers_reference_identifiers() {
     let _: BroadcastType<&Infallible> = BroadcastType::Unknown;
 }
 ```
+# Path: hyperlane/plugin/websocket/tests/websocket_map/impl.rs
+```rust
+use super::*;
+impl Transport for TestWsTransport {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::ErrorKind::AddrNotAvailable.into())
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::ErrorKind::AddrNotAvailable.into())
+    }
+}
+impl AsyncRead for TestWsTransport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for TestWsTransport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+impl ServerHook for TestWsContinueHook {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+    async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+impl ServerHook for TestWsEchoHook {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+    async fn handle(self, _stream: &mut Stream, ctx: &mut Context) -> Status {
+        let body: Vec<u8> = ctx.get_request().get_body().clone();
+        ctx.get_mut_response().set_body(body);
+        Status::Continue
+    }
+}
+```
 # Path: hyperlane/plugin/websocket/tests/websocket_map/mod.rs
 ```rust
 mod r#fn;
+mod r#impl;
+mod r#struct;
+use r#struct::*;
 use super::*;
+```
+# Path: hyperlane/plugin/websocket/tests/websocket_map/struct.rs
+```rust
+use super::*;
+#[derive(Debug)]
+pub(super) struct TestWsTransport(pub(super) DuplexStream);
+pub(super) struct TestWsContinueHook;
+pub(super) struct TestWsEchoHook;
 ```
 # Path: hyperlane/plugin/websocket/tests/websocket_map/fn.rs
 ```rust
@@ -58157,6 +59236,146 @@ fn debug_renders_the_inner_broadcast_map_without_panicking() {
     let populated: String = format!("{:?}", web_socket);
     assert!(populated.contains("ptg--room"));
     assert_ne!(empty, populated);
+}
+#[tokio::test]
+async fn sparse_websocket_run_delivers_broadcasts_echoes_and_cleans_up_empty_rooms() {
+    let ws: Arc<WebSocket> = Arc::new(WebSocket::new());
+    let (server_io, mut client_io): (DuplexStream, DuplexStream) = duplex(4096);
+    let ws_task: Arc<WebSocket> = Arc::clone(&ws);
+    let room: BroadcastType<String> = BroadcastType::PointToGroup(String::from("sparse-room"));
+    let task: JoinHandle<()> = spawn(async move {
+        let mut stream: Stream = Stream::from_transport(
+            TestWsTransport(server_io),
+            RequestConfig::low_security(),
+            false,
+        );
+        let mut ctx: Context = Context::default();
+        let cfg: WebSocketConfig<'_, String> = WebSocketConfig::new(&mut stream, &mut ctx)
+            .set_broadcast_type(BroadcastType::PointToGroup(String::from("sparse-room")))
+            .set_connected_hook::<TestWsContinueHook>()
+            .set_request_hook::<TestWsEchoHook>()
+            .set_sended_hook::<TestWsContinueHook>()
+            .set_closed_hook::<TestWsContinueHook>();
+        ws_task.run(cfg).await;
+    });
+    while ws.receiver_count(room.clone()) == 0 {
+        yield_now().await;
+    }
+    assert_eq!(ws.receiver_count(room.clone()), 1usize);
+    assert_eq!(
+        ws.get_broadcast_map().receiver_count("ptg--sparse-room"),
+        None
+    );
+    assert_eq!(ws.try_send(room.clone(), "push-one").unwrap(), Some(1));
+    assert_eq!(ws.try_send(room.clone(), "push-two").unwrap(), Some(1));
+    let expected_first: Vec<u8> = WebSocketFrame::create_frame_list("push-one").concat();
+    let expected_second: Vec<u8> = WebSocketFrame::create_frame_list("push-two").concat();
+    let expected_len: usize = expected_first.len() + expected_second.len();
+    let mut received: Vec<u8> = Vec::new();
+    let mut buf: [u8; 256] = [0u8; 256];
+    while received.len() < expected_len {
+        let n: usize = timeout(Duration::from_secs(2), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        received.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(received, [expected_first, expected_second].concat());
+    let echo_frame: Vec<u8> = WebSocketFrame::create_frame_list("ping-echo").concat();
+    client_io.write_all(&echo_frame).await.unwrap();
+    let mut echoed: Vec<u8> = Vec::new();
+    while echoed.len() < echo_frame.len() {
+        let n: usize = timeout(Duration::from_secs(2), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        echoed.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(echoed, echo_frame);
+    drop(client_io);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ws.receiver_count(room), 0usize);
+}
+#[tokio::test]
+async fn sparse_websocket_run_interoperates_with_preexisting_legacy_broadcast_channel() {
+    let ws: Arc<WebSocket> = Arc::new(WebSocket::new());
+    let room: BroadcastType<String> = BroadcastType::PointToGroup(String::from("hybrid"));
+    let key: String = BroadcastType::get_key(room.clone());
+    let mut external_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 16);
+    let (server_io, mut client_io): (DuplexStream, DuplexStream) = duplex(4096);
+    let ws_task: Arc<WebSocket> = Arc::clone(&ws);
+    let task: JoinHandle<()> = spawn(async move {
+        let mut stream: Stream = Stream::from_transport(
+            TestWsTransport(server_io),
+            RequestConfig::low_security(),
+            false,
+        );
+        let mut ctx: Context = Context::default();
+        let cfg: WebSocketConfig<'_, String> = WebSocketConfig::new(&mut stream, &mut ctx)
+            .set_broadcast_type(BroadcastType::PointToGroup(String::from("hybrid")))
+            .set_connected_hook::<TestWsContinueHook>()
+            .set_request_hook::<TestWsEchoHook>()
+            .set_sended_hook::<TestWsContinueHook>()
+            .set_closed_hook::<TestWsContinueHook>();
+        ws_task.run(cfg).await;
+    });
+    while ws.receiver_count(room.clone()) < 2 {
+        yield_now().await;
+    }
+    assert_eq!(ws.receiver_count(room.clone()), 2usize);
+    assert_eq!(ws.try_send(room.clone(), "via-api").unwrap(), Some(2));
+    let expected_api: Vec<u8> = WebSocketFrame::create_frame_list("via-api").concat();
+    let mut got_api: Vec<u8> = Vec::new();
+    let mut buf: [u8; 128] = [0u8; 128];
+    while got_api.len() < expected_api.len() {
+        let n: usize = timeout(Duration::from_secs(2), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        got_api.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got_api, expected_api);
+    assert_eq!(
+        timeout(Duration::from_secs(1), external_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        b"via-api"
+    );
+    let _: Option<usize> = ws
+        .get_broadcast_map()
+        .try_send(&key, b"via-legacy".to_vec())
+        .unwrap();
+    let expected: Vec<u8> = WebSocketFrame::create_frame_list("via-legacy").concat();
+    let mut got: Vec<u8> = Vec::new();
+    while got.len() < expected.len() {
+        let n: usize = timeout(Duration::from_secs(2), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, expected);
+    assert_eq!(
+        timeout(Duration::from_secs(1), external_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        b"via-legacy"
+    );
+    drop(client_io);
+    drop(external_rx);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
 }
 ```
 # Path: hyperlane/plugin/websocket/tests/websocket/impl.rs
@@ -58537,6 +59756,11 @@ async fn main() {
     });
     server_control_hook_1.wait().await;
 }
+```
+# Path: hyperlane/plugin/websocket/src/type.rs
+```rust
+use super::*;
+pub(crate) type WsShardMap = HashMap<Arc<str>, Arc<WsRoom>, BuildHasherDefault<WsKeyHasher>>;
 ```
 # Path: hyperlane/plugin/websocket/src/impl.rs
 ```rust
@@ -59411,6 +60635,417 @@ where
         self
     }
 }
+impl Hasher for WsKeyHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = *self;
+        state
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(WS_FX_HASH_K);
+        }
+        let mut tail: &[u8] = rem;
+        if tail.len() >= 4 {
+            let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(WS_FX_HASH_K);
+            tail = &tail[4..];
+        }
+        if tail.len() >= 2 {
+            let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+            h = (h.rotate_left(5) ^ u64::from(half)).wrapping_mul(WS_FX_HASH_K);
+            tail = &tail[2..];
+        }
+        if let Some(&b) = tail.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(WS_FX_HASH_K);
+        }
+        *state = h;
+    }
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        let Self { state } = self;
+        *state = (state.rotate_left(5) ^ u64::from(i)).wrapping_mul(WS_FX_HASH_K);
+    }
+}
+impl Drop for WsScratchBuf {
+    fn drop(&mut self) {
+        let Self { buf } = self;
+        return_ws_coalesce_buf(take(buf));
+    }
+}
+impl WsRoomRing {
+    #[inline]
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            head_seq: 0,
+            next_seq: 0,
+            subscribers: 0,
+            capacity: capacity.max(1),
+            closed: false,
+        }
+    }
+    #[inline]
+    fn reclaim_consumed_front(&mut self) {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            ..
+        } = self;
+        while entries
+            .front()
+            .is_some_and(|entry: &WsRoomEntry| entry.unread == 0)
+        {
+            let _: Option<WsRoomEntry> = entries.pop_front();
+        }
+        *head_seq = entries
+            .front()
+            .map_or(*next_seq, |entry: &WsRoomEntry| entry.seq);
+        if entries.is_empty() && entries.capacity() > 0 {
+            *entries = VecDeque::new();
+        }
+    }
+    #[inline]
+    pub(crate) fn subscribe(&mut self) -> u64 {
+        let Self {
+            subscribers,
+            next_seq,
+            ..
+        } = self;
+        *subscribers += 1;
+        *next_seq
+    }
+    #[inline]
+    pub(crate) fn push(&mut self, frame: Arc<[u8]>) -> usize {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            subscribers,
+            capacity,
+            closed,
+        } = self;
+        if *subscribers == 0 || *closed {
+            return 0;
+        }
+        if entries.len() >= *capacity {
+            let _: Option<WsRoomEntry> = entries.pop_front();
+            *head_seq = entries
+                .front()
+                .map_or(*next_seq, |entry: &WsRoomEntry| entry.seq);
+        }
+        let seq: u64 = *next_seq;
+        if entries.is_empty() {
+            *head_seq = seq;
+        }
+        let receiver_count: usize = *subscribers;
+        entries.push_back(WsRoomEntry {
+            seq,
+            frame,
+            unread: receiver_count,
+        });
+        *next_seq = seq + 1;
+        receiver_count
+    }
+    #[inline]
+    pub(crate) fn try_pop(&mut self, cursor: &mut u64) -> Option<WsRoomRecv> {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            closed,
+            ..
+        } = self;
+        if *cursor < *head_seq {
+            *cursor = *head_seq;
+            return Some(WsRoomRecv::Lagged);
+        }
+        if *cursor >= *next_seq {
+            if *closed {
+                return Some(WsRoomRecv::Closed);
+            }
+            return None;
+        }
+        let offset: usize = (*cursor - *head_seq) as usize;
+        let frame: Arc<[u8]> = Arc::clone(&entries[offset].frame);
+        entries[offset].unread = entries[offset].unread.saturating_sub(1);
+        *cursor += 1;
+        if offset == 0 && entries[0].unread == 0 {
+            self.reclaim_consumed_front();
+        }
+        Some(WsRoomRecv::Frame(frame))
+    }
+    #[inline]
+    pub(crate) fn unsubscribe(&mut self, cursor: u64) {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            subscribers,
+            ..
+        } = self;
+        *subscribers = subscribers.saturating_sub(1);
+        let start_seq: u64 = cursor.max(*head_seq);
+        if start_seq < *next_seq {
+            let start_idx: usize = (start_seq - *head_seq) as usize;
+            for entry in entries.iter_mut().skip(start_idx) {
+                entry.unread = entry.unread.saturating_sub(1);
+            }
+            self.reclaim_consumed_front();
+        }
+    }
+}
+impl SparseWsHubInner {
+    pub(crate) fn new() -> Self {
+        let shards: Box<[WsShard; WS_SHARD_COUNT]> = Box::new(from_fn(|_: usize| WsShard {
+            map: RwLock::new(HashMap::default()),
+        }));
+        Self { shards }
+    }
+    pub(crate) fn clone_snapshot(&self) -> Self {
+        let Self { shards } = self;
+        let cloned: Box<[WsShard; WS_SHARD_COUNT]> = Box::new(from_fn(|idx: usize| {
+            let entries: WsShardMap = shards[idx]
+                .map
+                .read()
+                .map(|guard: RwLockReadGuard<'_, WsShardMap>| guard.clone())
+                .unwrap_or_default();
+            WsShard {
+                map: RwLock::new(entries),
+            }
+        }));
+        Self { shards: cloned }
+    }
+    pub(crate) fn subscribe(self: &Arc<Self>, key: &str, capacity: usize) -> SparseWsSubscription {
+        let Self { shards } = self.as_ref();
+        let shard_idx: usize = ws_shard_index(key);
+        let shard: &RwLock<WsShardMap> = &shards[shard_idx].map;
+        let (room_key, room): (Arc<str>, Arc<WsRoom>) = if let Ok(read_map) = shard.read()
+            && let Some((existing_key, existing_room)) = read_map.get_key_value(key)
+        {
+            (Arc::clone(existing_key), Arc::clone(existing_room))
+        } else if let Ok(mut write_map) = shard.write() {
+            if let Some((existing_key, existing_room)) = write_map.get_key_value(key) {
+                (Arc::clone(existing_key), Arc::clone(existing_room))
+            } else {
+                let created_key: Arc<str> = Arc::from(key);
+                let created_room: Arc<WsRoom> = Arc::new(WsRoom {
+                    subscribers: AtomicUsize::new(0),
+                    notify: Notify::new(),
+                    ring: Mutex::new(WsRoomRing::new(capacity)),
+                });
+                let _: Option<Arc<WsRoom>> =
+                    write_map.insert(Arc::clone(&created_key), Arc::clone(&created_room));
+                (created_key, created_room)
+            }
+        } else {
+            let created_key: Arc<str> = Arc::from(key);
+            let created_room: Arc<WsRoom> = Arc::new(WsRoom {
+                subscribers: AtomicUsize::new(0),
+                notify: Notify::new(),
+                ring: Mutex::new(WsRoomRing::new(capacity)),
+            });
+            (created_key, created_room)
+        };
+        let cursor: u64 = room
+            .ring
+            .lock()
+            .map(|mut ring: MutexGuard<'_, WsRoomRing>| ring.subscribe())
+            .unwrap_or(0);
+        room.subscribers.fetch_add(1, Ordering::Release);
+        SparseWsSubscription {
+            key: room_key,
+            room,
+            hub: Arc::clone(self),
+            cursor,
+        }
+    }
+    #[inline]
+    pub(crate) fn receiver_count(&self, key: &str) -> usize {
+        let Self { shards } = self;
+        let shard_idx: usize = ws_shard_index(key);
+        shards[shard_idx]
+            .map
+            .read()
+            .ok()
+            .and_then(|map: RwLockReadGuard<'_, WsShardMap>| {
+                map.get(key)
+                    .map(|room: &Arc<WsRoom>| room.subscribers.load(Ordering::Acquire))
+            })
+            .unwrap_or(0)
+    }
+    #[inline]
+    pub(crate) fn try_send_payload(&self, key: &str, payload: &[u8]) -> Option<usize> {
+        let Self { shards } = self;
+        let shard_idx: usize = ws_shard_index(key);
+        let room: Arc<WsRoom> = shards[shard_idx]
+            .map
+            .read()
+            .ok()
+            .and_then(|map: RwLockReadGuard<'_, WsShardMap>| map.get(key).cloned())?;
+        if room.subscribers.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let frame: Arc<[u8]> = build_ws_server_frames(payload);
+        let delivered: usize = room
+            .ring
+            .lock()
+            .map(|mut ring: MutexGuard<'_, WsRoomRing>| ring.push(frame))
+            .unwrap_or(0);
+        if delivered > 0 {
+            room.notify.notify_waiters();
+            return Some(delivered);
+        }
+        None
+    }
+    pub(crate) fn room_count(&self) -> usize {
+        let Self { shards } = self;
+        let mut total: usize = 0;
+        for shard in shards.iter() {
+            if let Ok(map) = shard.map.read() {
+                total += map.len();
+            }
+        }
+        total
+    }
+}
+impl Clone for SparseWsHub {
+    fn clone(&self) -> Self {
+        let Self { inner } = self;
+        let next: OnceLock<Arc<SparseWsHubInner>> = OnceLock::new();
+        if let Some(existing) = inner.get() {
+            let _: Result<(), Arc<SparseWsHubInner>> =
+                next.set(Arc::new(existing.clone_snapshot()));
+        }
+        Self { inner: next }
+    }
+}
+impl SparseWsHub {
+    #[inline]
+    pub(crate) fn subscribe(&self, key: &str, capacity: usize) -> SparseWsSubscription {
+        let Self { inner } = self;
+        let hub: &Arc<SparseWsHubInner> = inner.get_or_init(|| Arc::new(SparseWsHubInner::new()));
+        hub.subscribe(key, capacity)
+    }
+    #[inline]
+    pub(crate) fn receiver_count(&self, key: &str) -> usize {
+        let Self { inner } = self;
+        inner
+            .get()
+            .map_or(0, |hub: &Arc<SparseWsHubInner>| hub.receiver_count(key))
+    }
+    #[inline]
+    pub(crate) fn try_send_payload(&self, key: &str, payload: &[u8]) -> Option<usize> {
+        let Self { inner } = self;
+        inner
+            .get()
+            .and_then(|hub: &Arc<SparseWsHubInner>| hub.try_send_payload(key, payload))
+    }
+    pub(crate) fn room_count(&self) -> usize {
+        let Self { inner } = self;
+        inner
+            .get()
+            .map_or(0, |hub: &Arc<SparseWsHubInner>| hub.room_count())
+    }
+}
+impl SparseWsSubscription {
+    #[inline]
+    pub(crate) fn try_recv(&mut self) -> Option<WsRoomRecv> {
+        let Self { room, cursor, .. } = self;
+        match room.ring.lock() {
+            Ok(mut ring) => ring.try_pop(cursor),
+            Err(_) => Some(WsRoomRecv::Closed),
+        }
+    }
+    pub(crate) async fn recv(&mut self) -> WsRoomRecv {
+        loop {
+            if let Some(item) = self.try_recv() {
+                return item;
+            }
+            let Self { room, cursor, .. } = self;
+            let notified: Notified<'_> = room.notify.notified();
+            let mut pinned: Pin<&mut Notified<'_>> = pin!(notified);
+            pinned.as_mut().enable();
+            if let Some(item) = match room.ring.lock() {
+                Ok(mut ring) => ring.try_pop(cursor),
+                Err(_) => Some(WsRoomRecv::Closed),
+            } {
+                return item;
+            }
+            pinned.await;
+        }
+    }
+    #[inline]
+    pub(crate) fn drain_queued_into(&mut self, out: &mut Vec<u8>, max_bytes: usize) -> bool {
+        let Self { room, cursor, .. } = self;
+        let Ok(mut ring) = room.ring.lock() else {
+            return true;
+        };
+        while out.len() < max_bytes {
+            match ring.try_pop(cursor) {
+                Some(WsRoomRecv::Frame(frame)) => out.extend_from_slice(&frame),
+                Some(WsRoomRecv::Lagged) => continue,
+                Some(WsRoomRecv::Closed) => return true,
+                None => break,
+            }
+        }
+        false
+    }
+}
+impl Drop for SparseWsSubscription {
+    fn drop(&mut self) {
+        let Self {
+            key,
+            room,
+            hub,
+            cursor,
+        } = self;
+        if let Ok(mut ring) = room.ring.lock() {
+            ring.unsubscribe(*cursor);
+        }
+        if room.subscribers.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        let shard_idx: usize = ws_shard_index(key);
+        if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
+            && let Some(current) = write_map.get(key.as_ref())
+            && Arc::ptr_eq(current, room)
+            && current.subscribers.load(Ordering::Acquire) == 0
+        {
+            let _: Option<Arc<WsRoom>> = write_map.remove(key.as_ref());
+        }
+    }
+}
+impl Clone for WebSocket {
+    fn clone(&self) -> Self {
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        Self {
+            broadcast_map: broadcast_map.clone(),
+            sparse_hub: sparse_hub.clone(),
+        }
+    }
+}
+impl Debug for WebSocket {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        formatter
+            .debug_struct(WS_DEBUG_STRUCT_NAME)
+            .field(WS_DEBUG_BROADCAST_FIELD, broadcast_map)
+            .field(WS_DEBUG_SPARSE_ROOMS_FIELD, &sparse_hub.room_count())
+            .finish()
+    }
+}
 impl WebSocket {
     #[inline(always)]
     pub fn new() -> Self {
@@ -59421,8 +61056,15 @@ impl WebSocket {
     where
         B: BroadcastTypeTrait,
     {
-        broadcast_type
-            .with_key(|key: &str| self.get_broadcast_map().receiver_count(key).unwrap_or(0))
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        broadcast_type.with_key(|key: &str| {
+            sparse_hub
+                .receiver_count(key)
+                .saturating_add(broadcast_map.receiver_count(key).unwrap_or(0))
+        })
     }
     #[inline(always)]
     pub fn receiver_count_before_connected<B>(&self, broadcast_type: BroadcastType<B>) -> usize
@@ -59440,6 +61082,49 @@ impl WebSocket {
         let count: usize = self.receiver_count(broadcast_type);
         count.clamp(1, usize::MAX) - 1
     }
+    #[inline]
+    fn try_send_by_key(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+    ) -> Result<Option<usize>, SendError<Vec<u8>>> {
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        let sparse_sent: Option<usize> = sparse_hub.try_send_payload(key, &data);
+        let legacy_exists: bool = broadcast_map.receiver_count(key).is_some();
+        if !legacy_exists {
+            return Ok(sparse_sent);
+        }
+        match broadcast_map.try_send(key, data) {
+            Ok(Some(legacy_count)) => Ok(Some(sparse_sent.unwrap_or(0) + legacy_count)),
+            Ok(None) => Ok(sparse_sent),
+            Err(err) => match sparse_sent {
+                Some(sparse_count) => Ok(Some(sparse_count)),
+                None => Err(err),
+            },
+        }
+    }
+    #[inline]
+    fn try_send_slice(&self, key: &str, data: &[u8]) -> Result<Option<usize>, SendError<Vec<u8>>> {
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        let sparse_sent: Option<usize> = sparse_hub.try_send_payload(key, data);
+        if broadcast_map.receiver_count(key).is_none() {
+            return Ok(sparse_sent);
+        }
+        match broadcast_map.try_send(key, data.to_vec()) {
+            Ok(Some(legacy_count)) => Ok(Some(sparse_sent.unwrap_or(0) + legacy_count)),
+            Ok(None) => Ok(sparse_sent),
+            Err(err) => match sparse_sent {
+                Some(sparse_count) => Ok(Some(sparse_count)),
+                None => Err(err),
+            },
+        }
+    }
     #[inline(always)]
     pub fn try_send<T, B>(
         &self,
@@ -59450,7 +61135,7 @@ impl WebSocket {
         T: Into<Vec<u8>>,
         B: BroadcastTypeTrait,
     {
-        broadcast_type.with_key(|key: &str| self.get_broadcast_map().try_send(key, data.into()))
+        broadcast_type.with_key(|key: &str| self.try_send_by_key(key, data.into()))
     }
     #[inline(always)]
     pub fn send<T, B>(&self, broadcast_type: BroadcastType<B>, data: T) -> Option<usize>
@@ -59459,6 +61144,126 @@ impl WebSocket {
         B: BroadcastTypeTrait,
     {
         self.try_send(broadcast_type, data).unwrap()
+    }
+    #[cold]
+    async fn run_legacy_connection(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        key: String,
+        mut legacy_rx: Receiver<Vec<u8>>,
+        connected_hook: ServerHookHandler,
+        hooks: (ServerHookHandler, ServerHookHandler, ServerHookHandler),
+    ) {
+        let (request_hook, sended_hook, closed_hook): (
+            ServerHookHandler,
+            ServerHookHandler,
+            ServerHookHandler,
+        ) = hooks;
+        let Self { broadcast_map, .. } = self;
+        let mut closed_called: bool = false;
+        let connected: bool = connected_hook(stream, ctx).await.is_continue();
+        drop(connected_hook);
+        if connected {
+            loop {
+                tokio::select! {
+                    request_res = stream.try_get_websocket_request() => {
+                        if let Ok(body) = request_res {
+                            ctx.get_mut_request().set_body(body);
+                            let is_reject: bool = request_hook(stream, ctx).await.is_reject();
+                            let is_err: bool =
+                                self.try_send_slice(&key, ctx.get_response().get_body()).is_err();
+                            if is_err || sended_hook(stream, ctx).await.is_reject() || is_reject {
+                                break;
+                            }
+                        } else {
+                            closed_called = true;
+                            ctx.get_mut_response().get_mut_body().clear();
+                            closed_hook(stream, ctx).await;
+                            if !ctx.get_response().get_body().is_empty() {
+                                let _: Result<Option<usize>, SendError<Vec<u8>>> =
+                                    self.try_send_slice(&key, ctx.get_response().get_body());
+                                let _: Status = sended_hook(stream, ctx).await;
+                            }
+                            break;
+                        }
+                    },
+                    msg_res = legacy_rx.recv() => {
+                        match msg_res {
+                            Ok(raw) => {
+                                if !send_legacy_ws_frames(stream, &mut legacy_rx, raw).await {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        }
+        if !closed_called {
+            ctx.get_mut_response().get_mut_body().clear();
+            closed_hook(stream, ctx).await;
+            if !ctx.get_response().get_body().is_empty() {
+                let body: Vec<u8> = take(ctx.get_mut_response().get_mut_body());
+                let _: Result<Option<usize>, SendError<Vec<u8>>> = self.try_send_by_key(&key, body);
+            }
+        }
+        drop(legacy_rx);
+        if broadcast_map.receiver_count(&key) == Some(0) {
+            let _: Option<Broadcast<Vec<u8>>> = broadcast_map.unsubscribe(&key);
+        }
+        stream.set_closed(true);
+    }
+    async fn run_sparse_loop(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        sub: &mut SparseWsSubscription,
+        hooks: (&ServerHookHandler, &ServerHookHandler, &ServerHookHandler),
+    ) -> bool {
+        let (request_hook, sended_hook, closed_hook): (
+            &ServerHookHandler,
+            &ServerHookHandler,
+            &ServerHookHandler,
+        ) = hooks;
+        loop {
+            tokio::select! {
+                request_res = stream.try_get_websocket_request() => {
+                    if let Ok(body) = request_res {
+                        ctx.get_mut_request().set_body(body);
+                        let is_reject: bool = request_hook(stream, ctx).await.is_reject();
+                        let is_err: bool = self
+                            .try_send_slice(&sub.key, ctx.get_response().get_body())
+                            .is_err();
+                        if is_err || sended_hook(stream, ctx).await.is_reject() || is_reject {
+                            return false;
+                        }
+                    } else {
+                        ctx.get_mut_response().get_mut_body().clear();
+                        closed_hook(stream, ctx).await;
+                        if !ctx.get_response().get_body().is_empty() {
+                            let _: Result<Option<usize>, SendError<Vec<u8>>> =
+                                self.try_send_slice(&sub.key, ctx.get_response().get_body());
+                            let _: Status = sended_hook(stream, ctx).await;
+                        }
+                        return true;
+                    }
+                },
+                recv_step = sub.recv() => {
+                    match recv_step {
+                        WsRoomRecv::Frame(frame) => {
+                            if !send_sparse_ws_frame(stream, sub, frame).await {
+                                return false;
+                            }
+                        }
+                        WsRoomRecv::Lagged => continue,
+                        WsRoomRecv::Closed => return false,
+                    }
+                }
+            }
+        }
     }
     pub async fn run<B>(&self, websocket_config: WebSocketConfig<'_, B>)
     where
@@ -59478,79 +61283,44 @@ impl WebSocket {
             stream.set_closed(true);
             return;
         }
-        let key: String = BroadcastType::get_key(broadcast_type);
-        let mut receiver: Receiver<Vec<u8>> =
-            self.get_broadcast_map().subscribe_or_insert(&key, capacity);
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        let legacy_choice: Option<(String, Receiver<Vec<u8>>)> =
+            broadcast_type.with_key(|key: &str| {
+                broadcast_map
+                    .subscribe(key)
+                    .map(|rx: Receiver<Vec<u8>>| (key.to_owned(), rx))
+            });
+        if let Some((legacy_key, legacy_rx)) = legacy_choice {
+            drop(broadcast_type);
+            Box::pin(self.run_legacy_connection(
+                stream,
+                ctx,
+                legacy_key,
+                legacy_rx,
+                connected_hook,
+                (request_hook, sended_hook, closed_hook),
+            ))
+            .await;
+            return;
+        }
+        let mut sub: SparseWsSubscription =
+            broadcast_type.with_key(|key: &str| sparse_hub.subscribe(key, capacity));
+        drop(broadcast_type);
         let mut closed_called: bool = false;
-        let mut frame_buf: Vec<u8> = Vec::new();
-        if connected_hook(stream, ctx).await.is_continue() {
-            loop {
-                tokio::select! {
-                    request_res = stream.try_get_websocket_request() => {
-                        if let Ok(body) = request_res {
-                            ctx.get_mut_request().set_body(body);
-                            let is_reject: bool = request_hook(stream, ctx).await.is_reject();
-                            let body: Vec<u8> = ctx.get_response().get_body().clone();
-                            let is_err: bool = self.get_broadcast_map().try_send(&key, body).is_err();
-                            if is_err || sended_hook(stream, ctx).await.is_reject() || is_reject {
-                                break;
-                            }
-                        } else {
-                            closed_called = true;
-                            ctx.get_mut_response().get_mut_body().clear();
-                            closed_hook(stream, ctx).await;
-                            if !ctx.get_response().get_body().is_empty() {
-                                let body: Vec<u8> = ctx.get_response().get_body().clone();
-                                let _: Result<Option<usize>, SendError<Vec<u8>>> =
-                                    self.get_broadcast_map().try_send(&key, body);
-                                let _: Status = sended_hook(stream, ctx).await;
-                            }
-                            break;
-                        }
-                    },
-                    msg_res = receiver.recv() => {
-                        match msg_res {
-                            Ok(msg) => {
-                                frame_buf.clear();
-                                let queued: usize = receiver.len().min(WS_COALESCE_EST_MAX_MSGS);
-                                let est: usize = msg
-                                    .len()
-                                    .saturating_add(4)
-                                    .saturating_mul(queued + 1)
-                                    .min(WS_COALESCE_MAX_BYTES);
-                                if frame_buf.capacity() < est {
-                                    frame_buf.reserve_exact(est);
-                                }
-                                append_ws_server_frames(&msg, &mut frame_buf);
-                                let mut closed_after_send: bool = false;
-                                while frame_buf.len() < WS_COALESCE_MAX_BYTES {
-                                    match receiver.try_recv() {
-                                        Ok(next_msg) => {
-                                            append_ws_server_frames(&next_msg, &mut frame_buf);
-                                        }
-                                        Err(TryRecvError::Lagged(_)) => continue,
-                                        Err(TryRecvError::Empty) => break,
-                                        Err(TryRecvError::Closed) => {
-                                            closed_after_send = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                let send_ok: bool = stream.try_send(&frame_buf).await.is_ok();
-                                if frame_buf.capacity() > WS_FRAME_BUF_MAX_RETAIN {
-                                    frame_buf = Vec::new();
-                                }
-                                if send_ok && !closed_after_send {
-                                    continue;
-                                }
-                                break;
-                            }
-                            Err(RecvError::Lagged(_)) => continue,
-                            Err(RecvError::Closed) => break,
-                        }
-                    }
-                }
-            }
+        let connected: bool = connected_hook(stream, ctx).await.is_continue();
+        drop(connected_hook);
+        if connected {
+            closed_called = self
+                .run_sparse_loop(
+                    stream,
+                    ctx,
+                    &mut sub,
+                    (&request_hook, &sended_hook, &closed_hook),
+                )
+                .await;
         }
         if !closed_called {
             ctx.get_mut_response().get_mut_body().clear();
@@ -59558,12 +61328,13 @@ impl WebSocket {
             if !ctx.get_response().get_body().is_empty() {
                 let body: Vec<u8> = take(ctx.get_mut_response().get_mut_body());
                 let _: Result<Option<usize>, SendError<Vec<u8>>> =
-                    self.get_broadcast_map().try_send(&key, body);
+                    self.try_send_by_key(&sub.key, body);
             }
         }
-        drop(receiver);
-        if self.get_broadcast_map().receiver_count(&key) == Some(0) {
-            let _: Option<Broadcast<Vec<u8>>> = self.get_broadcast_map().unsubscribe(&key);
+        let key: Arc<str> = Arc::clone(&sub.key);
+        drop(sub);
+        if broadcast_map.receiver_count(key.as_ref()) == Some(0) {
+            let _: Option<Broadcast<Vec<u8>>> = broadcast_map.unsubscribe(key.as_ref());
         }
         stream.set_closed(true);
     }
@@ -59592,11 +61363,19 @@ pub enum BroadcastType<T: BroadcastTypeTrait> {
     PointToGroup(T),
     Unknown,
 }
+pub(crate) enum WsRoomRecv {
+    Frame(Arc<[u8]>),
+    Lagged,
+    Closed,
+}
 ```
 # Path: hyperlane/plugin/websocket/src/static.rs
 ```rust
 use super::*;
 pub(crate) static WEBSOCKET_PLUGIN: OnceLock<WebSocketPlugin> = OnceLock::new();
+thread_local! {
+    pub(crate) static WS_COALESCE_BUF_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
 ```
 # Path: hyperlane/plugin/websocket/src/const.rs
 ```rust
@@ -59617,14 +61396,26 @@ pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 70717273747576777879\
 80818283848586878889\
 90919293949596979899";
-pub(crate) const WS_COALESCE_EST_MAX_MSGS: usize = 64;
 pub(crate) const WS_COALESCE_MAX_BYTES: usize = 64 * 1024;
-pub(crate) const WS_FRAME_BUF_MAX_RETAIN: usize = 128 * 1024;
+pub(crate) const WS_FRAME_BUF_MAX_RETAIN: usize = 64 * 1024;
+pub(crate) const WS_MAX_POOLED_COALESCE_BUFS: usize = 16;
+pub(crate) const WS_FRAME_STACK_CAP: usize = 512;
+pub(crate) const WS_SHARD_COUNT: usize = 64;
+pub(crate) const WS_FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 pub(crate) const WS_EMPTY_TEXT_FRAME: [u8; 2] = [0x81, 0x00];
 pub(crate) const WS_FIN_BIT: u8 = 0x80;
 pub(crate) const WS_OPCODE_CONTINUATION: u8 = 0x00;
 pub(crate) const WS_OPCODE_TEXT: u8 = 0x01;
 pub(crate) const WS_OPCODE_BINARY: u8 = 0x02;
+pub(crate) const WS_UTF8_CONT_MASK: u8 = 0xC0;
+pub(crate) const WS_UTF8_CONT_PREFIX: u8 = 0x80;
+pub(crate) const WS_LEN_EXT16: u8 = 126;
+pub(crate) const WS_LEN_EXT64: u8 = 127;
+pub(crate) const WS_LEN_SHORT_LIMIT: usize = 126;
+pub(crate) const WS_NON_FIN_BIT: u8 = 0x00;
+pub(crate) const WS_DEBUG_STRUCT_NAME: &str = "WebSocket";
+pub(crate) const WS_DEBUG_BROADCAST_FIELD: &str = "broadcast_map";
+pub(crate) const WS_DEBUG_SPARSE_ROOMS_FIELD: &str = "sparse_rooms";
 ```
 # Path: hyperlane/plugin/websocket/src/struct.rs
 ```rust
@@ -59633,9 +61424,55 @@ pub(crate) struct StackKeyWriter<'a> {
     pub(crate) buf: &'a mut [u8],
     pub(crate) len: usize,
 }
-#[derive(Clone, Data, Debug, Default)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WsKeyHasher {
+    pub(crate) state: u64,
+}
+pub(crate) struct WsRoomEntry {
+    pub(crate) seq: u64,
+    pub(crate) frame: Arc<[u8]>,
+    pub(crate) unread: usize,
+}
+pub(crate) struct WsRoomRing {
+    pub(crate) entries: VecDeque<WsRoomEntry>,
+    pub(crate) head_seq: u64,
+    pub(crate) next_seq: u64,
+    pub(crate) subscribers: usize,
+    pub(crate) capacity: usize,
+    pub(crate) closed: bool,
+}
+pub(crate) struct WsRoom {
+    pub(crate) subscribers: AtomicUsize,
+    pub(crate) notify: Notify,
+    pub(crate) ring: Mutex<WsRoomRing>,
+}
+#[repr(align(64))]
+pub(crate) struct WsShard {
+    pub(crate) map: RwLock<WsShardMap>,
+}
+pub(crate) struct SparseWsHubInner {
+    pub(crate) shards: Box<[WsShard; WS_SHARD_COUNT]>,
+}
+#[derive(Default)]
+pub(crate) struct SparseWsHub {
+    pub(crate) inner: OnceLock<Arc<SparseWsHubInner>>,
+}
+pub(crate) struct SparseWsSubscription {
+    pub(crate) key: Arc<str>,
+    pub(crate) room: Arc<WsRoom>,
+    pub(crate) hub: Arc<SparseWsHubInner>,
+    pub(crate) cursor: u64,
+}
+pub(crate) struct WsScratchBuf {
+    pub(crate) buf: Vec<u8>,
+}
+#[derive(Data, Default)]
 pub struct WebSocket {
     pub(crate) broadcast_map: BroadcastMap<Vec<u8>>,
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) sparse_hub: SparseWsHub,
 }
 #[derive(Clone, Debug, Default)]
 pub struct WebSocketPlugin {
@@ -59789,13 +61626,13 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         WS_OPCODE_BINARY
     };
     if total_len <= MAX_FRAME_SIZE {
-        let hdr_len: usize = if total_len < 126 { 2 } else { 4 };
+        let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
         out.reserve(hdr_len + total_len);
         out.push(WS_FIN_BIT | base_opcode);
-        if total_len < 126 {
+        if total_len < WS_LEN_SHORT_LIMIT {
             out.push(total_len as u8);
         } else {
-            out.push(126);
+            out.push(WS_LEN_EXT16);
             out.extend_from_slice(&(total_len as u16).to_be_bytes());
         }
         out.extend_from_slice(data);
@@ -59809,7 +61646,9 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         let remaining: usize = total_len - offset;
         let mut frame_size: usize = remaining.min(MAX_FRAME_SIZE);
         if is_valid_utf8 && frame_size < remaining {
-            while frame_size > 0 && (data[offset + frame_size] & 0xC0) == 0x80 {
+            while frame_size > 0
+                && (data[offset + frame_size] & WS_UTF8_CONT_MASK) == WS_UTF8_CONT_PREFIX
+            {
                 frame_size -= 1;
             }
             if frame_size == 0 {
@@ -59822,18 +61661,18 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
             WS_OPCODE_CONTINUATION
         };
         let fin: u8 = if remaining > frame_size {
-            0x00
+            WS_NON_FIN_BIT
         } else {
             WS_FIN_BIT
         };
         out.push(fin | opcode);
-        if frame_size < 126 {
+        if frame_size < WS_LEN_SHORT_LIMIT {
             out.push(frame_size as u8);
         } else if frame_size <= usize::from(u16::MAX) {
-            out.push(126);
+            out.push(WS_LEN_EXT16);
             out.extend_from_slice(&(frame_size as u16).to_be_bytes());
         } else {
-            out.push(127);
+            out.push(WS_LEN_EXT64);
             out.extend_from_slice(&(frame_size as u64).to_be_bytes());
         }
         let end: usize = offset + frame_size;
@@ -59841,6 +61680,140 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         offset = end;
         is_first_frame = false;
     }
+}
+#[inline(always)]
+pub(crate) fn ws_shard_index(key: &str) -> usize {
+    let mut hasher: WsKeyHasher = WsKeyHasher::default();
+    hasher.write(key.as_bytes());
+    let h: u64 = hasher.finish();
+    (((h >> 32) ^ h) as usize) & (WS_SHARD_COUNT - 1)
+}
+#[inline]
+pub(crate) fn take_ws_coalesce_buf() -> WsScratchBuf {
+    let buf: Vec<u8> = WS_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        match guard.pop() {
+            Some(mut existing) => {
+                existing.clear();
+                existing
+            }
+            None => Vec::new(),
+        }
+    });
+    WsScratchBuf { buf }
+}
+#[inline]
+pub(crate) fn return_ws_coalesce_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > WS_FRAME_BUF_MAX_RETAIN {
+        return;
+    }
+    buf.clear();
+    WS_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        if guard.len() < WS_MAX_POOLED_COALESCE_BUFS {
+            guard.push(buf);
+        }
+    });
+}
+#[inline]
+pub(crate) fn build_ws_server_frames(data: &[u8]) -> Arc<[u8]> {
+    let total_len: usize = data.len();
+    if total_len == 0 {
+        return Arc::from(WS_EMPTY_TEXT_FRAME.as_slice());
+    }
+    let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
+    if total_len <= MAX_FRAME_SIZE && hdr_len + total_len <= WS_FRAME_STACK_CAP {
+        let opcode: u8 = if from_utf8(data).is_ok() {
+            WS_OPCODE_TEXT
+        } else {
+            WS_OPCODE_BINARY
+        };
+        let mut stack: [u8; WS_FRAME_STACK_CAP] = [0u8; WS_FRAME_STACK_CAP];
+        stack[0] = WS_FIN_BIT | opcode;
+        if total_len < WS_LEN_SHORT_LIMIT {
+            stack[1] = total_len as u8;
+        } else {
+            let len_bytes: [u8; 2] = (total_len as u16).to_be_bytes();
+            stack[1] = WS_LEN_EXT16;
+            stack[2] = len_bytes[0];
+            stack[3] = len_bytes[1];
+        }
+        let end: usize = hdr_len + total_len;
+        stack[hdr_len..end].copy_from_slice(data);
+        return Arc::from(&stack[..end]);
+    }
+    let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
+    append_ws_server_frames(data, &mut scratch.buf);
+    Arc::from(scratch.buf.as_slice())
+}
+#[cold]
+async fn send_sparse_ws_burst(
+    stream: &mut Stream,
+    sub: &mut SparseWsSubscription,
+    first_frame: Arc<[u8]>,
+    second_frame: Arc<[u8]>,
+) -> bool {
+    let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
+    scratch.buf.extend_from_slice(&first_frame);
+    drop(first_frame);
+    scratch.buf.extend_from_slice(&second_frame);
+    drop(second_frame);
+    let closed_after: bool = sub.drain_queued_into(&mut scratch.buf, WS_COALESCE_MAX_BYTES);
+    let send_ok: bool = stream.try_send(&scratch.buf).await.is_ok();
+    send_ok && !closed_after
+}
+pub(crate) async fn send_sparse_ws_frame(
+    stream: &mut Stream,
+    sub: &mut SparseWsSubscription,
+    first_frame: Arc<[u8]>,
+) -> bool {
+    let mut closed_after: bool = false;
+    let mut second_frame: Option<Arc<[u8]>> = None;
+    if first_frame.len() < WS_COALESCE_MAX_BYTES {
+        loop {
+            match sub.try_recv() {
+                Some(WsRoomRecv::Frame(frame)) => {
+                    second_frame = Some(frame);
+                    break;
+                }
+                Some(WsRoomRecv::Lagged) => continue,
+                Some(WsRoomRecv::Closed) => {
+                    closed_after = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    let Some(second) = second_frame else {
+        let send_ok: bool = stream.try_send(&*first_frame).await.is_ok();
+        return send_ok && !closed_after;
+    };
+    Box::pin(send_sparse_ws_burst(stream, sub, first_frame, second)).await
+}
+#[cold]
+pub(crate) async fn send_legacy_ws_frames(
+    stream: &mut Stream,
+    legacy_rx: &mut Receiver<Vec<u8>>,
+    first_raw: Vec<u8>,
+) -> bool {
+    let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
+    append_ws_server_frames(&first_raw, &mut scratch.buf);
+    drop(first_raw);
+    let mut closed_after: bool = false;
+    while scratch.buf.len() < WS_COALESCE_MAX_BYTES {
+        match legacy_rx.try_recv() {
+            Ok(next_raw) => append_ws_server_frames(&next_raw, &mut scratch.buf),
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Closed) => {
+                closed_after = true;
+                break;
+            }
+        }
+    }
+    let send_ok: bool = stream.try_send(&scratch.buf).await.is_ok();
+    send_ok && !closed_after
 }
 ```
 # Path: hyperlane/plugin/websocket/src/trait.rs
@@ -59872,28 +61845,41 @@ mod r#impl;
 mod r#static;
 mod r#struct;
 mod r#trait;
+mod r#type;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
 pub use {r#enum::*, r#struct::*, r#trait::*};
-pub(crate) use {r#const::*, r#fn::*, r#static::*};
+pub(crate) use {r#const::*, r#fn::*, r#static::*, r#type::*};
 use std::{
+    array::from_fn,
+    cell::{RefCell, RefMut},
+    collections::{HashMap, VecDeque},
     convert::Infallible,
-    fmt::{self, Write},
+    fmt::{self, Debug, Formatter, Write},
+    hash::{BuildHasherDefault, Hasher},
     mem::take,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{
         NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
         NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
     },
+    pin::{Pin, pin},
     str::from_utf8,
-    sync::OnceLock,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use {
     hyperlane::{
-        tokio::sync::broadcast::{
-            Receiver,
-            error::{RecvError, SendError, TryRecvError},
+        tokio::sync::{
+            Notify,
+            broadcast::{
+                Receiver,
+                error::{RecvError, SendError, TryRecvError},
+            },
+            futures::Notified,
         },
         *,
     },
@@ -74487,10 +76473,10 @@ fn with_uring_slot(check: impl FnOnce(&mut UringTcpTransport)) -> bool {
     let slot: UringConnSlot = UringConnSlot {
         fd: server.as_raw_fd(),
         connection_id: 1,
-        read_buf: vec![0; URING_IO_BUF_SIZE].into_boxed_slice(),
+        read_buf: Some(vec![0; URING_IO_BUF_SIZE].into_boxed_slice()),
         read_pos: 0,
         read_len: 0,
-        write_buf: vec![0; URING_IO_BUF_SIZE].into_boxed_slice(),
+        write_buf: Some(vec![0; URING_IO_BUF_SIZE].into_boxed_slice()),
         write_pos: 0,
         write_len: 0,
         pending_write: Vec::new(),
@@ -74605,7 +76591,7 @@ fn uring_linked_close_retains_the_fd_until_completion() {
             let reactor: &mut UringReactor = guard.as_mut().unwrap();
             let slot: &mut UringConnSlot = reactor.slots[0].as_mut().unwrap();
             let fd: RawFd = slot.fd;
-            slot.write_buf[..4].copy_from_slice(b"test");
+            slot.write_buf.as_mut().unwrap()[..4].copy_from_slice(b"test");
             slot.write_len = 4;
             slot.send_staged = true;
             slot.closing = true;
@@ -74626,7 +76612,7 @@ fn uring_partial_linked_send_survives_a_cancelled_close() {
             let reactor: &mut UringReactor = guard.as_mut().unwrap();
             let slot: &mut UringConnSlot = reactor.slots[0].as_mut().unwrap();
             let fd: RawFd = slot.fd;
-            slot.write_buf[..8].copy_from_slice(b"abcdefgh");
+            slot.write_buf.as_mut().unwrap()[..8].copy_from_slice(b"abcdefgh");
             slot.write_len = 8;
             slot.send_inflight = true;
             slot.close_inflight = true;
@@ -74747,7 +76733,7 @@ fn uring_flush_prefetches_receive_without_reporting_early_success() {
         URING_REACTOR.with(|cell: &RefCell<Option<UringReactor>>| {
             let mut guard: RefMut<'_, Option<UringReactor>> = cell.borrow_mut();
             let slot: &mut UringConnSlot = guard.as_mut().unwrap().slots[0].as_mut().unwrap();
-            slot.write_buf[..4].copy_from_slice(b"test");
+            slot.write_buf.as_mut().unwrap()[..4].copy_from_slice(b"test");
             slot.write_len = 4;
             slot.send_staged = true;
         });
@@ -74839,7 +76825,7 @@ fn uring_reused_slot_rejects_a_retained_connection_identity() {
         URING_REACTOR.with(|cell: &RefCell<Option<UringReactor>>| {
             let mut guard: RefMut<'_, Option<UringReactor>> = cell.borrow_mut();
             let slot: &mut UringConnSlot = guard.as_mut().unwrap().slots[0].as_mut().unwrap();
-            slot.read_buf[..4].copy_from_slice(b"hide");
+            slot.read_buf.as_mut().unwrap()[..4].copy_from_slice(b"hide");
             slot.read_len = 4;
         });
         let mut stale: UringTcpTransport = UringTcpTransport {
@@ -81074,6 +83060,60 @@ async fn a_second_server_cannot_join_an_existing_tcp_or_quic_listener() {
         );
     }
 }
+#[tokio::test]
+async fn tls_idle_transport_reclaims_record_buffers_between_messages() {
+    let std_listener: TcpListener = TcpListener::bind((LOOPBACK_HOST, 0)).unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let port: u16 = std_listener.local_addr().unwrap().port();
+    let config: Arc<rustls::ServerConfig> =
+        build_stream_tls_config(&trusted_tls_config(), &ServerProtocol::Http1).unwrap();
+    let (idle_tx, idle_rx): (Sender<[usize; 3]>, Receiver<[usize; 3]>) =
+        tokio::sync::oneshot::channel();
+    let serving: JoinHandle<()> = spawn(async move {
+        let (tcp, _): (TcpStream, SocketAddr) = tokio::net::TcpListener::from_std(std_listener)
+            .unwrap()
+            .accept()
+            .await
+            .unwrap();
+        let mut transport: TlsTransport = accept_unbuffered_tls(config, tcp).await.unwrap();
+        let mut first: [u8; 5] = [0; 5];
+        transport.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"hello");
+        transport.write_all(b"world").await.unwrap();
+        transport.flush().await.unwrap();
+        let mut probe_buf: [u8; 16] = [0; 16];
+        let is_pending: bool = poll_fn(|cx: &mut task::Context<'_>| {
+            let mut rb: ReadBuf<'_> = ReadBuf::new(&mut probe_buf);
+            Poll::Ready(Pin::new(&mut transport).poll_read(cx, &mut rb).is_pending())
+        })
+        .await;
+        assert!(is_pending);
+        let caps: [usize; 3] = transport.retained_buffer_capacities();
+        idle_tx.send(caps).unwrap();
+        let mut second: [u8; 5] = [0; 5];
+        transport.read_exact(&mut second).await.unwrap();
+        assert_eq!(&second, b"again");
+        transport.write_all(b"ok!").await.unwrap();
+        transport.shutdown().await.unwrap();
+    });
+    let mut client: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1).await.unwrap();
+    client.write_all(b"hello").await.unwrap();
+    client.flush().await.unwrap();
+    let mut reply: [u8; 5] = [0; 5];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"world");
+    let caps: [usize; 3] = timeout(Duration::from_secs(2), idle_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(caps, [0, 0, 0]);
+    client.write_all(b"again").await.unwrap();
+    client.flush().await.unwrap();
+    let mut final_reply: [u8; 3] = [0; 3];
+    client.read_exact(&mut final_reply).await.unwrap();
+    assert_eq!(&final_reply, b"ok!");
+    serving.await.unwrap();
+}
 ```
 # Path: hyperlane/core/tests/protocol/limits/type.rs
 ```rust
@@ -84566,6 +86606,8 @@ async fn tcp_accept_loop(
     mut shutdown_receiver: Receiver<()>,
 ) {
     let local: Option<SocketAddr> = tcp_listener.local_addr().ok();
+    let is_h2: bool = env.shared.protocol == ServerProtocol::Http2;
+    let has_tls: bool = env.shared.tls_config.is_some();
     loop {
         let accepted: Option<io::Result<(TcpStream, SocketAddr)>> = tokio::select! {
             biased;
@@ -84591,12 +86633,44 @@ async fn tcp_accept_loop(
             }
         };
         let env: ConnectionEnv = env.clone();
-        let conn_shutdown: Receiver<()> = shutdown_receiver.clone();
-        spawn(async move {
-            serve_tcp_connection(env, stream, local, remote, conn_shutdown).await;
-        });
+        if !is_h2 {
+            if has_tls {
+                spawn(async move {
+                    serve_h1_tls_connection(env, stream).await;
+                });
+            } else {
+                spawn(async move {
+                    configure_socket(&stream, &env.shared.server);
+                    serve_h1_connection(env, stream).await;
+                });
+            }
+        } else {
+            let conn_shutdown: Receiver<()> = shutdown_receiver.clone();
+            spawn(async move {
+                serve_tcp_connection(env, stream, local, remote, conn_shutdown).await;
+            });
+        }
     }
     drop(tcp_listener);
+}
+async fn serve_h1_tls_connection(env: ConnectionEnv, stream: TcpStream) {
+    configure_socket(&stream, &env.shared.server);
+    let Some(tls_config) = env.shared.tls_config.as_ref() else {
+        serve_h1_connection(env, stream).await;
+        return;
+    };
+    let handshake: Result<Result<TlsTransport, io::Error>, Elapsed> = Box::pin(bounded_handshake(
+        env.shared.request_config,
+        accept_unbuffered_tls(Arc::clone(tls_config), stream),
+    ))
+    .await;
+    let Ok(Ok(transport)) = handshake else {
+        return;
+    };
+    if !negotiated_protocol_matches(&transport, &env.shared.protocol) {
+        return;
+    }
+    serve_h1_transport(env, transport).await;
 }
 async fn quic_accept_loop(
     env: ConnectionEnv,
@@ -85635,16 +87709,34 @@ where
         let Self { conn, .. } = self;
         conn.alpn_protocol()
     }
+    #[cfg(test)]
+    pub(crate) fn retained_buffer_capacities(&self) -> [usize; 3] {
+        let Self {
+            in_buf,
+            out_buf,
+            plain_buf,
+            ..
+        } = self;
+        [in_buf.capacity(), out_buf.capacity(), plain_buf.capacity()]
+    }
     #[inline(always)]
     fn discard_incoming(&mut self, count: usize) {
         if count == 0 {
             return;
         }
-        let Self { in_pos, in_len, .. } = self;
+        let Self {
+            in_buf,
+            in_pos,
+            in_len,
+            ..
+        } = self;
         let next_pos: usize = in_pos.saturating_add(count);
         if next_pos >= *in_len {
             *in_pos = 0;
             *in_len = 0;
+            if !in_buf.is_empty() {
+                return_tls_buffer(mem::take(in_buf));
+            }
         } else {
             *in_pos = next_pos;
         }
@@ -85675,6 +87767,9 @@ where
         }
         *out_pos = 0;
         *out_len = 0;
+        if !out_buf.is_empty() {
+            return_tls_buffer(mem::take(out_buf));
+        }
         Poll::Ready(Ok(()))
     }
     #[inline(always)]
@@ -85715,6 +87810,9 @@ where
             let UnbufferedStatus { state, .. } = conn.process_tls_records(&mut []);
             match state {
                 Ok(ConnectionState::WriteTraffic(mut wt)) => {
+                    if out_buf.is_empty() {
+                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+                    }
                     let encrypted_len: usize = loop {
                         let encoded: Result<usize, EncryptError> = if close_notify {
                             wt.queue_close_notify(&mut out_buf[*out_len..])
@@ -85751,6 +87849,7 @@ where
                             if *out_pos >= *out_len {
                                 *out_pos = 0;
                                 *out_len = 0;
+                                return_tls_buffer(mem::take(out_buf));
                             }
                             return Poll::Ready(Ok(chunk.len()));
                         }
@@ -85758,26 +87857,31 @@ where
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                     }
                 }
-                Ok(ConnectionState::EncodeTlsData(mut enc)) => loop {
-                    match enc.encode(&mut out_buf[*out_len..]) {
-                        Ok(n) => {
-                            *out_len += n;
-                            break;
-                        }
-                        Err(EncodeError::InsufficientSize(need)) => {
-                            let next_len: usize = out_len.saturating_add(need.required_size);
-                            if next_len > TLS_MAX_OUTGOING_BUFFER {
-                                return Poll::Ready(Err(io::Error::other(
-                                    TLS_OUTGOING_BUFFER_EXCEEDED,
-                                )));
+                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                    if out_buf.is_empty() {
+                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+                    }
+                    loop {
+                        match enc.encode(&mut out_buf[*out_len..]) {
+                            Ok(n) => {
+                                *out_len += n;
+                                break;
                             }
-                            out_buf.resize(next_len, 0);
-                        }
-                        Err(error) => {
-                            return Poll::Ready(Err(io::Error::other(format!("{error:?}"))));
+                            Err(EncodeError::InsufficientSize(need)) => {
+                                let next_len: usize = out_len.saturating_add(need.required_size);
+                                if next_len > TLS_MAX_OUTGOING_BUFFER {
+                                    return Poll::Ready(Err(io::Error::other(
+                                        TLS_OUTGOING_BUFFER_EXCEEDED,
+                                    )));
+                                }
+                                out_buf.resize(next_len, 0);
+                            }
+                            Err(error) => {
+                                return Poll::Ready(Err(io::Error::other(format!("{error:?}"))));
+                            }
                         }
                     }
-                },
+                }
                 Ok(ConnectionState::TransmitTlsData(transmit)) => {
                     while *out_pos < *out_len {
                         match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len])
@@ -85801,6 +87905,9 @@ where
                     }
                     *out_pos = 0;
                     *out_len = 0;
+                    if !out_buf.is_empty() {
+                        return_tls_buffer(mem::take(out_buf));
+                    }
                     transmit.done();
                 }
                 Ok(ConnectionState::ReadTraffic(mut rt)) => {
@@ -85899,7 +88006,7 @@ where
                 buffer.put_slice(&plain_buf[*plain_pos..*plain_pos + take]);
                 *plain_pos += take;
                 if *plain_pos >= plain_buf.len() {
-                    plain_buf.clear();
+                    *plain_buf = Vec::new();
                     *plain_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -85982,25 +88089,32 @@ where
                                 None => Ok(1),
                             }
                         }
-                        Ok(ConnectionState::EncodeTlsData(mut enc)) => loop {
-                            match enc.encode(&mut out_buf[*out_len..]) {
-                                Ok(n) => {
-                                    *out_len += n;
-                                    break Ok(2);
-                                }
-                                Err(EncodeError::InsufficientSize(need)) => {
-                                    let next_len: usize =
-                                        out_len.saturating_add(need.required_size);
-                                    if next_len > TLS_MAX_OUTGOING_BUFFER {
-                                        break Err(io::Error::other(TLS_OUTGOING_BUFFER_EXCEEDED));
+                        Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                            if out_buf.is_empty() {
+                                *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+                            }
+                            loop {
+                                match enc.encode(&mut out_buf[*out_len..]) {
+                                    Ok(n) => {
+                                        *out_len += n;
+                                        break Ok(2);
                                     }
-                                    out_buf.resize(next_len, 0);
-                                }
-                                Err(error) => {
-                                    break Err(io::Error::other(format!("{error:?}")));
+                                    Err(EncodeError::InsufficientSize(need)) => {
+                                        let next_len: usize =
+                                            out_len.saturating_add(need.required_size);
+                                        if next_len > TLS_MAX_OUTGOING_BUFFER {
+                                            break Err(io::Error::other(
+                                                TLS_OUTGOING_BUFFER_EXCEEDED,
+                                            ));
+                                        }
+                                        out_buf.resize(next_len, 0);
+                                    }
+                                    Err(error) => {
+                                        break Err(io::Error::other(format!("{error:?}")));
+                                    }
                                 }
                             }
-                        },
+                        }
                         Ok(ConnectionState::TransmitTlsData(transmit)) => {
                             if *out_len == 0 {
                                 transmit.done();
@@ -86069,7 +88183,11 @@ where
                 needs_process,
                 ..
             } = this;
-            if *in_len == in_buf.len() {
+            if in_buf.is_empty() {
+                *in_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+                *in_pos = 0;
+                *in_len = 0;
+            } else if *in_len == in_buf.len() {
                 if *in_pos > 0 {
                     in_buf.copy_within(*in_pos..*in_len, 0);
                     *in_len -= *in_pos;
@@ -86086,11 +88204,30 @@ where
             }
             let mut tcp_buf: ReadBuf<'_> = ReadBuf::new(&mut in_buf[*in_len..]);
             match Pin::new(&mut *tcp).poll_read(context, &mut tcp_buf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => {
+                    if *in_pos >= *in_len {
+                        *in_pos = 0;
+                        *in_len = 0;
+                        return_tls_buffer(mem::take(in_buf));
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(error)) => {
+                    if *in_pos >= *in_len {
+                        *in_pos = 0;
+                        *in_len = 0;
+                        return_tls_buffer(mem::take(in_buf));
+                    }
+                    return Poll::Ready(Err(error));
+                }
                 Poll::Ready(Ok(())) => {
                     let read_len: usize = tcp_buf.filled().len();
                     if read_len == 0 {
+                        if *in_pos >= *in_len {
+                            *in_pos = 0;
+                            *in_len = 0;
+                            return_tls_buffer(mem::take(in_buf));
+                        }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "tls peer closed connection without close_notify",
@@ -86425,6 +88562,12 @@ where
         return_tls_buffer(out_buf);
         return Err(error);
     }
+    if in_len == 0 {
+        return_tls_buffer(mem::take(&mut in_buf));
+    }
+    if out_len == 0 {
+        return_tls_buffer(mem::take(&mut out_buf));
+    }
     Ok(TlsTransport {
         tcp,
         conn,
@@ -86504,18 +88647,21 @@ impl Wake for UringSlotWaker {
 }
 impl UringReactor {
     #[inline(always)]
-    pub(crate) fn take_buf(&mut self) -> Box<[u8]> {
-        let Self { buf_pool, .. } = self;
+    pub(crate) fn take_buf_from(buf_pool: &mut Vec<Box<[u8]>>) -> Box<[u8]> {
         buf_pool
             .pop()
             .unwrap_or_else(|| vec![0u8; URING_IO_BUF_SIZE].into_boxed_slice())
     }
     #[inline(always)]
-    pub(crate) fn return_buf(&mut self, buf: Box<[u8]>) {
-        let Self { buf_pool, .. } = self;
+    pub(crate) fn return_buf_to(buf_pool: &mut Vec<Box<[u8]>>, buf: Box<[u8]>) {
         if buf.len() == URING_IO_BUF_SIZE && buf_pool.len() < URING_MAX_POOLED_BUFS {
             buf_pool.push(buf);
         }
+    }
+    #[inline(always)]
+    pub(crate) fn return_buf(&mut self, buf: Box<[u8]>) {
+        let Self { buf_pool, .. } = self;
+        Self::return_buf_to(buf_pool, buf);
     }
     #[inline(always)]
     pub(crate) fn push_sqe(&mut self, entry: squeue::Entry) {
@@ -86591,12 +88737,15 @@ impl UringReactor {
                 if len == 0 {
                     return;
                 }
+                let Some(write_buf) = slot.write_buf.as_ref() else {
+                    return;
+                };
                 let can_link_close: bool = link_close
                     && !slot.recv_inflight
                     && slot.pending_write.is_empty()
                     && len <= URING_LINKED_SEND_LIMIT;
                 slot.send_inflight = true;
-                let data: *const u8 = unsafe { slot.write_buf.as_ptr().add(slot.write_pos) };
+                let data: *const u8 = unsafe { write_buf.as_ptr().add(slot.write_pos) };
                 let mut send_op: opcode::Send =
                     opcode::Send::new(types::Fd(slot.fd), data, len as u32);
                 if can_link_close {
@@ -86628,7 +88777,9 @@ impl UringReactor {
         let mut staged: bool = false;
         let mut wake: bool = false;
         {
-            let Self { slots, .. } = self;
+            let Self {
+                slots, buf_pool, ..
+            } = self;
             let Some(Some(slot)) = slots.get_mut(slot_id) else {
                 return;
             };
@@ -86641,9 +88792,18 @@ impl UringReactor {
                 slot.write_len = 0;
                 slot.pending_write.clear();
                 slot.send_staged = false;
+                if let Some(buf) = slot.write_buf.take() {
+                    Self::return_buf_to(buf_pool, buf);
+                }
                 wake = true;
             }
             if slot.close_inflight || slot.shutdown_inflight {
+                if slot.write_pos >= slot.write_len
+                    && slot.pending_write.is_empty()
+                    && let Some(buf) = slot.write_buf.take()
+                {
+                    Self::return_buf_to(buf_pool, buf);
+                }
                 return;
             }
             closing = slot.closing;
@@ -86655,14 +88815,20 @@ impl UringReactor {
                     slot.write_pos = 0;
                     slot.write_len = 0;
                     if !slot.pending_write.is_empty() {
-                        let count: usize = slot.pending_write.len().min(slot.write_buf.len());
-                        slot.write_buf[..count].copy_from_slice(&slot.pending_write[..count]);
+                        let write_buf: &mut Box<[u8]> = slot
+                            .write_buf
+                            .get_or_insert_with(|| Self::take_buf_from(buf_pool));
+                        let count: usize = slot.pending_write.len().min(write_buf.len());
+                        write_buf[..count].copy_from_slice(&slot.pending_write[..count]);
                         slot.pending_write.drain(..count);
                         slot.write_len = count;
                         slot.send_staged = true;
                         staged = true;
                         wake = true;
                     } else {
+                        if let Some(buf) = slot.write_buf.take() {
+                            Self::return_buf_to(buf_pool, buf);
+                        }
                         wake |= slot.flush_pending || slot.write_shutdown;
                     }
                 }
@@ -86770,11 +88936,14 @@ impl UringReactor {
                 if len == 0 {
                     return;
                 }
+                let Some(write_buf) = slot.write_buf.as_ref() else {
+                    return;
+                };
                 let can_link_shutdown: bool = !slot.shutdown_done
                     && slot.pending_write.is_empty()
                     && len <= URING_LINKED_SEND_LIMIT;
                 slot.send_inflight = true;
-                let data: *const u8 = unsafe { slot.write_buf.as_ptr().add(slot.write_pos) };
+                let data: *const u8 = unsafe { write_buf.as_ptr().add(slot.write_pos) };
                 let mut send_op: opcode::Send =
                     opcode::Send::new(types::Fd(slot.fd), data, len as u32);
                 if can_link_shutdown {
@@ -86806,7 +88975,9 @@ impl UringReactor {
         let mut staged: bool = false;
         let mut recycle: bool = false;
         {
-            let Self { slots, .. } = self;
+            let Self {
+                slots, buf_pool, ..
+            } = self;
             if let Some(Some(slot)) = slots.get_mut(slot_id) {
                 let active_close: bool = slot.close_inflight || slot.shutdown_inflight;
                 if active_close || slot.send_inflight {
@@ -86816,8 +88987,11 @@ impl UringReactor {
                     slot.send_staged = true;
                     staged = true;
                 } else if slot.write_err.is_none() && !slot.pending_write.is_empty() {
-                    let count: usize = slot.pending_write.len().min(slot.write_buf.len());
-                    slot.write_buf[..count].copy_from_slice(&slot.pending_write[..count]);
+                    let write_buf: &mut Box<[u8]> = slot
+                        .write_buf
+                        .get_or_insert_with(|| Self::take_buf_from(buf_pool));
+                    let count: usize = slot.pending_write.len().min(write_buf.len());
+                    write_buf[..count].copy_from_slice(&slot.pending_write[..count]);
                     slot.pending_write.drain(..count);
                     slot.write_pos = 0;
                     slot.write_len = count;
@@ -86876,8 +89050,12 @@ impl UringReactor {
             }
         };
         if let Some(slot) = taken {
-            self.return_buf(slot.read_buf);
-            self.return_buf(slot.write_buf);
+            if let Some(buf) = slot.read_buf {
+                self.return_buf(buf);
+            }
+            if let Some(buf) = slot.write_buf {
+                self.return_buf(buf);
+            }
         }
     }
 }
@@ -86917,42 +89095,63 @@ impl AsyncRead for UringTcpTransport {
             if reactor.owner_thread != owner_thread {
                 return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
             }
-            let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
-                return Poll::Ready(Ok(()));
-            };
-            if slot.connection_id != connection_id {
-                return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
-            }
-            if slot.read_pos < slot.read_len {
-                let avail: usize = slot.read_len - slot.read_pos;
-                let take: usize = avail.min(output.remaining());
-                output.put_slice(&slot.read_buf[slot.read_pos..slot.read_pos + take]);
-                slot.read_pos += take;
-                if slot.read_pos == slot.read_len {
-                    slot.read_pos = 0;
-                    slot.read_len = 0;
+            let mut recv_entry: Option<squeue::Entry> = None;
+            let result: Poll<io::Result<()>> = {
+                let UringReactor {
+                    slots, buf_pool, ..
+                } = reactor;
+                let Some(Some(slot)) = slots.get_mut(slot_id) else {
+                    return Poll::Ready(Ok(()));
+                };
+                if slot.connection_id != connection_id {
+                    return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 }
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(errno) = slot.read_err.take() {
-                return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
-            }
-            let closed_or_eof: bool = slot.eof || slot.fd < 0;
-            if closed_or_eof || slot.closing {
-                return Poll::Ready(Ok(()));
-            }
-            if !slot.recv_inflight {
-                slot.recv_inflight = true;
-                let entry: squeue::Entry = opcode::Recv::new(
-                    types::Fd(slot.fd),
-                    slot.read_buf.as_mut_ptr(),
-                    slot.read_buf.len() as u32,
-                )
-                .build()
-                .user_data(encode_uring_user_data(URING_TAG_RECV, slot_id));
+                if slot.read_pos < slot.read_len {
+                    let avail: usize = slot.read_len - slot.read_pos;
+                    let take: usize = avail.min(output.remaining());
+                    if let Some(read_buf) = slot.read_buf.as_ref() {
+                        output.put_slice(&read_buf[slot.read_pos..slot.read_pos + take]);
+                    }
+                    slot.read_pos += take;
+                    if slot.read_pos == slot.read_len {
+                        slot.read_pos = 0;
+                        slot.read_len = 0;
+                        if !slot.recv_inflight
+                            && let Some(buf) = slot.read_buf.take()
+                        {
+                            UringReactor::return_buf_to(buf_pool, buf);
+                        }
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                if let Some(errno) = slot.read_err.take() {
+                    return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
+                }
+                let closed_or_eof: bool = slot.eof || slot.fd < 0;
+                if closed_or_eof || slot.closing {
+                    return Poll::Ready(Ok(()));
+                }
+                if !slot.recv_inflight {
+                    let read_buf: &mut Box<[u8]> = slot
+                        .read_buf
+                        .get_or_insert_with(|| UringReactor::take_buf_from(buf_pool));
+                    slot.recv_inflight = true;
+                    recv_entry = Some(
+                        opcode::Recv::new(
+                            types::Fd(slot.fd),
+                            read_buf.as_mut_ptr(),
+                            read_buf.len() as u32,
+                        )
+                        .build()
+                        .user_data(encode_uring_user_data(URING_TAG_RECV, slot_id)),
+                    );
+                }
+                Poll::Pending
+            };
+            if let Some(entry) = recv_entry {
                 reactor.push_sqe(entry);
             }
-            Poll::Pending
+            result
         })
     }
 }
@@ -86984,7 +89183,10 @@ impl AsyncWrite for UringTcpTransport {
             }
             let mut flush_entry: Option<squeue::Entry> = None;
             let result: Poll<io::Result<usize>> = {
-                let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
+                let UringReactor {
+                    slots, buf_pool, ..
+                } = reactor;
+                let Some(Some(slot)) = slots.get_mut(slot_id) else {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 };
                 if slot.connection_id != connection_id {
@@ -86998,10 +89200,13 @@ impl AsyncWrite for UringTcpTransport {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 }
                 if !slot.send_inflight {
-                    let space: usize = slot.write_buf.len().saturating_sub(slot.write_len);
+                    let write_buf: &mut Box<[u8]> = slot
+                        .write_buf
+                        .get_or_insert_with(|| UringReactor::take_buf_from(buf_pool));
+                    let space: usize = write_buf.len().saturating_sub(slot.write_len);
                     if space > 0 {
                         let take: usize = bytes.len().min(space);
-                        slot.write_buf[slot.write_len..slot.write_len + take]
+                        write_buf[slot.write_len..slot.write_len + take]
                             .copy_from_slice(&bytes[..take]);
                         slot.write_len += take;
                         slot.send_staged = true;
@@ -87011,7 +89216,7 @@ impl AsyncWrite for UringTcpTransport {
                     slot.send_staged = false;
                     slot.send_inflight = true;
                     flush_entry = Some(
-                        opcode::Send::new(types::Fd(slot.fd), slot.write_buf.as_ptr(), len as u32)
+                        opcode::Send::new(types::Fd(slot.fd), write_buf.as_ptr(), len as u32)
                             .build()
                             .user_data(encode_uring_user_data(URING_TAG_SEND, slot_id)),
                     );
@@ -87060,7 +89265,10 @@ impl AsyncWrite for UringTcpTransport {
             }
             let mut flush_entry: Option<squeue::Entry> = None;
             let result: Poll<io::Result<usize>> = {
-                let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
+                let UringReactor {
+                    slots, buf_pool, ..
+                } = reactor;
+                let Some(Some(slot)) = slots.get_mut(slot_id) else {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 };
                 if slot.connection_id != connection_id {
@@ -87074,7 +89282,10 @@ impl AsyncWrite for UringTcpTransport {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 }
                 if !slot.send_inflight {
-                    let cap: usize = slot.write_buf.len();
+                    let write_buf: &mut Box<[u8]> = slot
+                        .write_buf
+                        .get_or_insert_with(|| UringReactor::take_buf_from(buf_pool));
+                    let cap: usize = write_buf.len();
                     let mut copied: usize = 0;
                     for slice_item in slices {
                         let data: &[u8] = slice_item.as_ref();
@@ -87086,7 +89297,7 @@ impl AsyncWrite for UringTcpTransport {
                         if take == 0 {
                             break;
                         }
-                        slot.write_buf[slot.write_len..slot.write_len + take]
+                        write_buf[slot.write_len..slot.write_len + take]
                             .copy_from_slice(&data[..take]);
                         slot.write_len += take;
                         copied += take;
@@ -87102,7 +89313,7 @@ impl AsyncWrite for UringTcpTransport {
                     slot.send_staged = false;
                     slot.send_inflight = true;
                     flush_entry = Some(
-                        opcode::Send::new(types::Fd(slot.fd), slot.write_buf.as_ptr(), len as u32)
+                        opcode::Send::new(types::Fd(slot.fd), write_buf.as_ptr(), len as u32)
                             .build()
                             .user_data(encode_uring_user_data(URING_TAG_SEND, slot_id)),
                     );
@@ -87160,7 +89371,10 @@ impl AsyncWrite for UringTcpTransport {
             }
             let mut read_ahead: Option<squeue::Entry> = None;
             let pending: bool = {
-                let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
+                let UringReactor {
+                    slots, buf_pool, ..
+                } = reactor;
+                let Some(Some(slot)) = slots.get_mut(slot_id) else {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 };
                 if slot.connection_id != connection_id {
@@ -87185,12 +89399,15 @@ impl AsyncWrite for UringTcpTransport {
                     && slot.read_err.is_none()
                     && slot.read_pos == slot.read_len
                 {
+                    let read_buf: &mut Box<[u8]> = slot
+                        .read_buf
+                        .get_or_insert_with(|| UringReactor::take_buf_from(buf_pool));
                     slot.recv_inflight = true;
                     read_ahead = Some(
                         opcode::Recv::new(
                             types::Fd(slot.fd),
-                            slot.read_buf.as_mut_ptr(),
-                            slot.read_buf.len() as u32,
+                            read_buf.as_mut_ptr(),
+                            read_buf.len() as u32,
                         )
                         .build()
                         .user_data(encode_uring_user_data(URING_TAG_RECV, slot_id)),
@@ -87280,10 +89497,10 @@ pub(crate) struct UringAcceptSlot {
 pub(crate) struct UringConnSlot {
     pub(crate) fd: RawFd,
     pub(crate) connection_id: u64,
-    pub(crate) read_buf: Box<[u8]>,
+    pub(crate) read_buf: Option<Box<[u8]>>,
     pub(crate) read_pos: usize,
     pub(crate) read_len: usize,
-    pub(crate) write_buf: Box<[u8]>,
+    pub(crate) write_buf: Option<Box<[u8]>>,
     pub(crate) write_pos: usize,
     pub(crate) write_len: usize,
     pub(crate) pending_write: Vec<u8>,
@@ -87615,8 +89832,6 @@ fn run_uring_worker_thread(
                                         id
                                     }
                                 };
-                                let read_buf: Box<[u8]> = reactor.take_buf();
-                                let write_buf: Box<[u8]> = reactor.take_buf();
                                 let waker: Waker = reactor.waker_cache[slot_id]
                                     .get_or_insert_with(|| {
                                         Waker::from(Arc::new(UringSlotWaker {
@@ -87639,10 +89854,10 @@ fn run_uring_worker_thread(
                                 reactor.slots[slot_id] = Some(UringConnSlot {
                                     fd,
                                     connection_id,
-                                    read_buf,
+                                    read_buf: None,
                                     read_pos: 0,
                                     read_len: 0,
-                                    write_buf,
+                                    write_buf: None,
                                     write_pos: 0,
                                     write_len: 0,
                                     pending_write: Vec::new(),
@@ -87675,17 +89890,26 @@ fn run_uring_worker_thread(
                     }
                     URING_TAG_RECV => {
                         let mut should_close: bool = false;
+                        let mut recycled_read: Option<Box<[u8]>> = None;
                         if let Some(Some(slot)) = reactor.slots.get_mut(idx) {
                             slot.recv_inflight = false;
                             if res > 0 {
                                 slot.read_pos = 0;
                                 slot.read_len = res as usize;
-                            } else if res == 0 {
-                                slot.eof = true;
-                            } else if res != -ECANCELED {
-                                slot.read_err = Some(-res);
+                            } else {
+                                if res == 0 {
+                                    slot.eof = true;
+                                } else if res != -ECANCELED {
+                                    slot.read_err = Some(-res);
+                                }
+                                if slot.read_pos >= slot.read_len {
+                                    recycled_read = slot.read_buf.take();
+                                }
                             }
                             should_close = slot.closing;
+                        }
+                        if let Some(buf) = recycled_read {
+                            reactor.return_buf(buf);
                         }
                         if should_close {
                             reactor.advance_close(idx);
@@ -95042,7 +97266,8 @@ pub mod application;
 pub mod common;
 pub mod framework;
 use common::*;
-use {hyperlane::*, log::*, lombok_macros::*};
+use std::sync::Arc;
+use {hyperlane::tokio::sync::RwLock, hyperlane::*, log::*, lombok_macros::*};
 ```
 # Path: hyperlane-quick-start/bootstrap/application/mod.rs
 ```rust
@@ -95091,7 +97316,7 @@ impl BootstrapAsyncInit for DbBootstrap {
             MySqlPlugin::connection_db(DEFAULT_MYSQL_INSTANCE_NAME, None).await;
         let _: Result<DatabaseConnection, String> =
             PostgreSqlPlugin::connection_db(DEFAULT_POSTGRESQL_INSTANCE_NAME, None).await;
-        let _: Result<ArcRwLock<Connection>, String> =
+        let _: Result<Arc<RwLock<Connection>>, String> =
             RedisPlugin::connection_db(DEFAULT_REDIS_INSTANCE_NAME, None).await;
         match DatabasePlugin::initialize_auto_creation().await {
             Ok(_) => {
@@ -96981,14 +99206,14 @@ pub struct ProcessPlugin;
 ```rust
 use super::*;
 impl GetOrInit for ShutdownPlugin {
-    type Instance = ServerControlHookHandler<()>;
+    type Instance = Arc<dyn FutureFn<()>>;
     fn get_or_init() -> &'static Self::Instance {
         SHUTDOWN.get_or_init(Self::get_init)
     }
 }
 impl ShutdownPlugin {
     #[instrument_trace]
-    pub fn get_init() -> ServerControlHookHandler<()> {
+    pub fn get_init() -> Arc<dyn FutureFn<()>> {
         Arc::new(|| {
             Box::pin(async {
                 warn!("Not set shutdown, using default");
@@ -96996,7 +99221,7 @@ impl ShutdownPlugin {
         })
     }
     #[instrument_trace]
-    pub fn set(shutdown: &ServerControlHookHandler<()>) {
+    pub fn set(shutdown: &Arc<dyn FutureFn<()>>) {
         drop(SHUTDOWN.set(shutdown.clone()));
     }
 }
@@ -97004,7 +99229,7 @@ impl ShutdownPlugin {
 # Path: hyperlane-quick-start/plugin/shutdown/static.rs
 ```rust
 use super::*;
-pub(super) static SHUTDOWN: OnceLock<ServerControlHookHandler<()>> = OnceLock::new();
+pub(super) static SHUTDOWN: OnceLock<Arc<dyn FutureFn<()>>> = OnceLock::new();
 ```
 # Path: hyperlane-quick-start/plugin/shutdown/mod.rs
 ```rust
@@ -98518,7 +100743,7 @@ pub struct MySqlAutoCreation {
 # Path: hyperlane-quick-start/plugin/redis/type.rs
 ```rust
 use super::*;
-pub type RedisConnectionMap = HashMap<String, ConnectionCache<ArcRwLock<Connection>>>;
+pub type RedisConnectionMap = HashMap<String, ConnectionCache<Arc<RwLock<Connection>>>>;
 ```
 # Path: hyperlane-quick-start/plugin/redis/impl.rs
 ```rust
@@ -98533,7 +100758,7 @@ impl GetOrInit for RedisPlugin {
 impl DatabaseConnectionPlugin for RedisPlugin {
     type InstanceConfig = RedisInstanceConfig;
     type AutoCreation = RedisAutoCreation;
-    type Connection = ArcRwLock<Connection>;
+    type Connection = Arc<RwLock<Connection>>;
     type ConnectionCache = RwLock<RedisConnectionMap>;
     #[instrument_trace]
     fn plugin_type() -> PluginType {
@@ -98683,7 +100908,7 @@ impl DatabaseConnectionPlugin for RedisPlugin {
         }
         connections.remove(instance_name_str);
         drop(connections);
-        let new_connection: Result<ArcRwLock<Connection>, String> =
+        let new_connection: Result<Arc<RwLock<Connection>>, String> =
             Self::connection_db(instance_name_str, schema).await;
         let mut connections: RwLockWriteGuard<'_, RedisConnectionMap> =
             Self::get_or_init().write().await;
