@@ -1,4 +1,4 @@
-<!--2026-11-29 20:10:13-->
+<!--2026-11-30 07:09:20-->
 # Path: hyperlane/CLAUDE.md
 # CLAUDE.md
 See [README.md](README.md) for workspace overview, crate architecture, quick start, and local verification commands.
