@@ -1,4 +1,4 @@
-<!--2026-12-01 01:29:51-->
+<!--2026-12-03 06:38:55-->
 # Path: hyperlane/CLAUDE.md
 # CLAUDE.md
 See [README.md](README.md) for workspace overview, crate architecture, quick start, and local verification commands.
@@ -52,7 +52,7 @@ curl -fsS http://127.0.0.1:3000/
 ```
 `#[hyperlane::send]` serializes and flushes the response built by the hook; `Status::Reject` stops the remaining pipeline so downstream hooks do not send a second response.
 ## Workspace Architecture
-All 35 crates share a unified version in root `Cargo.toml` (Rust edition `2024`):
+All 49 crates share a unified version in root `Cargo.toml` (Rust edition `2024`):
 ### Core, Wire & Tooling Crates (9)
 | Crate                                              | Path           | Responsibility                                                                                                             |
 | :------------------------------------------------- | :------------- | :------------------------------------------------------------------------------------------------------------------------- |
@@ -65,33 +65,47 @@ All 35 crates share a unified version in root `Cargo.toml` (Rust edition `2024`)
 | [`http-request`](./request/README.md)              | `request/`     | Sync & async HTTP/1.1 + HTTP/2 client with pooling, TLS resumption, retries, multipart, and HTTP/SOCKS5 proxies            |
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt` layered on `crate-cli`, `watch`, `new`, `template`)                                         |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Official CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                              |
-### Opt-In Plugin Ecosystem (26)
+### Opt-In Plugin Ecosystem (40)
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see [`plugin/README.md`](./plugin/README.md)):
 | Plugin Crate                                                             | Path                      | Responsibility                                                                                                   |
 | :----------------------------------------------------------------------- | :------------------------ | :--------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-audit`](./plugin/audit/README.md)                     | `plugin/audit/`           | Tamper-evident SHA-256 hash-chained audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction    |
 | [`hyperlane-plugin-auth`](./plugin/auth/README.md)                       | `plugin/auth/`            | HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, `AuthHook`                                |
+| [`hyperlane-plugin-body-limit`](./plugin/body_limit/README.md)           | `plugin/body_limit/`      | Granular global, segment-bounded prefix, and MIME request payload size limits with prebuilt `413` responses      |
 | [`hyperlane-plugin-cache`](./plugin/cache/README.md)                     | `plugin/cache/`           | 64-way sharded bounded cache, single-flight coalescing, `CacheRequestHook`/`CacheResponseHook`                   |
+| [`hyperlane-plugin-canary`](./plugin/canary/README.md)                   | `plugin/canary/`          | Feature flags, A/B testing & deterministic `XxHash3_64` basis-point sticky rollouts, `X-Variant` + `Vary`        |
 | [`hyperlane-plugin-circuit-breaker`](./plugin/circuit_breaker/README.md) | `plugin/circuit_breaker/` | Route/prefix-scoped lock-free atomic sliding-window 5xx circuit breaker with half-open probe gating & `503`      |
+| [`hyperlane-plugin-compression`](./plugin/compression/README.md)         | `plugin/compression/`     | Full-duplex bounded request decompression (`br`/`gzip`/`deflate`) and `Accept-Encoding` response negotiation     |
 | [`hyperlane-plugin-concurrency`](./plugin/concurrency/README.md)         | `plugin/concurrency/`     | Lock-free atomic global & per-prefix in-flight concurrency limiter, RAII `Context` permits, load shedding `503`  |
 | [`hyperlane-plugin-cors`](./plugin/cors/README.md)                       | `plugin/cors/`            | Precompiled zero-alloc CORS headers, origin policies, preflight `OPTIONS`, `Vary` merging                        |
+| [`hyperlane-plugin-env`](./plugin/env/README.md)                         | `plugin/env/`             | Zero-dep `.env` parser, layered typed config loader, redacting `SecretValue` & `HYPERLANE_*` `ServerConfig`      |
+| [`hyperlane-plugin-etag`](./plugin/etag/README.md)                       | `plugin/etag/`            | Automatic strong/weak `XxHash3_64` ETag, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) concurrency     |
 | [`hyperlane-plugin-gateway`](./plugin/gateway/README.md)                 | `plugin/gateway/`         | Reverse proxy & API gateway over pooled `http-request` with balancing, circuit breaker, GCRA limiter             |
+| [`hyperlane-plugin-graphql`](./plugin/graphql/README.md)                 | `plugin/graphql/`         | Zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` resolver registry |
 | [`hyperlane-plugin-grpc`](./plugin/grpc/README.md)                       | `plugin/grpc/`            | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`                      |
 | [`hyperlane-plugin-health`](./plugin/health/README.md)                   | `plugin/health/`          | `/healthz`, `/livez`, `/readyz` concurrent async probes, snapshot TTL cache, lock-free drain flag                |
 | [`hyperlane-plugin-idempotency`](./plugin/idempotency/README.md)         | `plugin/idempotency/`     | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint, 64-shard replay store & in-flight lock      |
 | [`hyperlane-plugin-ip-filter`](./plugin/ip_filter/README.md)             | `plugin/ip_filter/`       | Trusted-proxy right-to-left real IP extraction, `/8` radix IPv4/IPv6 CIDR allow/denylist & prebuilt `403`        |
 | [`hyperlane-plugin-logger`](./plugin/logger/README.md)                   | `plugin/logger/`          | Non-blocking buffered console/file logger with Plain/JSON formats and CRLF/ANSI sanitization                     |
+| [`hyperlane-plugin-maintenance`](./plugin/maintenance/README.md)         | `plugin/maintenance/`     | Lock-free atomic live `Active`/`ReadOnly`/`Maintenance` gate, path/token bypasses, prebuilt `503` wire responses |
 | [`hyperlane-plugin-mcp`](./plugin/mcp/README.md)                         | `plugin/mcp/`             | Streamable HTTP Model Context Protocol server with session TTLs and `Origin` DNS-rebinding guard                 |
 | [`hyperlane-plugin-metrics`](./plugin/metrics/README.md)                 | `plugin/metrics/`         | Lock-free atomic counters, gauges, latency histograms, and Prometheus OpenMetrics `/metrics` endpoint            |
 | [`hyperlane-plugin-mq`](./plugin/mq/README.md)                           | `plugin/mq/`              | Async `MessageBroker` trait and 64-shard `InMemoryBroker` with consumer groups, TTL, retries, DLQ                |
+| [`hyperlane-plugin-multipart`](./plugin/multipart/README.md)             | `plugin/multipart/`       | Bounded RFC 7578 `multipart/form-data` guard, filename sanitization, magic-byte MIME sniffing & prebuilt errors  |
 | [`hyperlane-plugin-negotiate`](./plugin/negotiate/README.md)             | `plugin/negotiate/`       | `Accept-Encoding` compression and conditional `304 Not Modified` ETag middlewares                                |
+| [`hyperlane-plugin-openapi`](./plugin/openapi/README.md)                 | `plugin/openapi/`         | OpenAPI 3.1.0 spec builder, ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` explorer       |
+| [`hyperlane-plugin-problem-details`](./plugin/problem_details/README.md) | `plugin/problem_details/` | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer                |
 | [`hyperlane-plugin-rate-limit`](./plugin/rate_limit/README.md)           | `plugin/rate_limit/`      | 64-way sharded lock-free atomic GCRA & fixed-window rate limiter with RFC `RateLimit-*` headers                  |
 | [`hyperlane-plugin-rewrite`](./plugin/rewrite/README.md)                 | `plugin/rewrite/`         | Zero-alloc URL normalization, HTTPS/canonical-host redirects, `XxHash3_64` exact/prefix/regex rewrites           |
 | [`hyperlane-plugin-rpc`](./plugin/rpc/README.md)                         | `plugin/rpc/`             | JSON-RPC 2.0 `XxHash3_64` router with concurrent batch/notification dispatch and payload caps                    |
+| [`hyperlane-plugin-scheduler`](./plugin/scheduler/README.md)             | `plugin/scheduler/`       | Background async interval & 5-field UTC cron job scheduler with overlap guard, panic isolation & atomic metrics  |
 | [`hyperlane-plugin-security`](./plugin/security/README.md)               | `plugin/security/`        | Prebuilt HSTS/CSP/COOP/COEP/CORP headers, stateless HMAC-SHA256 CSRF, host/URI/traversal guards                  |
 | [`hyperlane-plugin-session`](./plugin/session/README.md)                 | `plugin/session/`         | 64-shard bounded session store, HMAC-SHA256 signed cookies, dirty-tracked zero-write reads                       |
 | [`hyperlane-plugin-shutdown`](./plugin/shutdown/README.md)               | `plugin/shutdown/`        | Graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII drain guards, LIFO callbacks                  |
 | [`hyperlane-plugin-sse`](./plugin/sse/README.md)                         | `plugin/sse/`             | WHATWG SSE framing, CRLF sanitization, 64-way sharded topic pub/sub, `Last-Event-ID` replay                      |
 | [`hyperlane-plugin-static-files`](./plugin/static_files/README.md)       | `plugin/static_files/`    | Traversal-proof static server, MIME table, hot-file cache, `.br`/`.gz` sidecars, `Range` (`206`/`416`)           |
+| [`hyperlane-plugin-tenant`](./plugin/tenant/README.md)                   | `plugin/tenant/`          | Multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver` & `TenantContext`          |
+| [`hyperlane-plugin-timeout`](./plugin/timeout/README.md)                 | `plugin/timeout/`         | Global & per-prefix request deadline budgets, `X-Request-Timeout` clamping, `timeout_future` & `504` conversion  |
 | [`hyperlane-plugin-tracing`](./plugin/tracing/README.md)                 | `plugin/tracing/`         | Lock-free 128-bit W3C Trace Context (`traceparent`/`tracestate`), `X-Request-Id`, `Server-Timing`                |
 | [`hyperlane-plugin-webhook`](./plugin/webhook/README.md)                 | `plugin/webhook/`         | Constant-time pure-Rust HMAC-SHA256 webhook verification (hex/base64/Stripe), skew guard & 64-shard replay cache |
 | [`hyperlane-plugin-websocket`](./plugin/websocket/README.md)             | `plugin/websocket/`       | Room-based WebSocket broadcast with lag recovery, lifecycle hooks, and opt-in `WebSocketPlugin`                  |
@@ -753,6 +767,18 @@ impl Compress {
             Self::Unknown => Cow::Borrowed(data),
         }
     }
+    #[inline]
+    pub fn encode_into(&self, data: &[u8], out: &mut Vec<u8>) -> bool {
+        match self {
+            Self::Gzip => gzip::encode_into(data, out),
+            Self::Deflate => deflate::encode_into(data, out),
+            Self::Br => brotli::encode_into(data, out),
+            Self::Unknown => {
+                out.extend_from_slice(data);
+                true
+            }
+        }
+    }
 }
 ```
 # Path: hyperlane/compress/src/compress/enum.rs
@@ -913,6 +939,16 @@ pub(crate) fn decompress_raw_into(data: &[u8], out: &mut Vec<u8>) -> Option<usiz
         }
     })
 }
+#[inline]
+pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    let start_len: usize = out.len();
+    out.reserve(data.len().saturating_add(16).max(32));
+    if !compress_raw_into(data, out) {
+        out.truncate(start_len);
+        return false;
+    }
+    true
+}
 pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let initial_capacity: usize = data
         .len()
@@ -1020,6 +1056,22 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
     }
     Some(pos)
 }
+#[inline]
+pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
+    let start_len: usize = out.len();
+    out.reserve(data.len().saturating_add(framing_overhead));
+    out.extend_from_slice(&GZIP_DEFAULT_HEADER);
+    let mut crc: Crc = Crc::new();
+    crc.update(data);
+    if !deflate::compress_raw_into(data, out) {
+        out.truncate(start_len);
+        return false;
+    }
+    out.extend_from_slice(&crc.sum().to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    true
+}
 pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
     let initial_capacity: usize = data
@@ -1028,14 +1080,9 @@ pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
         .min(buffer_size.max(framing_overhead))
         .max(framing_overhead);
     let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
-    out.extend_from_slice(&GZIP_DEFAULT_HEADER);
-    let mut crc: Crc = Crc::new();
-    crc.update(data);
-    if !deflate::compress_raw_into(data, &mut out) {
+    if !encode_into(data, &mut out) {
         return Cow::Owned(Vec::new());
     }
-    out.extend_from_slice(&crc.sum().to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     Cow::Owned(out)
 }
 pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
@@ -1494,6 +1541,57 @@ where
             }
         }
     });
+}
+pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    let start_len: usize = out.len();
+    let lgwin: u32 = data
+        .len()
+        .saturating_add(BROTLI_WINDOW_GAP)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(BROTLI_MIN_WINDOW_BITS, BROTLI_DEFAULT_WINDOW_BITS);
+    let mut guard: BrotliEncoderGuard =
+        BrotliEncoderGuard(BrotliEncoderStateStruct::new(BrotliTlAlloc));
+    let BrotliEncoderGuard(state) = &mut guard;
+    state.set_parameter(
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BROTLI_DEFAULT_QUALITY,
+    );
+    state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, lgwin);
+    let size_hint: u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT, size_hint);
+    let mut available_in: usize = data.len();
+    let mut input_offset: usize = 0;
+    let mut total_out: Option<usize> = Some(0);
+    let mut scratch: [u8; BROTLI_ENCODE_SCRATCH_LEN] = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
+    loop {
+        let mut available_out: usize = scratch.len();
+        let mut output_offset: usize = 0;
+        let ok: bool = state.compress_stream(
+            BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+            &mut available_in,
+            data,
+            &mut input_offset,
+            &mut available_out,
+            &mut scratch,
+            &mut output_offset,
+            &mut total_out,
+            &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
+                  _: &mut [StaticCommand],
+                  _: InputPair<'_>,
+                  _: &mut BrotliTlAlloc| {},
+        );
+        if !ok {
+            out.truncate(start_len);
+            return false;
+        }
+        if output_offset > 0 {
+            out.extend_from_slice(&scratch[..output_offset]);
+        }
+        if state.is_finished() {
+            return true;
+        }
+    }
 }
 pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let lgwin: u32 = data
@@ -6895,7 +6993,7 @@ pub(crate) fn try_send_macro(
             }
             None => {
                 quote! {
-                    let _: ::std::result::Result<(), ::hyperlane::ResponseError> = #stream.try_send(#context.build_response()).await;
+                    let _: ::std::result::Result<(), ::hyperlane::ResponseError> = #context.try_send_response(#stream).await;
                 }
             }
         },
@@ -6919,7 +7017,9 @@ pub(crate) fn send_macro(attr: TokenStream, item: TokenStream, position: Positio
             }
             None => {
                 quote! {
-                    #stream.send(#context.build_response()).await;
+                    if #context.try_send_response(#stream).await.is_err() {
+                        #stream.send(b"\0").await;
+                    }
                 }
             }
         },
@@ -9677,10 +9777,7 @@ mod request_builder;
 mod response;
 mod url;
 use super::*;
-use std::sync::{
-    MutexGuard,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use http_type::{
     BodyPart, CHUNKED, CONTENT_ENCODING, MultipartFormData, TRANSFER_ENCODING,
     tokio::{net::TcpListener, spawn, task::JoinHandle, time::sleep},
@@ -12078,7 +12175,7 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         let _: bool = async_listener.accept().await.is_ok();
         let _: bool = async_listener.accept().await.is_ok();
     });
-    let async_stream: Box<dyn AsyncReadWrite> = Box::new(
+    let async_stream: AsyncClientTransport = AsyncClientTransport::Tcp(
         http_type::tokio::net::TcpStream::connect(async_addr)
             .await
             .unwrap(),
@@ -12088,115 +12185,106 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         "drain-async.invalid",
         async_port,
         None,
-        &roots,
+        Some(&roots),
         async_stream,
     );
+    assert!(ASYNC_H1_POOL.get().unwrap().contains_port(async_port));
     assert!(
-        ASYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&async_port)
+        take_async_h1_conn(false, "drain-async.invalid", async_port, None, Some(&roots)).is_some()
     );
-    assert!(take_async_h1_conn(false, "drain-async.invalid", async_port, None, &roots).is_some());
-    assert!(
-        !ASYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&async_port)
-    );
-    let expired_async: Box<dyn AsyncReadWrite> = Box::new(
+    assert!(!ASYNC_H1_POOL.get().unwrap().contains_port(async_port));
+    let expired_async: AsyncClientTransport = AsyncClientTransport::Tcp(
         http_type::tokio::net::TcpStream::connect(async_addr)
             .await
             .unwrap(),
     );
-    let expired_key_async: PoolKey =
-        make_pool_key(false, "expired-async.invalid", async_port, None, &roots, 0);
-    {
-        let mut map: MutexGuard<'_, AsyncH1PoolMap> = ASYNC_H1_POOL
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap();
-        let mut queue: VecDeque<PooledAsyncConn> = VecDeque::new();
-        queue.push_back(PooledAsyncConn {
-            stream: expired_async,
-            idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
-        });
-        map.entry(async_port)
-            .or_default()
-            .push((expired_key_async, queue));
-    }
-    assert!(take_async_h1_conn(false, "expired-async.invalid", async_port, None, &roots).is_none());
-    assert!(
-        !ASYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&async_port)
+    let expired_key_async: PoolKey = make_pool_key(
+        false,
+        "expired-async.invalid",
+        async_port,
+        None,
+        Some(&roots),
+        0,
     );
+    ASYNC_H1_POOL
+        .get_or_init(StripedH1Pool::new)
+        .insert_for_test(
+            expired_key_async,
+            PooledAsyncConn {
+                stream: expired_async,
+                idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
+            },
+        );
+    assert!(
+        take_async_h1_conn(
+            false,
+            "expired-async.invalid",
+            async_port,
+            None,
+            Some(&roots)
+        )
+        .is_none()
+    );
+    assert!(!ASYNC_H1_POOL.get().unwrap().contains_port(async_port));
     async_accept.abort();
     let sync_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sync_addr: SocketAddr = sync_listener.local_addr().unwrap();
     let sync_port: u16 = sync_addr.port();
-    let sync_stream: Box<dyn ReadWrite> = Box::new(TcpStream::connect(sync_addr).unwrap());
+    let sync_stream: SyncClientTransport =
+        SyncClientTransport::Tcp(TcpStream::connect(sync_addr).unwrap());
     put_sync_h1_conn(
         false,
         "drain-sync.invalid",
         sync_port,
         None,
-        &roots,
+        Some(&roots),
         500,
         sync_stream,
     );
+    assert!(SYNC_H1_POOL.get().unwrap().contains_port(sync_port));
     assert!(
-        SYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&sync_port)
+        take_sync_h1_conn(
+            false,
+            "drain-sync.invalid",
+            sync_port,
+            None,
+            Some(&roots),
+            500
+        )
+        .is_some()
     );
-    assert!(take_sync_h1_conn(false, "drain-sync.invalid", sync_port, None, &roots, 500).is_some());
+    assert!(!SYNC_H1_POOL.get().unwrap().contains_port(sync_port));
+    let expired_sync: SyncClientTransport =
+        SyncClientTransport::Tcp(TcpStream::connect(sync_addr).unwrap());
+    let expired_key_sync: PoolKey = make_pool_key(
+        false,
+        "expired-sync.invalid",
+        sync_port,
+        None,
+        Some(&roots),
+        500,
+    );
+    SYNC_H1_POOL
+        .get_or_init(StripedH1Pool::new)
+        .insert_for_test(
+            expired_key_sync,
+            PooledSyncConn {
+                stream: expired_sync,
+                idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
+            },
+        );
     assert!(
-        !SYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&sync_port)
+        take_sync_h1_conn(
+            false,
+            "expired-sync.invalid",
+            sync_port,
+            None,
+            Some(&roots),
+            500
+        )
+        .is_none()
     );
-    let expired_sync: Box<dyn ReadWrite> = Box::new(TcpStream::connect(sync_addr).unwrap());
-    let expired_key_sync: PoolKey =
-        make_pool_key(false, "expired-sync.invalid", sync_port, None, &roots, 500);
-    {
-        let mut map: MutexGuard<'_, SyncH1PoolMap> = SYNC_H1_POOL
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap();
-        let mut queue: VecDeque<PooledSyncConn> = VecDeque::new();
-        queue.push_back(PooledSyncConn {
-            stream: expired_sync,
-            idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
-        });
-        map.entry(sync_port)
-            .or_default()
-            .push((expired_key_sync, queue));
-    }
-    assert!(
-        take_sync_h1_conn(false, "expired-sync.invalid", sync_port, None, &roots, 500).is_none()
-    );
-    assert!(
-        !SYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&sync_port)
-    );
+    assert!(!SYNC_H1_POOL.get().unwrap().contains_port(sync_port));
 }
 #[test]
 fn test_parse_url_fast_delegates_non_canonical_hosts_to_whatwg_parser() {
@@ -12234,9 +12322,219 @@ fn test_parse_url_fast_delegates_non_canonical_hosts_to_whatwg_parser() {
     assert_eq!(fast_dns.path, "/v1/items");
     assert_eq!(fast_dns.query, "");
 }
+#[tokio::test]
+async fn test_rfc9110_host_port_and_explicit_connection_close() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let port: u16 = addr.port();
+    let server: JoinHandle<String> = spawn(async move {
+        let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+            listener.accept().await.unwrap();
+        let mut buf: [u8; 1024] = [0u8; 1024];
+        let n: usize = stream.read(&mut buf).await.unwrap();
+        let wire: String = String::from_utf8_lossy(&buf[..n]).into_owned();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        wire
+    });
+    let resp: HttpResponse = RequestBuilder::new()
+        .get(format!("http://127.0.0.1:{port}/check"))
+        .keep_alive(false)
+        .timeout(2000)
+        .send_async()
+        .await
+        .unwrap();
+    assert_eq!(resp.get_status_code(), 200);
+    assert_eq!(resp.text_strict().unwrap(), "ok");
+    let captured: String = server.await.unwrap().to_ascii_lowercase();
+    let expected_host: String = format!("host: 127.0.0.1:{port}\r\n");
+    assert!(captured.contains(&expected_host));
+    assert!(captured.contains("connection: close\r\n"));
+}
+#[tokio::test]
+async fn test_redirect_non_mutating_reuse_and_dot_segment_normalization() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server: JoinHandle<Vec<String>> = spawn(async move {
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..4usize {
+            let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+                listener.accept().await.unwrap();
+            let mut buf: [u8; 1024] = [0u8; 1024];
+            let n: usize = stream.read(&mut buf).await.unwrap();
+            let req_text: String = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line: String = req_text.lines().next().unwrap_or_default().to_owned();
+            seen.push(first_line.clone());
+            if first_line.starts_with("POST /a/b/start ") {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: ../c/./final#frag\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                assert!(!req_text.to_ascii_lowercase().contains("content-encoding:"));
+                assert!(!req_text.to_ascii_lowercase().contains("transfer-encoding:"));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nreached")
+                    .await
+                    .unwrap();
+            }
+        }
+        seen
+    });
+    let mut req: HttpRequest = RequestBuilder::new()
+        .post(format!("http://{addr}/a/b/start"))
+        .header("Content-Encoding", "gzip")
+        .body_text("payload")
+        .redirect()
+        .max_redirect_times(3)
+        .timeout(2000)
+        .build();
+    let first: HttpResponse = req.send_async().await.unwrap();
+    assert_eq!(first.text_strict().unwrap(), "reached");
+    let second: HttpResponse = req.send_async().await.unwrap();
+    assert_eq!(second.text_strict().unwrap(), "reached");
+    assert_eq!(req.get_method(), Method::Post);
+    assert!(req.get_url().ends_with("/a/b/start"));
+    let seen: Vec<String> = server.await.unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[1].starts_with("GET /a/c/final "));
+    assert!(seen[3].starts_with("GET /a/c/final "));
+}
+#[tokio::test]
+async fn test_h2_large_body_flow_controlled_streaming() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let received_bytes: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let received_srv: Arc<AtomicUsize> = Arc::clone(&received_bytes);
+    let server: JoinHandle<()> = spawn(async move {
+        let (tcp, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+            listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(tcp).await.unwrap();
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let counter: Arc<AtomicUsize> = Arc::clone(&received_srv);
+            spawn(async move {
+                let mut recv: RecvStream = req.into_body();
+                let mut total: usize = 0;
+                while let Some(chunk) = recv.data().await {
+                    let bytes: Bytes = chunk.unwrap();
+                    total += bytes.len();
+                    recv.flow_control().release_capacity(bytes.len()).unwrap();
+                }
+                counter.store(total, Ordering::SeqCst);
+                let resp: Response<()> = Response::builder().status(200).body(()).unwrap();
+                if let Ok(mut send) = respond.send_response(resp, false) {
+                    let _: Result<(), h2::Error> =
+                        send.send_data(Bytes::from(total.to_string()), true);
+                }
+            });
+        }
+    });
+    let payload: Vec<u8> = vec![b'Z'; 131_072];
+    let resp: HttpResponse = RequestBuilder::new()
+        .post(format!("http://{addr}/upload"))
+        .http2_only()
+        .keep_alive(false)
+        .body(payload)
+        .timeout(5000)
+        .send_async()
+        .await
+        .unwrap();
+    assert_eq!(resp.get_status_code(), 200);
+    assert_eq!(resp.text_strict().unwrap(), "131072");
+    assert_eq!(received_bytes.load(Ordering::SeqCst), 131_072);
+    server.abort();
+}
+#[tokio::test]
+async fn test_http_client_dx_try_body_json_and_response_helpers() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server: JoinHandle<()> = spawn(async move {
+        let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+            listener.accept().await.unwrap();
+        let mut buf: [u8; 2048] = [0u8; 2048];
+        for idx in 0..2usize {
+            let n: usize = stream.read(&mut buf).await.unwrap();
+            let text: String = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(text.contains("authorization: bearer tok-123"));
+            assert!(text.contains("x-app: demo"));
+            if idx == 0 {
+                assert!(text.contains("content-type: application/json"));
+                let resp: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\n\r\n{\"ok\":true,\"count\":7}";
+                stream.write_all(resp).await.unwrap();
+            } else {
+                let resp: &[u8] = b"HTTP/1.1 404 Not Found\r\nLocation: /fallback\r\nContent-Length: 4\r\n\r\nnope";
+                stream.write_all(resp).await.unwrap();
+            }
+        }
+    });
+    let client: HttpClient = HttpClient::builder()
+        .base_url(format!("http://{addr}/api"))
+        .bearer_auth("tok-123")
+        .default_header("X-App", "demo")
+        .timeout(3000)
+        .build();
+    let mut post_builder: RequestBuilder = client.post("/items");
+    post_builder
+        .try_body_json(&json!({"ok": true, "count": 7}))
+        .unwrap();
+    let ok_resp: HttpResponse = post_builder
+        .send_async()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!ok_resp.is_informational());
+    assert_eq!(ok_resp.content_type(), Some("application/json"));
+    assert_eq!(ok_resp.content_length(), Some(21));
+    let raw_cookies: Vec<&str> = ok_resp.set_cookies();
+    assert_eq!(raw_cookies.len(), 2);
+    let parsed_cookies: HashMapXxHash3_64<String, String> = ok_resp.try_get_cookies().unwrap();
+    assert_eq!(parsed_cookies.get("a").map(String::as_str), Some("1"));
+    assert_eq!(parsed_cookies.get("b").map(String::as_str), Some("2"));
+    let parsed_json: EchoPayload = ok_resp.json().unwrap();
+    assert_eq!(parsed_json, EchoPayload { ok: true, count: 7 });
+    let err_resp: HttpResponse = client.get("/missing").send_async().await.unwrap();
+    assert_eq!(err_resp.location(), Some("/fallback"));
+    assert!(err_resp.error_for_status().is_err());
+    server.await.unwrap();
+}
+#[tokio::test]
+async fn test_sync_trickle_read_enforces_overall_deadline() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server: JoinHandle<()> = spawn(async move {
+        let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+            listener.accept().await.unwrap();
+        let mut buf: [u8; 512] = [0u8; 512];
+        let _: usize = stream.read(&mut buf).await.unwrap();
+        let _: Result<(), io::Error> = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .await;
+        for _ in 0..10usize {
+            sleep(Duration::from_millis(40)).await;
+            if stream.write_all(b"x").await.is_err() {
+                break;
+            }
+        }
+    });
+    let url: String = format!("http://{addr}/trickle");
+    let res: Result<HttpResponse, RequestError> =
+        http_type::tokio::task::spawn_blocking(move || {
+            RequestBuilder::new().get(url).timeout(150).send()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(res, Err(RequestError::ReadTimeout(_))));
+    server.abort();
+}
 ```
 # Path: hyperlane/request/src/lib.rs
 ```rust
+mod client;
 mod common;
 mod pool;
 mod protocol;
@@ -12247,7 +12545,7 @@ mod utils;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
-pub use {request::*, response::*};
+pub use {client::*, request::*, response::*};
 pub use http_type::{
     ACCEPT, ACCEPT_ANY, BR_BYTES, COLON_U8, CONTENT_LENGTH, CONTENT_TYPE, Compress, ContentType,
     HOST, HTTP_BR_BYTES, HTTPS_LOWERCASE, HashMapXxHash3_64, HttpStatus, HttpUrlComponents,
@@ -12258,11 +12556,11 @@ pub use std::{
     cmp,
     collections::{HashMap, HashSet, VecDeque},
     fmt::{self, Debug, Display, Formatter},
-    io::{self, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     mem,
     net::{Ipv4Addr, Ipv6Addr, TcpStream},
     pin::Pin,
-    str::from_utf8,
+    str::{Utf8Error, from_utf8},
     string::FromUtf8Error,
     sync::Arc,
     task::{Context, Poll},
@@ -12284,21 +12582,29 @@ pub use common::*;
 pub use lombok_macros::*;
 pub(crate) use {pool::*, protocol::*, tls::*};
 use std::{
+    array,
     borrow::Cow,
     cell::{RefCell, RefMut},
+    future::poll_fn,
     mem::MaybeUninit,
     net::{SocketAddr, ToSocketAddrs},
     slice,
     str::from_utf8_unchecked,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, MutexGuard, OnceLock, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     thread,
     time::Instant,
 };
 use {
     bytes::Bytes,
     core::hash::BuildHasherDefault,
-    h2::{RecvStream, client::SendRequest},
-    http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri, request::Builder},
+    h2::{
+        RecvStream, SendStream,
+        client::{Builder, SendRequest},
+    },
+    http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri},
     http_type::{
         BodyPart, CLOSE, COMMA_U8, CONNECT, CONNECTION, COOKIE, CookieBuilder, DEFAULT_HTTP_PATH,
         DELETE, GET, HEAD, HTTP_VERSION_1_0, HTTP_VERSION_1_1, HTTP_VERSION_2, KEEP_ALIVE, OPTIONS,
@@ -12475,10 +12781,16 @@ impl HttpResponse {
                 let value_bytes: &[u8] = &line[value_start..];
                 if let (Ok(key_str), Ok(value_str)) = (from_utf8(key_bytes), from_utf8(value_bytes))
                 {
-                    headers.insert(
-                        key_str.trim().to_ascii_lowercase(),
-                        value_str.trim().to_owned(),
-                    );
+                    let key_owned: String = key_str.trim().to_ascii_lowercase();
+                    let val_trimmed: &str = value_str.trim();
+                    if key_owned == SET_COOKIE
+                        && let Some(existing) = headers.get_mut(SET_COOKIE)
+                    {
+                        existing.push(SET_COOKIE_DELIMITER);
+                        existing.push_str(val_trimmed);
+                    } else {
+                        headers.insert(key_owned, val_trimmed.to_owned());
+                    }
                 }
             }
             pos = next_pos;
@@ -12512,6 +12824,10 @@ impl HttpResponse {
             headers,
             body,
         }
+    }
+    #[inline]
+    pub fn is_informational(&self) -> bool {
+        (100..200).contains(&self.get_status_code())
     }
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.get_status_code())
@@ -12563,12 +12879,55 @@ impl HttpResponse {
     {
         from_slice(self.get_body())
     }
+    #[inline]
+    pub fn error_for_status(self) -> Result<Self, RequestError> {
+        let code: usize = self.get_status_code();
+        if code >= 400 {
+            return Err(RequestError::Request(format!(
+                "HTTP status error: {code} {}",
+                self.get_reason_phrase()
+            )));
+        }
+        Ok(self)
+    }
+    #[inline]
+    pub fn content_type(&self) -> Option<&str> {
+        self.get_header(CONTENT_TYPE)
+    }
+    #[inline]
+    pub fn content_length(&self) -> Option<usize> {
+        self.get_header(CONTENT_LENGTH)?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    }
+    #[inline]
+    pub fn location(&self) -> Option<&str> {
+        self.get_header(LOCATION)
+    }
+    #[inline]
+    pub fn text_strict(&self) -> Result<&str, Utf8Error> {
+        from_utf8(self.get_body())
+    }
+    pub fn set_cookies(&self) -> Vec<&str> {
+        let Some(raw) = self.get_header(SET_COOKIE) else {
+            return Vec::new();
+        };
+        raw.split(SET_COOKIE_DELIMITER)
+            .filter(|entry: &&str| !entry.is_empty())
+            .collect()
+    }
     pub fn try_get_cookies(&self) -> Option<HashMapXxHash3_64<String, String>> {
         let header: &str = self.get_header(SET_COOKIE)?;
-        let parsed: CookieBuilder = CookieBuilder::parse(header);
         let mut cookies: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
-        if !parsed.get_name().is_empty() {
-            cookies.insert(parsed.get_name().clone(), parsed.get_value().clone());
+        for line in header.split(SET_COOKIE_DELIMITER) {
+            if line.is_empty() {
+                continue;
+            }
+            let parsed: CookieBuilder = CookieBuilder::parse(line);
+            if !parsed.get_name().is_empty() {
+                cookies.insert(parsed.get_name().clone(), parsed.get_value().clone());
+            }
         }
         Some(cookies)
     }
@@ -12591,7 +12950,8 @@ impl HttpResponse {
             return;
         }
         let decoded: Vec<u8> = algo.decode(self.get_body(), buffer_size).into_owned();
-        self.set_body(decoded);
+        let Self { body, .. } = self;
+        *body = decoded;
     }
 }
 ```
@@ -12724,6 +13084,284 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
     unsafe { String::from_utf8_unchecked(encoded) }
 }
 ```
+# Path: hyperlane/request/src/client/impl.rs
+```rust
+use super::*;
+impl Default for HttpClientBuilder {
+    #[inline]
+    fn default() -> Self {
+        let mut config: RequestConfig = RequestConfig::default();
+        config.set_keep_alive(true);
+        Self {
+            base_url: None,
+            default_headers: HashMap::new(),
+            config,
+            root_cert: None,
+        }
+    }
+}
+impl HttpClientBuilder {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn base_url<T>(mut self, url: T) -> Self
+    where
+        T: Into<String>,
+    {
+        let Self { base_url, .. } = &mut self;
+        *base_url = Some(url.into());
+        self
+    }
+    pub fn default_header<K, V>(mut self, key: K, value: V) -> Self
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let Self {
+            default_headers, ..
+        } = &mut self;
+        default_headers.insert(key.as_ref().to_ascii_lowercase(), value.as_ref().to_owned());
+        self
+    }
+    pub fn bearer_auth<T>(self, token: T) -> Self
+    where
+        T: AsRef<str>,
+    {
+        let value: String = format!("{BEARER_PREFIX}{}", token.as_ref());
+        self.default_header(HEADER_AUTHORIZATION, value)
+    }
+    pub fn basic_auth<U, P>(self, username: U, password: P) -> Self
+    where
+        U: AsRef<str>,
+        P: AsRef<str>,
+    {
+        let raw: String = format!("{}:{}", username.as_ref(), password.as_ref());
+        let encoded: String = crate::utils::base64_encode(raw.as_bytes());
+        let value: String = format!("{BASIC_PREFIX}{encoded}");
+        self.default_header(HEADER_AUTHORIZATION, value)
+    }
+    pub fn timeout(mut self, ms: u64) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_timeout(ms);
+        self
+    }
+    pub fn connect_timeout(mut self, ms: u64) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_connect_timeout(ms);
+        self
+    }
+    pub fn retry(mut self, max_retries: usize) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_max_retries(max_retries);
+        self
+    }
+    pub fn keep_alive(mut self, enabled: bool) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_keep_alive(enabled);
+        self
+    }
+    pub fn http1_1_only(mut self) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_http_version(HttpVersion::Http1_1);
+        self
+    }
+    pub fn http2_only(mut self) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_http_version(HttpVersion::Http2);
+        self
+    }
+    pub fn redirect(mut self, max_redirects: usize) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_redirect(true);
+        config.set_max_redirect_times(max_redirects);
+        self
+    }
+    pub fn no_redirect(mut self) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_redirect(false);
+        self
+    }
+    pub fn decode(mut self, enabled: bool) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_decode(enabled);
+        self
+    }
+    pub fn proxy(mut self, proxy: Proxy) -> Self {
+        let Self { config, .. } = &mut self;
+        config.set_proxy(Some(proxy));
+        self
+    }
+    pub fn root_cert_pem(mut self, pem_bytes: &[u8]) -> Result<Self, RequestError> {
+        let Self { root_cert, .. } = &mut self;
+        let store: &mut RootCertStore = root_cert.get_or_insert_with(|| RootCertStore {
+            roots: TLS_SERVER_ROOTS.to_vec(),
+        });
+        let _: usize = add_pem_certs_to_store(store, pem_bytes)?;
+        Ok(self)
+    }
+    pub fn build(self) -> HttpClient {
+        let Self {
+            base_url,
+            default_headers,
+            config,
+            root_cert,
+        } = self;
+        HttpClient {
+            inner: Arc::new(HttpClientInner {
+                base_url,
+                default_headers,
+                config,
+                root_cert,
+            }),
+        }
+    }
+}
+impl Default for HttpClient {
+    #[inline]
+    fn default() -> Self {
+        HttpClientBuilder::new().build()
+    }
+}
+impl HttpClient {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[inline]
+    pub fn builder() -> HttpClientBuilder {
+        HttpClientBuilder::new()
+    }
+    fn resolve_target(&self, path_or_url: &str) -> String {
+        let Self { inner } = self;
+        if path_or_url.contains(SCHEME_SEPARATOR) {
+            return path_or_url.to_owned();
+        }
+        let Some(ref base) = inner.base_url else {
+            return path_or_url.to_owned();
+        };
+        let base_trimmed: &str = base.trim_end_matches('/');
+        if path_or_url.is_empty() {
+            return base_trimmed.to_owned();
+        }
+        if path_or_url.starts_with('/') || path_or_url.starts_with('?') {
+            let mut out: String = String::with_capacity(base_trimmed.len() + path_or_url.len());
+            out.push_str(base_trimmed);
+            out.push_str(path_or_url);
+            return out;
+        }
+        let mut out: String = String::with_capacity(base_trimmed.len() + 1 + path_or_url.len());
+        out.push_str(base_trimmed);
+        out.push('/');
+        out.push_str(path_or_url);
+        out
+    }
+    pub fn request<T>(&self, method: Method, path_or_url: T) -> RequestBuilder
+    where
+        T: AsRef<str>,
+    {
+        let Self { inner } = self;
+        let resolved_url: String = self.resolve_target(path_or_url.as_ref());
+        let headers: HashMap<String, String> = if inner.default_headers.is_empty() {
+            HashMap::new()
+        } else {
+            inner.default_headers.clone()
+        };
+        let tmp: Tmp = Tmp {
+            visit_url: HashSet::new(),
+            root_cert: inner.root_cert.clone(),
+        };
+        RequestBuilder {
+            request: HttpRequest {
+                method,
+                url: resolved_url,
+                headers,
+                body: Body::empty(),
+                config: inner.config.clone(),
+                tmp,
+            },
+        }
+    }
+    #[inline]
+    pub fn get<T>(&self, path_or_url: T) -> RequestBuilder
+    where
+        T: AsRef<str>,
+    {
+        self.request(Method::Get, path_or_url)
+    }
+    #[inline]
+    pub fn post<T>(&self, path_or_url: T) -> RequestBuilder
+    where
+        T: AsRef<str>,
+    {
+        self.request(Method::Post, path_or_url)
+    }
+    #[inline]
+    pub fn put<T>(&self, path_or_url: T) -> RequestBuilder
+    where
+        T: AsRef<str>,
+    {
+        self.request(Method::Put, path_or_url)
+    }
+    #[inline]
+    pub fn delete<T>(&self, path_or_url: T) -> RequestBuilder
+    where
+        T: AsRef<str>,
+    {
+        self.request(Method::Delete, path_or_url)
+    }
+    #[inline]
+    pub fn patch<T>(&self, path_or_url: T) -> RequestBuilder
+    where
+        T: AsRef<str>,
+    {
+        self.request(Method::Patch, path_or_url)
+    }
+    #[inline]
+    pub fn head<T>(&self, path_or_url: T) -> RequestBuilder
+    where
+        T: AsRef<str>,
+    {
+        self.request(Method::Head, path_or_url)
+    }
+    #[inline]
+    pub fn options<T>(&self, path_or_url: T) -> RequestBuilder
+    where
+        T: AsRef<str>,
+    {
+        self.request(Method::Options, path_or_url)
+    }
+}
+```
+# Path: hyperlane/request/src/client/mod.rs
+```rust
+mod r#impl;
+mod r#struct;
+pub use r#struct::*;
+use super::*;
+```
+# Path: hyperlane/request/src/client/struct.rs
+```rust
+use super::*;
+#[derive(Debug)]
+pub(super) struct HttpClientInner {
+    pub(super) base_url: Option<String>,
+    pub(super) default_headers: HashMap<String, String>,
+    pub(super) config: RequestConfig,
+    pub(super) root_cert: Option<RootCertStore>,
+}
+#[derive(Clone, Debug)]
+pub struct HttpClient {
+    pub(super) inner: Arc<HttpClientInner>,
+}
+#[derive(Clone, Debug)]
+pub struct HttpClientBuilder {
+    pub(super) base_url: Option<String>,
+    pub(super) default_headers: HashMap<String, String>,
+    pub(super) config: RequestConfig,
+    pub(super) root_cert: Option<RootCertStore>,
+}
+```
 # Path: hyperlane/request/src/request/mod.rs
 ```rust
 mod config;
@@ -12739,8 +13377,102 @@ use super::*;
 # Path: hyperlane/request/src/request/parser/type.rs
 ```rust
 use super::*;
-pub(crate) type FinalResponseHead = (usize, ResponseFraming, Option<Vec<u8>>);
 pub(crate) type ResponseHeadFields = (ResponseFraming, Option<Vec<u8>>);
+```
+# Path: hyperlane/request/src/request/parser/impl.rs
+```rust
+use super::*;
+impl ChunkedDecoder {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            cursor: 0,
+            decoded: Vec::new(),
+            wire_end: None,
+        }
+    }
+    #[inline]
+    pub(crate) fn advance(&mut self, body_bytes: &[u8]) -> Result<bool, RequestError> {
+        let Self {
+            cursor,
+            decoded,
+            wire_end,
+        } = self;
+        if wire_end.is_some() {
+            return Ok(true);
+        }
+        while *cursor < body_bytes.len() {
+            let Some(line_end) = find_crlf(body_bytes, *cursor) else {
+                return Ok(false);
+            };
+            let chunk_size: usize = parse_chunk_size(&body_bytes[*cursor..line_end])?;
+            let data_start: usize = line_end + HTTP_BR_BYTES.len();
+            if chunk_size == 0 {
+                if body_bytes[data_start..].starts_with(HTTP_CARRIAGE_RETURN_LINE_FEED) {
+                    let end: usize = data_start + HTTP_BR_BYTES.len();
+                    *cursor = end;
+                    *wire_end = Some(end);
+                    return Ok(true);
+                }
+                if let Some(trailer_end) = find_double_crlf(body_bytes, data_start) {
+                    let end: usize = trailer_end + HTTP_BR_BYTES.len() * 2;
+                    let _: Option<&[u8]> =
+                        validate_header_block(&body_bytes[data_start..end], &[], false)?;
+                    *cursor = end;
+                    *wire_end = Some(end);
+                    return Ok(true);
+                }
+                if body_bytes.len().saturating_sub(data_start) > MAX_RESPONSE_HEAD_BYTES {
+                    return Err(RequestError::Request(RESPONSE_TOO_LARGE.to_owned()));
+                }
+                return Ok(false);
+            }
+            let next_decoded_len: usize = decoded
+                .len()
+                .checked_add(chunk_size)
+                .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+            if next_decoded_len > MAX_RESPONSE_BODY_BYTES {
+                return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+            }
+            let data_end: usize = data_start
+                .checked_add(chunk_size)
+                .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+            let next: usize = data_end
+                .checked_add(HTTP_BR_BYTES.len())
+                .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+            if next > body_bytes.len() {
+                return Ok(false);
+            }
+            if &body_bytes[data_end..next] != HTTP_BR_BYTES {
+                return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+            }
+            decoded.extend_from_slice(&body_bytes[data_start..data_end]);
+            *cursor = next;
+        }
+        Ok(false)
+    }
+    #[inline(always)]
+    pub(crate) fn has_trailing(&self, body_len: usize) -> bool {
+        let Self { wire_end, .. } = self;
+        match *wire_end {
+            Some(end) => end != body_len,
+            None => true,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn into_decoded(self) -> Result<Vec<u8>, RequestError> {
+        let Self {
+            decoded, wire_end, ..
+        } = self;
+        if wire_end.is_some() {
+            Ok(decoded)
+        } else {
+            Err(RequestError::HttpRequestPartsInsufficient(
+                HttpStatus::BadRequest,
+            ))
+        }
+    }
+}
 ```
 # Path: hyperlane/request/src/request/parser/enum.rs
 ```rust
@@ -12808,9 +13540,33 @@ pub(crate) const REQ_SWAR_LF_MASK: u64 = REQ_SWAR_LO_ONES * (b'\n' as u64);
 mod r#const;
 mod r#enum;
 mod r#fn;
+mod r#impl;
+mod r#struct;
+#[cfg(test)]
 mod r#type;
-pub(crate) use {r#const::*, r#enum::*, r#fn::*, r#type::*};
+pub(crate) use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
+#[cfg(test)]
+pub(crate) use r#type::*;
 use super::*;
+```
+# Path: hyperlane/request/src/request/parser/struct.rs
+```rust
+use super::*;
+pub(crate) struct ParsedFinalHead {
+    pub(crate) head_end: usize,
+    pub(crate) framing: ResponseFraming,
+    pub(crate) redirect_url: Option<Vec<u8>>,
+    pub(crate) allows_keep_alive: bool,
+    pub(crate) version: HttpVersion,
+    pub(crate) status_code: usize,
+    pub(crate) reason_phrase: String,
+    pub(crate) headers: HashMapXxHash3_64<String, String>,
+}
+pub(crate) struct ChunkedDecoder {
+    pub(crate) cursor: usize,
+    pub(crate) decoded: Vec<u8>,
+    pub(crate) wire_end: Option<usize>,
+}
 ```
 # Path: hyperlane/request/src/request/parser/fn.rs
 ```rust
@@ -12877,6 +13633,7 @@ pub(crate) fn build_http_request(
     }
     request
 }
+#[cfg(test)]
 pub(crate) fn parse_chunked_body(body_bytes: &[u8]) -> Result<Vec<u8>, RequestError> {
     let (body_end, total_decoded): (usize, usize) = chunked_body_end_with_len(body_bytes)?.ok_or(
         RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
@@ -12923,6 +13680,7 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
     }
     Ok(size)
 }
+#[cfg(test)]
 pub(crate) fn chunked_body_end_with_len(
     body_bytes: &[u8],
 ) -> Result<Option<(usize, usize)>, RequestError> {
@@ -12971,6 +13729,7 @@ pub(crate) fn chunked_body_end_with_len(
     }
     Ok(None)
 }
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, RequestError> {
     Ok(chunked_body_end_with_len(body_bytes)?.map(|(end, _): (usize, usize)| end))
@@ -13026,6 +13785,7 @@ pub(crate) fn find_double_crlf(data: &[u8], start: usize) -> Option<usize> {
     }
     None
 }
+#[cfg(test)]
 pub(crate) fn find_pattern_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -13112,10 +13872,61 @@ pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
             .iter()
             .all(|byte: &u8| HEADER_NAME_TOKEN_TABLE[usize::from(*byte)])
 }
+#[inline(always)]
+pub(crate) fn validate_header_name_lower(name: &[u8]) -> Option<bool> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut has_upper: bool = false;
+    for &byte in name {
+        if !HEADER_NAME_TOKEN_TABLE[usize::from(byte)] {
+            return None;
+        }
+        if byte.is_ascii_uppercase() {
+            has_upper = true;
+        }
+    }
+    Some(!has_upper)
+}
+#[inline(always)]
 pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
-    value
-        .iter()
-        .all(|byte: &u8| !byte.is_ascii_control() || *byte == TAB_U8)
+    let len: usize = value.len();
+    let mut idx: usize = 0;
+    if len >= 8 {
+        while idx + 8 <= len {
+            let chunk: [u8; 8] = [
+                value[idx],
+                value[idx + 1],
+                value[idx + 2],
+                value[idx + 3],
+                value[idx + 4],
+                value[idx + 5],
+                value[idx + 6],
+                value[idx + 7],
+            ];
+            let word: u64 = u64::from_le_bytes(chunk);
+            let non_printable: u64 = (word
+                | word.wrapping_sub(0x2020_2020_2020_2020)
+                | word.wrapping_add(REQ_SWAR_LO_ONES))
+                & REQ_SWAR_HI_BITS;
+            if non_printable != 0 {
+                for &byte in &chunk {
+                    if byte.is_ascii_control() && byte != TAB_U8 {
+                        return false;
+                    }
+                }
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        let byte: u8 = value[idx];
+        if byte.is_ascii_control() && byte != TAB_U8 {
+            return false;
+        }
+        idx += 1;
+    }
+    true
 }
 pub(crate) fn validate_request_headers(
     headers: &HashMap<String, String>,
@@ -13202,6 +14013,7 @@ pub(crate) fn calculate_buffer_capacity(
         needed_cap.saturating_add(needed_cap / 2)
     }
 }
+#[cfg(test)]
 pub(crate) fn parse_response_headers(
     headers_bytes: &[u8],
     is_head: bool,
@@ -13312,23 +14124,257 @@ pub(crate) fn parse_response_headers(
     let redirect: Option<Vec<u8>> = loc_raw.map(<[u8]>::to_vec);
     Ok(Some((framing, redirect)))
 }
-pub(crate) fn find_final_response_head(
+pub(crate) fn parse_final_response_head(
+    headers_bytes: &[u8],
+    head_end: usize,
+    is_head: bool,
+) -> Result<Option<ParsedFinalHead>, RequestError> {
+    let status_start: usize = HTTP_STATUS_CODE_OFFSET;
+    let status_code: usize = headers_bytes
+        .get(status_start..status_start + 3)
+        .map_or(0, parse_status_code);
+    if headers_bytes
+        .get(..HTTP_STATUS_PREFIX.len())
+        .is_none_or(|prefix: &[u8]| !prefix.eq_ignore_ascii_case(HTTP_STATUS_PREFIX))
+        || headers_bytes.get(status_start - 1) != Some(&SPACE_U8)
+        || !(100..=599).contains(&status_code)
+        || !matches!(headers_bytes.get(status_start + 3), Some(b' ' | b'\r'))
+    {
+        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+    }
+    let status_line_end: usize = find_crlf(headers_bytes, 0).unwrap_or(headers_bytes.len());
+    let is_interim: bool =
+        status_code < HttpStatus::Ok.code() && status_code != HttpStatus::SwitchingProtocols.code();
+    let is_bodyless: bool = status_code == HttpStatus::SwitchingProtocols.code()
+        || status_code == HttpStatus::NoContent.code()
+        || status_code == HttpStatus::ResetContent.code()
+        || status_code == HttpStatus::NotModified.code();
+    let is_redirect_status: bool = [301, 302, 303, 307, 308].contains(&status_code);
+    let version_bytes: &[u8] = &headers_bytes[..status_start - 1];
+    let is_http_1_0: bool = version_bytes == HTTP_VERSION_1_0.as_bytes();
+    let version: HttpVersion = if version_bytes == HTTP_VERSION_1_1.as_bytes() {
+        HttpVersion::Http1_1
+    } else if is_http_1_0 {
+        HttpVersion::Http1_0
+    } else if version_bytes == HTTP_VERSION_2.as_bytes() {
+        HttpVersion::Http2
+    } else {
+        from_utf8(version_bytes)
+            .ok()
+            .and_then(|v: &str| v.parse::<HttpVersion>().ok())
+            .unwrap_or_default()
+    };
+    let cl_name: &[u8] = &CONTENT_LENGTH_PATTERN[..CONTENT_LENGTH_PATTERN.len() - 1];
+    let te_name: &[u8] = &TRANSFER_ENCODING_PATTERN[..TRANSFER_ENCODING_PATTERN.len() - 1];
+    let loc_name: &[u8] = LOCATION.as_bytes();
+    let conn_name: &[u8] = CONNECTION.as_bytes();
+    let mut cl_raw: Option<&[u8]> = None;
+    let mut te_raw: Option<&[u8]> = None;
+    let mut loc_raw: Option<&[u8]> = None;
+    let mut saw_close: bool = false;
+    let mut saw_keep_alive: bool = false;
+    let mut pos: usize = if status_line_end < headers_bytes.len() {
+        status_line_end + HTTP_BR_BYTES.len()
+    } else {
+        headers_bytes.len()
+    };
+    let mut headers: HashMapXxHash3_64<String, String> = if !is_interim
+        && pos < headers_bytes.len()
+        && !headers_bytes[pos..].starts_with(HTTP_BR_BYTES)
+    {
+        HashMap::with_capacity_and_hasher(4, BuildHasherDefault::default())
+    } else {
+        new_response_headers()
+    };
+    while pos < headers_bytes.len() {
+        let end: usize = find_crlf(headers_bytes, pos).unwrap_or(headers_bytes.len());
+        let line: &[u8] = &headers_bytes[pos..end];
+        if line.is_empty() {
+            break;
+        }
+        let separator: usize = line
+            .iter()
+            .position(|byte: &u8| *byte == COLON_U8)
+            .ok_or_else(|| RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()))?;
+        let name: &[u8] = &line[..separator];
+        let raw_value: &[u8] = &line[separator + 1..];
+        let Some(already_lower) = validate_header_name_lower(name) else {
+            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        };
+        if !is_valid_header_value(raw_value) {
+            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        }
+        let trimmed_value: &[u8] = raw_value.trim_ascii();
+        match name.len() {
+            14 if !is_head && name.eq_ignore_ascii_case(cl_name) => {
+                if cl_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                cl_raw = Some(trimmed_value);
+            }
+            17 if !is_head && name.eq_ignore_ascii_case(te_name) => {
+                if te_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                te_raw = Some(trimmed_value);
+            }
+            8 if is_redirect_status && name.eq_ignore_ascii_case(loc_name) => {
+                if loc_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                loc_raw = Some(trimmed_value);
+            }
+            10 if !is_interim && name.eq_ignore_ascii_case(conn_name) => {
+                for token in trimmed_value.split(|b: &u8| *b == COMMA_U8) {
+                    let tok: &[u8] = token.trim_ascii();
+                    if tok.eq_ignore_ascii_case(CLOSE.as_bytes()) {
+                        saw_close = true;
+                    } else if tok.eq_ignore_ascii_case(KEEP_ALIVE.as_bytes()) {
+                        saw_keep_alive = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !is_interim
+            && separator > 0
+            && separator + 1 < line.len()
+            && let (Ok(key_str), Ok(val_str)) = (from_utf8(name), from_utf8(trimmed_value))
+        {
+            let key_owned: String = if already_lower {
+                key_str.to_owned()
+            } else {
+                key_str.to_ascii_lowercase()
+            };
+            if key_owned == SET_COOKIE
+                && let Some(existing) = headers.get_mut(SET_COOKIE)
+            {
+                existing.push(SET_COOKIE_DELIMITER);
+                existing.push_str(val_str);
+            } else {
+                headers.insert(key_owned, val_str.to_owned());
+            }
+        }
+        if end == headers_bytes.len() {
+            break;
+        }
+        pos = end + HTTP_BR_BYTES.len();
+    }
+    let framing: ResponseFraming = if is_head {
+        ResponseFraming::Fixed(0)
+    } else {
+        let length: Option<usize> = match cl_raw {
+            Some(bytes) => {
+                let parsed: usize = parse_decimal_bytes(bytes)?;
+                if parsed > isize::MAX as usize {
+                    return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        let chunked: bool = match te_raw {
+            Some(value) if value.eq_ignore_ascii_case(CHUNKED_PATTERN) => true,
+            Some(_) => return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned())),
+            None => false,
+        };
+        match (length, chunked) {
+            (Some(_), true) => {
+                return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+            }
+            (None, true) => ResponseFraming::Chunked,
+            (Some(length), false) => {
+                if length > MAX_RESPONSE_BODY_BYTES {
+                    return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                }
+                ResponseFraming::Fixed(length)
+            }
+            (None, false) => ResponseFraming::Close,
+        }
+    };
+    if is_interim {
+        return Ok(None);
+    }
+    let final_framing: ResponseFraming = if is_bodyless {
+        ResponseFraming::Fixed(0)
+    } else {
+        framing
+    };
+    let reason_start: usize = (status_start + 3).min(status_line_end);
+    let reason_bytes: &[u8] = headers_bytes[reason_start..status_line_end].trim_ascii();
+    let reason_phrase: String = if reason_bytes.is_empty() {
+        HttpStatus::Unknown.to_string()
+    } else if reason_bytes == b"OK" {
+        "OK".to_owned()
+    } else {
+        let needs_ws_collapse: bool = reason_bytes.windows(2).any(|pair: &[u8]| {
+            pair[0] == TAB_U8 || pair[1] == TAB_U8 || (pair[0] == SPACE_U8 && pair[1] == SPACE_U8)
+        }) || reason_bytes[0] == TAB_U8;
+        if !needs_ws_collapse && let Ok(reason_str) = from_utf8(reason_bytes) {
+            reason_str.to_owned()
+        } else {
+            let mut result: String = String::with_capacity(reason_bytes.len());
+            let mut r_pos: usize = 0;
+            let mut first_word: bool = true;
+            while r_pos < reason_bytes.len() {
+                while r_pos < reason_bytes.len()
+                    && (reason_bytes[r_pos] == SPACE_U8 || reason_bytes[r_pos] == TAB_U8)
+                {
+                    r_pos += 1;
+                }
+                let w_start: usize = r_pos;
+                while r_pos < reason_bytes.len()
+                    && reason_bytes[r_pos] != SPACE_U8
+                    && reason_bytes[r_pos] != TAB_U8
+                {
+                    r_pos += 1;
+                }
+                if r_pos > w_start {
+                    if !first_word {
+                        result.push(' ');
+                    }
+                    first_word = false;
+                    result.push_str(&String::from_utf8_lossy(&reason_bytes[w_start..r_pos]));
+                }
+            }
+            result
+        }
+    };
+    let allows_keep_alive: bool =
+        final_framing != ResponseFraming::Close && !saw_close && (!is_http_1_0 || saw_keep_alive);
+    let redirect_url: Option<Vec<u8>> = if is_bodyless {
+        None
+    } else {
+        loc_raw.map(<[u8]>::to_vec)
+    };
+    Ok(Some(ParsedFinalHead {
+        head_end,
+        framing: final_framing,
+        redirect_url,
+        allows_keep_alive,
+        version,
+        status_code,
+        reason_phrase,
+        headers,
+    }))
+}
+pub(crate) fn find_parsed_final_head(
     bytes: &mut Vec<u8>,
     mut search_start: usize,
     is_head: bool,
     interim_count: &mut usize,
-) -> Result<Option<FinalResponseHead>, RequestError> {
+) -> Result<Option<ParsedFinalHead>, RequestError> {
     let mut start: usize = 0;
     while let Some(position) = find_double_crlf(bytes, search_start) {
         let end: usize = position + HTTP_BR_BYTES.len() * 2;
         if end.saturating_sub(start) > MAX_RESPONSE_HEAD_BYTES {
             return Err(RequestError::Request(RESPONSE_TOO_LARGE.to_owned()));
         }
-        if let Some((framing, redirect)) = parse_response_headers(&bytes[start..end], is_head)? {
+        if let Some(parsed) = parse_final_response_head(&bytes[start..end], end - start, is_head)? {
             if start != 0 {
                 drop(bytes.drain(..start));
             }
-            return Ok(Some((end - start, framing, redirect)));
+            return Ok(Some(parsed));
         }
         *interim_count += 1;
         if *interim_count > MAX_INTERIM_RESPONSES {
@@ -13345,35 +14391,6 @@ pub(crate) fn find_final_response_head(
     }
     Ok(None)
 }
-#[inline]
-pub(crate) fn response_body_is_complete(
-    framing: ResponseFraming,
-    bytes: &[u8],
-) -> Result<bool, RequestError> {
-    match framing {
-        ResponseFraming::Fixed(length) => Ok(bytes.len() >= length),
-        ResponseFraming::Chunked => Ok(chunked_body_end(bytes)?.is_some()),
-        ResponseFraming::Close => Ok(false),
-    }
-}
-pub(crate) fn finish_framed_response(
-    bytes: &[u8],
-    head_end: usize,
-    framing: ResponseFraming,
-) -> Result<HttpResponse, RequestError> {
-    let payload: &[u8] = &bytes[head_end..];
-    let body: Vec<u8> = match framing {
-        ResponseFraming::Fixed(length) => payload
-            .get(..length)
-            .ok_or(RequestError::InvalidContentLength(HttpStatus::BadRequest))?
-            .to_vec(),
-        ResponseFraming::Chunked => parse_chunked_body(payload)?,
-        ResponseFraming::Close => payload.to_vec(),
-    };
-    let mut response: HttpResponse = HttpResponse::from_bytes(&bytes[..head_end]);
-    response.body = body;
-    Ok(response)
-}
 ```
 # Path: hyperlane/request/src/request/tmp/impl.rs
 ```rust
@@ -13383,10 +14400,21 @@ impl Default for Tmp {
     fn default() -> Self {
         Self {
             visit_url: HashSet::new(),
-            root_cert: RootCertStore {
-                roots: TLS_SERVER_ROOTS.to_vec(),
-            },
+            root_cert: None,
         }
+    }
+}
+impl Tmp {
+    #[inline(always)]
+    pub(crate) fn root_cert_ref(&self) -> Option<&RootCertStore> {
+        let Self { root_cert, .. } = self;
+        root_cert.as_ref()
+    }
+    pub(crate) fn root_cert_or_init(&mut self) -> &mut RootCertStore {
+        let Self { root_cert, .. } = self;
+        root_cert.get_or_insert_with(|| RootCertStore {
+            roots: TLS_SERVER_ROOTS.to_vec(),
+        })
     }
 }
 ```
@@ -13406,10 +14434,10 @@ pub struct Tmp {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) visit_url: HashSet<String>,
-    #[get(pub(crate))]
-    #[get_mut(pub(crate))]
-    #[set(pub(crate))]
-    pub(super) root_cert: RootCertStore,
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) root_cert: Option<RootCertStore>,
 }
 ```
 # Path: hyperlane/request/src/request/proxy/impl.rs
@@ -13580,8 +14608,37 @@ pub struct SyncProxyTunnelStream {
     pub(super) pre_read_data: Vec<u8>,
 }
 ```
+# Path: hyperlane/request/src/request/config/impl.rs
+```rust
+use super::*;
+impl Default for RequestConfig {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            buffer_size: 0,
+            timeout: 0,
+            max_redirect_times: 0,
+            http_version: HttpVersion::Http1_1,
+            redirect: false,
+            decode: false,
+            proxy: None,
+            connect_timeout: 0,
+            max_retries: 0,
+            keep_alive: false,
+        }
+    }
+}
+impl RequestConfig {
+    #[inline(always)]
+    pub(crate) fn proxy_ref(&self) -> Option<&Proxy> {
+        let Self { proxy, .. } = self;
+        proxy.as_ref()
+    }
+}
+```
 # Path: hyperlane/request/src/request/config/mod.rs
 ```rust
+mod r#impl;
 mod r#struct;
 pub use r#struct::*;
 use super::*;
@@ -13589,7 +14646,7 @@ use super::*;
 # Path: hyperlane/request/src/request/config/struct.rs
 ```rust
 use super::*;
-#[derive(Clone, Data, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
 pub struct RequestConfig {
     #[get(type(copy))]
     pub(crate) buffer_size: usize,
@@ -13826,6 +14883,26 @@ impl RequestBuilder {
         }
         self
     }
+    pub fn try_body_json<V>(&mut self, value: &V) -> Result<&mut Self, RequestError>
+    where
+        V: Serialize,
+    {
+        let bytes: Vec<u8> = match to_vec(value) {
+            Ok(bytes) => bytes,
+            Err(err) => return Err(RequestError::Request(err.to_string())),
+        };
+        let has_ct: bool = self
+            .get_request()
+            .get_headers()
+            .keys()
+            .any(|key: &String| key.eq_ignore_ascii_case(CONTENT_TYPE));
+        if !has_ct {
+            self.get_mut_request()
+                .set_header(CONTENT_TYPE, JSON_CONTENT_TYPE);
+        }
+        self.get_mut_request().set_body(Body::from_bytes(bytes));
+        Ok(self)
+    }
     pub fn body_form<I, K, V>(&mut self, fields: I) -> &mut Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -13855,7 +14932,7 @@ impl RequestBuilder {
         self
     }
     pub fn root_cert_pem(&mut self, pem_bytes: &[u8]) -> Result<&mut Self, RequestError> {
-        let roots: &mut RootCertStore = self.get_mut_request().get_mut_tmp().get_mut_root_cert();
+        let roots: &mut RootCertStore = self.get_mut_request().get_mut_tmp().root_cert_or_init();
         let _: usize = add_pem_certs_to_store(roots, pem_bytes)?;
         Ok(self)
     }
@@ -13932,6 +15009,16 @@ impl RequestBuilder {
     pub fn build(&mut self) -> HttpRequest {
         mem::take(self.get_mut_request())
     }
+    #[inline]
+    pub fn send(&mut self) -> Result<HttpResponse, RequestError> {
+        let mut request: HttpRequest = self.build();
+        request.send()
+    }
+    #[inline]
+    pub async fn send_async(&mut self) -> Result<HttpResponse, RequestError> {
+        let mut request: HttpRequest = self.build();
+        request.send_async().await
+    }
 }
 ```
 # Path: hyperlane/request/src/request/request_builder/mod.rs
@@ -13948,6 +15035,12 @@ use super::*;
 pub struct RequestBuilder {
     pub(crate) request: HttpRequest,
 }
+```
+# Path: hyperlane/request/src/request/http_request/type.rs
+```rust
+use super::*;
+pub(crate) type ReadOnceResult =
+    Result<(HttpResponse, Option<Vec<u8>>, bool), (RequestError, usize)>;
 ```
 # Path: hyperlane/request/src/request/http_request/impl.rs
 ```rust
@@ -14107,10 +15200,10 @@ impl HttpRequest {
         }
     }
     fn tls_client_config(&self) -> Arc<ClientConfig> {
-        resolve_tls_client_config(self.get_tmp().get_root_cert(), false)
+        resolve_tls_client_config(self.get_tmp().root_cert_ref(), false)
     }
     fn tls_client_config_h2(&self) -> Arc<ClientConfig> {
-        resolve_tls_client_config(self.get_tmp().get_root_cert(), true)
+        resolve_tls_client_config(self.get_tmp().root_cert_ref(), true)
     }
     fn effective_connect_timeout_ms(&self) -> u64 {
         let connect_ms: u64 = self.get_config().get_connect_timeout();
@@ -14197,11 +15290,45 @@ impl HttpRequest {
             ))
         }
     }
+    fn normalize_dot_segments(raw_path: &str) -> String {
+        let mut segments: Vec<&str> = Vec::new();
+        let trailing_slash: bool = raw_path.ends_with('/')
+            || raw_path.ends_with("/.")
+            || raw_path.ends_with("/..")
+            || raw_path == "."
+            || raw_path == "..";
+        for seg in raw_path.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let _: Option<&str> = segments.pop();
+                }
+                other => segments.push(other),
+            }
+        }
+        let mut out: String = String::with_capacity(raw_path.len().max(1));
+        out.push('/');
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx > 0 {
+                out.push('/');
+            }
+            out.push_str(seg);
+        }
+        if trailing_slash && !out.ends_with('/') {
+            out.push('/');
+        }
+        out
+    }
     fn resolve_redirect_url(
         current: &HttpUrlComponents,
         location: &str,
     ) -> Result<String, RequestError> {
-        let trimmed: &str = location.trim();
+        let trimmed: &str = location
+            .trim()
+            .split(URL_FRAGMENT)
+            .next()
+            .unwrap_or_default()
+            .trim();
         if trimmed.is_empty() {
             return Err(RequestError::Request(MISSING_REDIRECT_URL.to_owned()));
         }
@@ -14220,10 +15347,19 @@ impl HttpRequest {
         let host: String = current.get_host().unwrap_or_default();
         let authority: String = match current.get_port() {
             Some(port) if port != 0 => Self::format_authority(&host, port),
+            _ if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
             _ => host,
         };
         if trimmed.starts_with(URL_SLASH) {
-            return Ok(format!("{scheme}://{authority}{trimmed}"));
+            let (raw_path, query): (&str, Option<&str>) = match trimmed.split_once(URL_QUERY) {
+                Some((p, q)) => (p, Some(q)),
+                None => (trimmed, None),
+            };
+            let normalized: String = Self::normalize_dot_segments(raw_path);
+            return Ok(match query {
+                Some(q) => format!("{scheme}://{authority}{normalized}?{q}"),
+                None => format!("{scheme}://{authority}{normalized}"),
+            });
         }
         if trimmed.starts_with(URL_QUERY) {
             let base_path: String = current.get_path().unwrap_or_else(|| URL_SLASH.to_string());
@@ -14234,7 +15370,16 @@ impl HttpRequest {
             Some(pos) => &current_path[..=pos],
             None => "/",
         };
-        Ok(format!("{scheme}://{authority}{base_dir}{trimmed}"))
+        let (rel_path, query): (&str, Option<&str>) = match trimmed.split_once(URL_QUERY) {
+            Some((p, q)) => (p, Some(q)),
+            None => (trimmed, None),
+        };
+        let combined: String = format!("{base_dir}{rel_path}");
+        let normalized: String = Self::normalize_dot_segments(&combined);
+        Ok(match query {
+            Some(q) => format!("{scheme}://{authority}{normalized}?{q}"),
+            None => format!("{scheme}://{authority}{normalized}"),
+        })
     }
     fn prepare_redirect_hop(
         &mut self,
@@ -14285,70 +15430,71 @@ impl HttpRequest {
             self.set_body(Body::empty());
             self.remove_header_ci(CONTENT_TYPE);
             self.remove_header_ci(CONTENT_LENGTH);
+            self.remove_header_ci(HEADER_TRANSFER_ENCODING);
+            self.remove_header_ci(HEADER_CONTENT_ENCODING);
         }
         Ok(())
     }
     pub(crate) fn send_sync(&mut self) -> Result<HttpResponse, RequestError> {
-        let mut redirect_started: bool = false;
+        let mut redirect_req: Option<Box<HttpRequest>> = None;
         loop {
-            let mut owned_url: Option<HttpUrlComponents> = None;
-            let owned_host: String;
-            let owned_path: String;
-            let owned_query: String;
-            let target: FastUrlParts<'_> = if let Some(fast) = parse_url_fast(self.get_url()) {
+            let active: &HttpRequest = redirect_req.as_deref().unwrap_or(self);
+            let mut owned_url: Option<Box<(HttpUrlComponents, String, String, String)>> = None;
+            let target: FastUrlParts<'_> = if let Some(fast) = parse_url_fast(active.get_url()) {
                 fast
             } else {
-                let parsed: HttpUrlComponents = self.parse_url()?;
+                let parsed: HttpUrlComponents = active.parse_url()?;
                 let is_https: bool = Self::scheme_is_https(&parsed);
-                owned_host = parsed.get_host().unwrap_or_default();
-                owned_path = parsed.get_path().unwrap_or_default();
-                owned_query = parsed.get_query().unwrap_or_default();
+                let owned_host: String = parsed.get_host().unwrap_or_default();
+                let owned_path: String = parsed.get_path().unwrap_or_default();
+                let owned_query: String = parsed.get_query().unwrap_or_default();
                 let port: u16 =
                     Self::resolve_port_for_scheme(parsed.get_port().unwrap_or_default(), is_https);
-                owned_url = Some(parsed);
+                let boxed: &(HttpUrlComponents, String, String, String) =
+                    owned_url.insert(Box::new((parsed, owned_host, owned_path, owned_query)));
                 FastUrlParts {
                     is_https,
-                    host: owned_host.as_str(),
+                    host: boxed.1.as_str(),
                     port,
-                    path: owned_path.as_str(),
-                    query: owned_query.as_str(),
+                    path: boxed.2.as_str(),
+                    query: boxed.3.as_str(),
                 }
             };
-            validate_request_headers(self.get_headers())?;
+            validate_request_headers(active.get_headers())?;
             let (method_token, is_head): (Cow<'static, str>, bool) =
-                self.validated_http_method()?;
-            let version: &str = self.validated_http_version()?;
-            let mut request_bytes: Vec<u8> = take_client_buffer(256);
+                active.validated_http_method()?;
+            let version: &str = active.validated_http_version()?;
+            let mut wire_buf: Vec<u8> = take_client_buffer(256);
             if let Err(error) = build_wire_request_parts_into(
-                self,
+                active,
                 &target,
                 method_token.as_ref(),
                 is_head,
                 version,
-                &mut request_bytes,
+                &mut wire_buf,
             ) {
-                return_client_buffer(request_bytes);
+                return_client_buffer(wire_buf);
                 return Err(error);
             }
-            let max_retries: usize = if is_idempotent_method(&self.get_method()) {
-                self.get_config().get_max_retries()
+            let max_retries: usize = if is_idempotent_method(&active.get_method()) {
+                active.get_config().get_max_retries()
             } else {
                 0
             };
             let mut attempt: usize = 0;
             let exchange_result: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = loop {
-                let res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = self
+                let res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = active
                     .exchange_sync_once(
                         target.host,
                         target.port,
                         target.is_https,
-                        &request_bytes,
+                        wire_buf.as_slice(),
                         is_head,
                     );
                 match res {
                     Ok((resp, redir)) => {
                         if attempt < max_retries && is_retryable_status(resp.get_status_code()) {
-                            thread::sleep(retry_backoff_duration(attempt));
+                            thread::sleep(retry_delay_for_response(&resp, attempt));
                             attempt += 1;
                             continue;
                         }
@@ -14364,28 +15510,38 @@ impl HttpRequest {
                     }
                 }
             };
-            return_client_buffer(request_bytes);
+            return_client_buffer(wire_buf);
             let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = exchange_result?;
-            if !self.get_config().get_redirect() || redirect_url.is_none() {
-                if !is_head && self.get_config().get_decode() {
-                    response.decode_in_place(self.effective_buffer_size());
+            if !active.get_config().get_redirect() || redirect_url.is_none() {
+                if !is_head && active.get_config().get_decode() {
+                    response.decode_in_place(active.effective_buffer_size());
                 }
                 return Ok(response);
             }
-            if !redirect_started {
-                redirect_started = true;
-                let initial_url: String = self.get_url().to_owned();
-                self.get_mut_tmp().get_mut_visit_url().insert(initial_url);
-            }
             let url_obj: HttpUrlComponents = match owned_url {
-                Some(parsed) => parsed,
-                None => self.parse_url()?,
+                Some(boxed) => boxed.0,
+                None => active.parse_url()?,
             };
             let url_bytes: Vec<u8> = redirect_url
                 .ok_or_else(|| RequestError::Request(MISSING_REDIRECT_URL.to_string()))?;
             let location: String = String::from_utf8(url_bytes)
                 .map_err(|e: FromUtf8Error| RequestError::Request(e.to_string()))?;
-            self.prepare_redirect_hop(&url_obj, response.get_status_code(), location)?;
+            let working: &mut HttpRequest = match redirect_req {
+                Some(ref mut cloned) => cloned.as_mut(),
+                None => {
+                    let mut cloned: HttpRequest = self.clone();
+                    cloned.get_mut_tmp().get_mut_visit_url().clear();
+                    let initial_url: String = cloned
+                        .get_url()
+                        .split(URL_FRAGMENT)
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    cloned.get_mut_tmp().get_mut_visit_url().insert(initial_url);
+                    redirect_req.insert(Box::new(cloned)).as_mut()
+                }
+            };
+            working.prepare_redirect_hop(&url_obj, response.get_status_code(), location)?;
         }
     }
     fn exchange_sync_once(
@@ -14397,13 +15553,13 @@ impl HttpRequest {
         is_head: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
         let disable_keep_alive: bool = request_disables_keep_alive(self);
-        let proxy_opt: Option<Proxy> = self.get_config().get_proxy();
-        let proxy: Option<&Proxy> = proxy_opt.as_ref();
-        let roots: &RootCertStore = self.get_tmp().get_root_cert();
+        let proxy: Option<&Proxy> = self.get_config().proxy_ref();
+        let roots: Option<&RootCertStore> = self.get_tmp().root_cert_ref();
         let sync_timeout_ms: u64 = self.get_config().get_timeout();
+        let idempotent: bool = is_idempotent_method(&self.get_method());
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (Box<dyn ReadWrite>, bool) = if !disable_keep_alive
+            let (mut stream, from_pool): (SyncClientTransport, bool) = if !disable_keep_alive
                 && !attempted_pooled
                 && let Some(cached) =
                     take_sync_h1_conn(is_https, host, port, proxy, roots, sync_timeout_ms)
@@ -14418,9 +15574,15 @@ impl HttpRequest {
             let write_res: Result<(), RequestError> = stream
                 .write_all(request_bytes)
                 .and_then(|_: ()| stream.flush())
-                .map_err(|e: io::Error| RequestError::Request(e.to_string()));
+                .map_err(|e: io::Error| {
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                        RequestError::ReadTimeout(HttpStatus::RequestTimeout)
+                    } else {
+                        RequestError::Request(e.to_string())
+                    }
+                });
             if let Err(error) = write_res {
-                if from_pool {
+                if from_pool && !matches!(error, RequestError::ReadTimeout(_)) {
                     attempted_pooled = true;
                     continue;
                 }
@@ -14441,8 +15603,12 @@ impl HttpRequest {
                     }
                     return Ok((response, redirect_url));
                 }
-                Err(error) => {
-                    if from_pool && is_retryable_error(&error) {
+                Err((error, bytes_read)) => {
+                    let can_redial: bool = from_pool
+                        && !matches!(error, RequestError::ReadTimeout(_))
+                        && is_retryable_error(&error)
+                        && (bytes_read == 0 || idempotent);
+                    if can_redial {
                         attempted_pooled = true;
                         continue;
                     }
@@ -14452,44 +15618,41 @@ impl HttpRequest {
         }
     }
     async fn send_async_impl(&mut self) -> Result<HttpResponse, RequestError> {
-        let mut redirect_started: bool = false;
+        let mut redirect_req: Option<Box<HttpRequest>> = None;
         loop {
-            let is_h2: bool = *self.get_config().get_http_version() == HttpVersion::Http2;
-            let mut owned_url: Option<HttpUrlComponents> = None;
-            let owned_host: String;
-            let owned_path: String;
-            let owned_query: String;
-            let target: FastUrlParts<'_> = if !is_h2
-                && let Some(fast) = parse_url_fast(self.get_url())
-            {
+            let active: &HttpRequest = redirect_req.as_deref().unwrap_or(self);
+            let is_h2: bool = *active.get_config().get_http_version() == HttpVersion::Http2;
+            let mut owned_url: Option<Box<(HttpUrlComponents, String, String, String)>> = None;
+            let target: FastUrlParts<'_> = if let Some(fast) = parse_url_fast(active.get_url()) {
                 fast
             } else {
-                let parsed: HttpUrlComponents = self.parse_url()?;
+                let parsed: HttpUrlComponents = active.parse_url()?;
                 let is_https: bool = Self::scheme_is_https(&parsed);
-                owned_host = parsed.get_host().unwrap_or_default();
-                owned_path = parsed.get_path().unwrap_or_default();
-                owned_query = parsed.get_query().unwrap_or_default();
+                let owned_host: String = parsed.get_host().unwrap_or_default();
+                let owned_path: String = parsed.get_path().unwrap_or_default();
+                let owned_query: String = parsed.get_query().unwrap_or_default();
                 let port: u16 =
                     Self::resolve_port_for_scheme(parsed.get_port().unwrap_or_default(), is_https);
-                owned_url = Some(parsed);
+                let boxed: &(HttpUrlComponents, String, String, String) =
+                    owned_url.insert(Box::new((parsed, owned_host, owned_path, owned_query)));
                 FastUrlParts {
                     is_https,
-                    host: owned_host.as_str(),
+                    host: boxed.1.as_str(),
                     port,
-                    path: owned_path.as_str(),
-                    query: owned_query.as_str(),
+                    path: boxed.2.as_str(),
+                    query: boxed.3.as_str(),
                 }
             };
-            validate_request_headers(self.get_headers())?;
+            validate_request_headers(active.get_headers())?;
             let (method_token, is_head): (Cow<'static, str>, bool) =
-                self.validated_http_method()?;
+                active.validated_http_method()?;
             let mut request_bytes: Option<Vec<u8>> = if is_h2 {
                 None
             } else {
-                let version: &str = self.validated_http_version()?;
+                let version: &str = active.validated_http_version()?;
                 let mut wire_buf: Vec<u8> = take_client_buffer(256);
                 if let Err(error) = build_wire_request_parts_into(
-                    self,
+                    active,
                     &target,
                     method_token.as_ref(),
                     is_head,
@@ -14501,40 +15664,35 @@ impl HttpRequest {
                 }
                 Some(wire_buf)
             };
-            let timeout_ms: u64 = self.get_config().get_timeout();
-            let max_retries: usize = if is_idempotent_method(&self.get_method()) {
-                self.get_config().get_max_retries()
+            let timeout_ms: u64 = active.get_config().get_timeout();
+            let max_retries: usize = if is_idempotent_method(&active.get_method()) {
+                active.get_config().get_max_retries()
             } else {
                 0
             };
             let mut attempt: usize = 0;
             let exchange_result: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = loop {
                 let attempt_res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = if is_h2 {
-                    let url_ref: &HttpUrlComponents = match owned_url.as_ref() {
-                        Some(parsed) => parsed,
-                        None => return Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest)),
-                    };
-                    let pool_key: PoolKey = make_pool_key(
-                        target.is_https,
-                        target.host,
-                        target.port,
-                        self.get_config().get_proxy().as_ref(),
-                        self.get_tmp().get_root_cert(),
-                        0,
-                    );
-                    let h2_target: H2ExchangeTarget<'_> = H2ExchangeTarget {
-                        url_obj: url_ref,
-                        method_token: method_token.as_ref(),
-                        is_head,
+                    let roots: Option<&RootCertStore> = active.get_tmp().root_cert_ref();
+                    let lookup: PoolLookup<'_> = PoolLookup {
+                        is_https: target.is_https,
                         host: target.host,
                         port: target.port,
-                        is_https: target.is_https,
-                        pool_key,
+                        proxy: active.get_config().proxy_ref(),
+                        roots,
+                        root_fp: root_cert_fingerprint(roots),
+                        sync_timeout_ms: 0,
+                    };
+                    let h2_target: H2ExchangeTarget<'_> = H2ExchangeTarget {
+                        url: target,
+                        method_token: method_token.as_ref(),
+                        is_head,
+                        lookup,
                     };
                     if timeout_ms > 0 {
                         match tokio::time::timeout(
                             Duration::from_millis(timeout_ms),
-                            send_h2_exchange_async(self, h2_target),
+                            send_h2_exchange_async(active, h2_target),
                         )
                         .await
                         {
@@ -14542,14 +15700,14 @@ impl HttpRequest {
                             Err(_) => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
                         }
                     } else {
-                        send_h2_exchange_async(self, h2_target).await
+                        send_h2_exchange_async(active, h2_target).await
                     }
                 } else {
                     let wire: &[u8] = request_bytes.as_deref().unwrap_or_default();
                     if timeout_ms > 0 {
                         match tokio::time::timeout(
                             Duration::from_millis(timeout_ms),
-                            self.exchange_async_once(
+                            active.exchange_async_once(
                                 target.host,
                                 target.port,
                                 target.is_https,
@@ -14563,20 +15721,21 @@ impl HttpRequest {
                             Err(_) => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
                         }
                     } else {
-                        self.exchange_async_once(
-                            target.host,
-                            target.port,
-                            target.is_https,
-                            wire,
-                            is_head,
-                        )
-                        .await
+                        active
+                            .exchange_async_once(
+                                target.host,
+                                target.port,
+                                target.is_https,
+                                wire,
+                                is_head,
+                            )
+                            .await
                     }
                 };
                 match attempt_res {
                     Ok((resp, redir)) => {
                         if attempt < max_retries && is_retryable_status(resp.get_status_code()) {
-                            tokio::time::sleep(retry_backoff_duration(attempt)).await;
+                            tokio::time::sleep(retry_delay_for_response(&resp, attempt)).await;
                             attempt += 1;
                             continue;
                         }
@@ -14596,26 +15755,36 @@ impl HttpRequest {
                 return_client_buffer(wire_buf);
             }
             let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = exchange_result?;
-            if !self.get_config().get_redirect() || redirect_url.is_none() {
-                if !is_head && self.get_config().get_decode() {
-                    response.decode_in_place(self.effective_buffer_size());
+            if !active.get_config().get_redirect() || redirect_url.is_none() {
+                if !is_head && active.get_config().get_decode() {
+                    response.decode_in_place(active.effective_buffer_size());
                 }
                 return Ok(response);
             }
-            if !redirect_started {
-                redirect_started = true;
-                let initial_url: String = self.get_url().to_owned();
-                self.get_mut_tmp().get_mut_visit_url().insert(initial_url);
-            }
             let url_obj: HttpUrlComponents = match owned_url {
-                Some(parsed) => parsed,
-                None => self.parse_url()?,
+                Some(boxed) => boxed.0,
+                None => active.parse_url()?,
             };
             let url_bytes: Vec<u8> = redirect_url
                 .ok_or_else(|| RequestError::Request(MISSING_REDIRECT_URL.to_string()))?;
             let location: String = String::from_utf8(url_bytes)
                 .map_err(|e: FromUtf8Error| RequestError::Request(e.to_string()))?;
-            self.prepare_redirect_hop(&url_obj, response.get_status_code(), location)?;
+            let working: &mut HttpRequest = match redirect_req {
+                Some(ref mut cloned) => cloned.as_mut(),
+                None => {
+                    let mut cloned: HttpRequest = self.clone();
+                    cloned.get_mut_tmp().get_mut_visit_url().clear();
+                    let initial_url: String = cloned
+                        .get_url()
+                        .split(URL_FRAGMENT)
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    cloned.get_mut_tmp().get_mut_visit_url().insert(initial_url);
+                    redirect_req.insert(Box::new(cloned)).as_mut()
+                }
+            };
+            working.prepare_redirect_hop(&url_obj, response.get_status_code(), location)?;
         }
     }
     async fn exchange_async_once(
@@ -14627,20 +15796,19 @@ impl HttpRequest {
         is_head: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
         let disable_keep_alive: bool = request_disables_keep_alive(self);
-        let proxy_opt: Option<Proxy> = self.get_config().get_proxy();
-        let proxy: Option<&Proxy> = proxy_opt.as_ref();
-        let roots: &RootCertStore = self.get_tmp().get_root_cert();
+        let proxy: Option<&Proxy> = self.get_config().proxy_ref();
+        let roots: Option<&RootCertStore> = self.get_tmp().root_cert_ref();
+        let idempotent: bool = is_idempotent_method(&self.get_method());
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (Box<dyn AsyncReadWrite>, bool) = if !disable_keep_alive
+            let (mut stream, from_pool): (AsyncClientTransport, bool) = if !disable_keep_alive
                 && !attempted_pooled
                 && let Some(cached) = take_async_h1_conn(is_https, host, port, proxy, roots)
             {
                 (cached, true)
             } else {
                 (
-                    self.open_async_stream(host.to_owned(), port, is_https)
-                        .await?,
+                    Box::pin(self.open_async_stream(host.to_owned(), port, is_https)).await?,
                     false,
                 )
             };
@@ -14668,8 +15836,12 @@ impl HttpRequest {
                     }
                     return Ok((response, redirect_url));
                 }
-                Err(error) => {
-                    if from_pool && is_retryable_error(&error) {
+                Err((error, bytes_read)) => {
+                    let can_redial: bool = from_pool
+                        && !matches!(error, RequestError::ReadTimeout(_))
+                        && is_retryable_error(&error)
+                        && (bytes_read == 0 || idempotent);
+                    if can_redial {
                         attempted_pooled = true;
                         continue;
                     }
@@ -14753,9 +15925,11 @@ impl HttpRequest {
         host: String,
         port: u16,
         is_https: bool,
-    ) -> Result<Box<dyn ReadWrite>, RequestError> {
-        if let Some(proxy) = &self.get_config().get_proxy() {
-            return self.open_sync_proxy_stream(host, port, is_https, proxy);
+    ) -> Result<SyncClientTransport, RequestError> {
+        if let Some(proxy) = self.get_config().proxy_ref() {
+            return Ok(SyncClientTransport::Proxy(
+                self.open_sync_proxy_stream(host, port, is_https, proxy)?,
+            ));
         }
         let tcp: TcpStream = self.connect_sync_tcp(&host, port)?;
         if is_https {
@@ -14763,114 +15937,303 @@ impl HttpRequest {
             let dns: ServerName<'static> = Self::server_name_for_host(&host)?;
             let session: ClientConnection = ClientConnection::new(tls_cfg, dns)
                 .map_err(|e: Error| RequestError::Request(e.to_string()))?;
-            Ok(Box::new(StreamOwned::new(session, tcp)))
+            Ok(SyncClientTransport::Tls(Box::new(StreamOwned::new(
+                session, tcp,
+            ))))
         } else {
-            Ok(Box::new(tcp))
+            Ok(SyncClientTransport::Tcp(tcp))
         }
     }
     fn read_response_once_sync(
         &self,
-        stream: &mut Box<dyn ReadWrite>,
+        stream: &mut SyncClientTransport,
         is_head: bool,
         disable_keep_alive: bool,
-    ) -> Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError> {
+    ) -> ReadOnceResult {
         let buffer_size: usize = self.effective_buffer_size();
-        let mut buffer: Vec<u8> = take_client_buffer(buffer_size);
-        buffer.resize(buffer_size, 0u8);
+        let read_chunk: usize = buffer_size.min(SYNC_READ_SCRATCH_CAP);
+        let timeout_ms: u64 = self.get_config().get_timeout();
+        let deadline: Option<Instant> = if timeout_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(timeout_ms))
+        } else {
+            None
+        };
+        let mut timeout_adjusted: bool = false;
+        let mut scratch: Vec<u8> = SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+            let mut guard: RefMut<'_, Vec<u8>> = cell.borrow_mut();
+            if guard.len() >= read_chunk {
+                mem::take(&mut *guard)
+            } else {
+                vec![0u8; read_chunk.max(SYNC_READ_SCRATCH_CAP)]
+            }
+        });
+        let first_read: Result<usize, RequestError> = stream
+            .read(&mut scratch[..read_chunk])
+            .map_err(|error: io::Error| {
+                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    RequestError::ReadTimeout(HttpStatus::RequestTimeout)
+                } else {
+                    RequestError::Request(error.to_string())
+                }
+            });
+        let first_n: usize = match first_read {
+            Ok(n) => n,
+            Err(error) => {
+                SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+                    *cell.borrow_mut() = scratch;
+                });
+                return Err((error, 0));
+            }
+        };
+        if first_n == 0 {
+            SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+                *cell.borrow_mut() = scratch;
+            });
+            return Err((
+                RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                0,
+            ));
+        }
+        if let Some(pos) = find_double_crlf(&scratch[..first_n], 0) {
+            let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
+            if head_end <= MAX_RESPONSE_HEAD_BYTES
+                && let Ok(Some(parsed_head)) =
+                    parse_final_response_head(&scratch[..head_end], head_end, is_head)
+                && let ResponseFraming::Fixed(len) = parsed_head.framing
+                && first_n >= head_end + len
+            {
+                let body_slice: &[u8] = &scratch[head_end..first_n];
+                let has_trailing: bool = body_slice.len() != len;
+                let body: Vec<u8> = if len == 0 {
+                    Vec::new()
+                } else {
+                    body_slice[..len].to_vec()
+                };
+                let reusable: bool =
+                    !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
+                SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+                    *cell.borrow_mut() = scratch;
+                });
+                let response: HttpResponse = HttpResponse {
+                    version: parsed_head.version,
+                    status_code: parsed_head.status_code,
+                    reason_phrase: parsed_head.reason_phrase,
+                    headers: parsed_head.headers,
+                    body,
+                };
+                return Ok((response, parsed_head.redirect_url, reusable));
+            }
+        }
         let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
-        let mut head: Option<FinalResponseHead> = None;
+        response_bytes.extend_from_slice(&scratch[..first_n]);
+        let mut head: Option<ParsedFinalHead> = None;
+        let mut chunked: Option<ChunkedDecoder> = None;
         let mut interim_count: usize = 0;
+        let mut total_read: usize = first_n;
         let mut read_error: Option<RequestError> = None;
-        loop {
-            let n: usize = match stream.read(&mut buffer) {
+        match find_parsed_final_head(&mut response_bytes, 0, is_head, &mut interim_count) {
+            Ok(found) => {
+                if let Some(ref parsed) = found
+                    && parsed.framing == ResponseFraming::Chunked
+                {
+                    chunked = Some(ChunkedDecoder::new());
+                }
+                head = found;
+            }
+            Err(error) => read_error = Some(error),
+        }
+        let mut already_done: bool = false;
+        if read_error.is_none()
+            && let Some(ref parsed) = head
+        {
+            let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+            match parsed.framing {
+                ResponseFraming::Fixed(length) => {
+                    if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                        read_error =
+                            Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                    } else if body_slice.len() >= length {
+                        already_done = true;
+                    }
+                }
+                ResponseFraming::Chunked => {
+                    if let Some(ref mut decoder) = chunked {
+                        match decoder.advance(body_slice) {
+                            Ok(true) => already_done = true,
+                            Ok(false) => {}
+                            Err(error) => read_error = Some(error),
+                        }
+                    }
+                }
+                ResponseFraming::Close => {
+                    if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                        read_error =
+                            Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                    }
+                }
+            }
+        }
+        while read_error.is_none() && !already_done {
+            if let Some(limit) = deadline {
+                let Some(remaining) = limit.checked_duration_since(Instant::now()) else {
+                    read_error = Some(RequestError::ReadTimeout(HttpStatus::RequestTimeout));
+                    break;
+                };
+                if remaining < Duration::from_millis(timeout_ms) {
+                    stream.set_read_timeout(Some(remaining));
+                    timeout_adjusted = true;
+                }
+            }
+            let n: usize = match stream.read(&mut scratch[..read_chunk]) {
                 Ok(n) => n,
                 Err(error) => {
-                    read_error = Some(RequestError::Request(error.to_string()));
+                    let mapped: RequestError =
+                        if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                            RequestError::ReadTimeout(HttpStatus::RequestTimeout)
+                        } else {
+                            RequestError::Request(error.to_string())
+                        };
+                    read_error = Some(mapped);
                     break;
                 }
             };
             if n == 0 {
                 break;
             }
+            total_read += n;
+            let old_len: usize = response_bytes.len();
             let new_cap: usize =
                 calculate_buffer_capacity(&response_bytes, n, response_bytes.capacity());
             if new_cap > 0 {
                 response_bytes.reserve(new_cap.saturating_sub(response_bytes.capacity()));
             }
-            let old_len: usize = response_bytes.len();
-            response_bytes.extend_from_slice(&buffer[..n]);
+            response_bytes.extend_from_slice(&scratch[..n]);
             if head.is_none() {
-                match find_final_response_head(
+                match find_parsed_final_head(
                     &mut response_bytes,
                     old_len.saturating_sub(3),
                     is_head,
                     &mut interim_count,
                 ) {
-                    Ok(found) => head = found,
+                    Ok(found) => {
+                        if let Some(ref parsed) = found
+                            && parsed.framing == ResponseFraming::Chunked
+                        {
+                            chunked = Some(ChunkedDecoder::new());
+                        }
+                        head = found;
+                    }
                     Err(error) => {
                         read_error = Some(error);
                         break;
                     }
                 }
             }
-            if let Some((end, framing, _)) = &head {
-                let body_slice: &[u8] = &response_bytes[*end..];
-                if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
-                    read_error = Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
-                    break;
-                }
-                match response_body_is_complete(*framing, body_slice) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(error) => {
-                        read_error = Some(error);
-                        break;
+            if let Some(ref parsed) = head {
+                let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+                match parsed.framing {
+                    ResponseFraming::Fixed(length) => {
+                        if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                            read_error =
+                                Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                            break;
+                        }
+                        if body_slice.len() >= length {
+                            break;
+                        }
+                    }
+                    ResponseFraming::Chunked => {
+                        if let Some(ref mut decoder) = chunked {
+                            match decoder.advance(body_slice) {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(error) => {
+                                    read_error = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ResponseFraming::Close => {
+                        if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                            read_error =
+                                Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                            break;
+                        }
                     }
                 }
             }
         }
-        return_client_buffer(buffer);
+        SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+            *cell.borrow_mut() = scratch;
+        });
+        if timeout_adjusted && timeout_ms > 0 {
+            stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+        }
         if let Some(error) = read_error {
             return_client_buffer(response_bytes);
-            return Err(error);
+            return Err((error, total_read));
         }
-        let Some((head_end, framing, redirect_url)) = head else {
+        let Some(parsed_head) = head else {
             return_client_buffer(response_bytes);
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
+            return Err((
+                RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                total_read,
             ));
         };
-        let body_slice: &[u8] = &response_bytes[head_end..];
-        let has_trailing: bool = match framing {
-            ResponseFraming::Fixed(len) => body_slice.len() != len,
-            ResponseFraming::Chunked => match chunked_body_end(body_slice) {
-                Ok(Some(end)) => end != body_slice.len(),
-                _ => true,
-            },
-            ResponseFraming::Close => true,
+        let body_slice: &[u8] = &response_bytes[parsed_head.head_end..];
+        let (body, has_trailing): (Vec<u8>, bool) = match parsed_head.framing {
+            ResponseFraming::Fixed(len) => {
+                let Some(slice) = body_slice.get(..len) else {
+                    return_client_buffer(response_bytes);
+                    return Err((
+                        RequestError::InvalidContentLength(HttpStatus::BadRequest),
+                        total_read,
+                    ));
+                };
+                (slice.to_vec(), body_slice.len() != len)
+            }
+            ResponseFraming::Chunked => {
+                let Some(decoder) = chunked else {
+                    return_client_buffer(response_bytes);
+                    return Err((
+                        RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                        total_read,
+                    ));
+                };
+                let trailing: bool = decoder.has_trailing(body_slice.len());
+                match decoder.into_decoded() {
+                    Ok(decoded) => (decoded, trailing),
+                    Err(err) => {
+                        return_client_buffer(response_bytes);
+                        return Err((err, total_read));
+                    }
+                }
+            }
+            ResponseFraming::Close => (body_slice.to_vec(), true),
         };
-        let reusable: bool = response_allows_pool_reuse(
-            &response_bytes[..head_end],
-            framing,
-            has_trailing,
-            disable_keep_alive,
-        );
-        let parsed: Result<HttpResponse, RequestError> =
-            finish_framed_response(&response_bytes, head_end, framing);
+        let reusable: bool = !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
         return_client_buffer(response_bytes);
-        let response: HttpResponse = parsed?;
-        Ok((response, redirect_url, reusable))
+        let response: HttpResponse = HttpResponse {
+            version: parsed_head.version,
+            status_code: parsed_head.status_code,
+            reason_phrase: parsed_head.reason_phrase,
+            headers: parsed_head.headers,
+            body,
+        };
+        Ok((response, parsed_head.redirect_url, reusable))
     }
     async fn open_async_stream(
         &self,
         host: String,
         port: u16,
         is_https: bool,
-    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
-        if let Some(proxy) = &self.get_config().get_proxy() {
-            return self
-                .open_async_proxy_stream(host, port, is_https, proxy, false)
-                .await;
+    ) -> Result<AsyncClientTransport, RequestError> {
+        if let Some(proxy) = self.get_config().proxy_ref() {
+            return Ok(AsyncClientTransport::Proxy(
+                self.open_async_proxy_stream(host, port, is_https, proxy, false)
+                    .await?,
+            ));
         }
         let tcp: tokio::net::TcpStream = self.connect_async_tcp(&host, port).await?;
         if is_https {
@@ -14880,9 +16243,9 @@ impl HttpRequest {
                 .connect(dns, tcp)
                 .await
                 .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
-            Ok(Box::new(tls))
+            Ok(AsyncClientTransport::Tls(Box::new(tls)))
         } else {
-            Ok(Box::new(tcp))
+            Ok(AsyncClientTransport::Tcp(tcp))
         }
     }
     pub(crate) async fn open_async_stream_h2(
@@ -14890,11 +16253,12 @@ impl HttpRequest {
         host: &str,
         port: u16,
         is_https: bool,
-    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
-        if let Some(proxy) = &self.get_config().get_proxy() {
-            return self
-                .open_async_proxy_stream(host.to_owned(), port, is_https, proxy, true)
-                .await;
+    ) -> Result<AsyncClientTransport, RequestError> {
+        if let Some(proxy) = self.get_config().proxy_ref() {
+            return Ok(AsyncClientTransport::Proxy(
+                self.open_async_proxy_stream(host.to_owned(), port, is_https, proxy, true)
+                    .await?,
+            ));
         }
         let tcp: tokio::net::TcpStream = self.connect_async_tcp(host, port).await?;
         if is_https {
@@ -14907,21 +16271,23 @@ impl HttpRequest {
             if tls.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
                 return Err(RequestError::Request(H2_ALPN_MISMATCH.to_owned()));
             }
-            Ok(Box::new(tls))
+            Ok(AsyncClientTransport::Tls(Box::new(tls)))
         } else {
-            Ok(Box::new(tcp))
+            Ok(AsyncClientTransport::Tcp(tcp))
         }
     }
     async fn read_response_once_async(
         &self,
-        stream: &mut Box<dyn AsyncReadWrite>,
+        stream: &mut AsyncClientTransport,
         is_head: bool,
         disable_keep_alive: bool,
-    ) -> Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError> {
+    ) -> ReadOnceResult {
         let buffer_size: usize = self.effective_buffer_size();
         let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
-        let mut head: Option<FinalResponseHead> = None;
+        let mut head: Option<ParsedFinalHead> = None;
+        let mut chunked: Option<ChunkedDecoder> = None;
         let mut interim_count: usize = 0;
+        let mut total_read: usize = 0;
         let mut read_error: Option<RequestError> = None;
         loop {
             if response_bytes.capacity() - response_bytes.len() < buffer_size.min(4096) {
@@ -14945,66 +16311,115 @@ impl HttpRequest {
             if n == 0 {
                 break;
             }
+            total_read += n;
             if head.is_none() {
-                match find_final_response_head(
+                match find_parsed_final_head(
                     &mut response_bytes,
                     old_len.saturating_sub(3),
                     is_head,
                     &mut interim_count,
                 ) {
-                    Ok(found) => head = found,
+                    Ok(found) => {
+                        if let Some(ref parsed) = found
+                            && parsed.framing == ResponseFraming::Chunked
+                        {
+                            chunked = Some(ChunkedDecoder::new());
+                        }
+                        head = found;
+                    }
                     Err(error) => {
                         read_error = Some(error);
                         break;
                     }
                 }
             }
-            if let Some((end, framing, _)) = &head {
-                let body_slice: &[u8] = &response_bytes[*end..];
-                if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
-                    read_error = Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
-                    break;
-                }
-                match response_body_is_complete(*framing, body_slice) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(error) => {
-                        read_error = Some(error);
-                        break;
+            if let Some(ref parsed) = head {
+                let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+                match parsed.framing {
+                    ResponseFraming::Fixed(length) => {
+                        if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                            read_error =
+                                Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                            break;
+                        }
+                        if body_slice.len() >= length {
+                            break;
+                        }
+                    }
+                    ResponseFraming::Chunked => {
+                        if let Some(ref mut decoder) = chunked {
+                            match decoder.advance(body_slice) {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(error) => {
+                                    read_error = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ResponseFraming::Close => {
+                        if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                            read_error =
+                                Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                            break;
+                        }
                     }
                 }
             }
         }
         if let Some(error) = read_error {
             return_client_buffer(response_bytes);
-            return Err(error);
+            return Err((error, total_read));
         }
-        let Some((head_end, framing, redirect_url)) = head else {
+        let Some(parsed_head) = head else {
             return_client_buffer(response_bytes);
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
+            return Err((
+                RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                total_read,
             ));
         };
-        let body_slice: &[u8] = &response_bytes[head_end..];
-        let has_trailing: bool = match framing {
-            ResponseFraming::Fixed(len) => body_slice.len() != len,
-            ResponseFraming::Chunked => match chunked_body_end(body_slice) {
-                Ok(Some(end)) => end != body_slice.len(),
-                _ => true,
-            },
-            ResponseFraming::Close => true,
+        let body_slice: &[u8] = &response_bytes[parsed_head.head_end..];
+        let (body, has_trailing): (Vec<u8>, bool) = match parsed_head.framing {
+            ResponseFraming::Fixed(len) => {
+                let Some(slice) = body_slice.get(..len) else {
+                    return_client_buffer(response_bytes);
+                    return Err((
+                        RequestError::InvalidContentLength(HttpStatus::BadRequest),
+                        total_read,
+                    ));
+                };
+                (slice.to_vec(), body_slice.len() != len)
+            }
+            ResponseFraming::Chunked => {
+                let Some(decoder) = chunked else {
+                    return_client_buffer(response_bytes);
+                    return Err((
+                        RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                        total_read,
+                    ));
+                };
+                let trailing: bool = decoder.has_trailing(body_slice.len());
+                match decoder.into_decoded() {
+                    Ok(decoded) => (decoded, trailing),
+                    Err(err) => {
+                        return_client_buffer(response_bytes);
+                        return Err((err, total_read));
+                    }
+                }
+            }
+            ResponseFraming::Close => (body_slice.to_vec(), true),
         };
-        let reusable: bool = response_allows_pool_reuse(
-            &response_bytes[..head_end],
-            framing,
-            has_trailing,
-            disable_keep_alive,
-        );
-        let parsed: Result<HttpResponse, RequestError> =
-            finish_framed_response(&response_bytes, head_end, framing);
+        let reusable: bool = !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
         return_client_buffer(response_bytes);
-        let response: HttpResponse = parsed?;
-        Ok((response, redirect_url, reusable))
+        let response: HttpResponse = HttpResponse {
+            version: parsed_head.version,
+            status_code: parsed_head.status_code,
+            reason_phrase: parsed_head.reason_phrase,
+            headers: parsed_head.headers,
+            body,
+        };
+        Ok((response, parsed_head.redirect_url, reusable))
     }
     fn open_sync_proxy_stream(
         &self,
@@ -15054,18 +16469,18 @@ impl HttpRequest {
                 break pos;
             }
             if raw_resp.len() >= MAX_CONNECT_HEAD_BYTES {
-                return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                return Err(RequestError::Request(PROXY_HEAD_TOO_LARGE.to_owned()));
             }
             let n: usize = proxy_stream
                 .read(&mut chunk)
                 .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
             if n == 0 {
-                return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
             }
             raw_resp.extend_from_slice(&chunk[..n]);
         };
         if !Self::is_connect_success_head(&raw_resp[..head_end]) {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
         }
         let pre_read: Vec<u8> = raw_resp[head_end + 4..].to_vec();
         if is_https {
@@ -15108,24 +16523,24 @@ impl HttpRequest {
         }
         connect_req.extend_from_slice(&target_port.to_be_bytes());
         let mut tcp: TcpStream = self.connect_sync_tcp(proxy.get_host(), proxy.get_port())?;
-        let auth_methods: [u8; 3] = if has_auth {
-            [0x05, 0x01, 0x02]
+        let auth_methods: &[u8] = if has_auth {
+            &[0x05, 0x02, 0x00, 0x02]
         } else {
-            [0x05, 0x01, 0x00]
+            &[0x05, 0x01, 0x00]
         };
-        tcp.write_all(&auth_methods)
+        tcp.write_all(auth_methods)
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         let mut resp: [u8; 2] = [0u8; 2];
         tcp.read_exact(&mut resp)
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         if resp[0] != 0x05 {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned()));
         }
         match resp[1] {
-            0x00 if !has_auth => {}
+            0x00 => {}
             0x02 => {
                 let (Some(u), Some(p)) = (proxy.get_username(), proxy.get_password()) else {
-                    return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                    return Err(RequestError::Request(SOCKS5_AUTH_FAILED.to_owned()));
                 };
                 let mut auth_req: Vec<u8> = Vec::with_capacity(3 + u.len() + p.len());
                 auth_req.push(0x01);
@@ -15139,10 +16554,10 @@ impl HttpRequest {
                 tcp.read_exact(&mut auth_resp)
                     .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
                 if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
-                    return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                    return Err(RequestError::Request(SOCKS5_AUTH_FAILED.to_owned()));
                 }
             }
-            _ => return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string())),
+            _ => return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned())),
         }
         tcp.write_all(&connect_req)
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
@@ -15150,7 +16565,7 @@ impl HttpRequest {
         tcp.read_exact(&mut connect_resp)
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         if connect_resp[0] != 0x05 || connect_resp[1] != 0x00 {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(SOCKS5_CONNECT_REJECTED.to_owned()));
         }
         match connect_resp[3] {
             0x01 => {
@@ -15171,7 +16586,7 @@ impl HttpRequest {
                 tcp.read_exact(&mut skip)
                     .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
             }
-            _ => return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string())),
+            _ => return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned())),
         }
         if is_https {
             let tls_cfg: Arc<ClientConfig> = self.tls_client_config();
@@ -15243,19 +16658,19 @@ impl HttpRequest {
                 break pos;
             }
             if raw_resp.len() >= MAX_CONNECT_HEAD_BYTES {
-                return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                return Err(RequestError::Request(PROXY_HEAD_TOO_LARGE.to_owned()));
             }
             let n: usize = proxy_stream
                 .read(&mut chunk)
                 .await
                 .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
             if n == 0 {
-                return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
             }
             raw_resp.extend_from_slice(&chunk[..n]);
         };
         if !Self::is_connect_success_head(&raw_resp[..head_end]) {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
         }
         let pre_read: Vec<u8> = raw_resp[head_end + 4..].to_vec();
         if is_https {
@@ -15312,12 +16727,12 @@ impl HttpRequest {
         let mut tcp: tokio::net::TcpStream = self
             .connect_async_tcp(proxy.get_host(), proxy.get_port())
             .await?;
-        let auth_methods: [u8; 3] = if has_auth {
-            [0x05, 0x01, 0x02]
+        let auth_methods: &[u8] = if has_auth {
+            &[0x05, 0x02, 0x00, 0x02]
         } else {
-            [0x05, 0x01, 0x00]
+            &[0x05, 0x01, 0x00]
         };
-        tcp.write_all(&auth_methods)
+        tcp.write_all(auth_methods)
             .await
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         let mut resp: [u8; 2] = [0u8; 2];
@@ -15325,13 +16740,13 @@ impl HttpRequest {
             .await
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         if resp[0] != 0x05 {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned()));
         }
         match resp[1] {
-            0x00 if !has_auth => {}
+            0x00 => {}
             0x02 => {
                 let (Some(u), Some(p)) = (proxy.get_username(), proxy.get_password()) else {
-                    return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                    return Err(RequestError::Request(SOCKS5_AUTH_FAILED.to_owned()));
                 };
                 let mut auth_req: Vec<u8> = Vec::with_capacity(3 + u.len() + p.len());
                 auth_req.push(0x01);
@@ -15347,10 +16762,10 @@ impl HttpRequest {
                     .await
                     .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
                 if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
-                    return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                    return Err(RequestError::Request(SOCKS5_AUTH_FAILED.to_owned()));
                 }
             }
-            _ => return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string())),
+            _ => return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned())),
         }
         tcp.write_all(&connect_req)
             .await
@@ -15360,7 +16775,7 @@ impl HttpRequest {
             .await
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         if connect_resp[0] != 0x05 || connect_resp[1] != 0x00 {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(SOCKS5_CONNECT_REJECTED.to_owned()));
         }
         match connect_resp[3] {
             0x01 => {
@@ -15385,7 +16800,7 @@ impl HttpRequest {
                     .await
                     .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
             }
-            _ => return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string())),
+            _ => return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned())),
         }
         if is_https {
             let tls_cfg: Arc<ClientConfig> = if enable_h2 {
@@ -15495,6 +16910,13 @@ pub(crate) const INTERNAL_SERVER_ERROR: &str = "Internal Server Error";
 pub(crate) const INVALID_HTTP_VERSION: &str = "Invalid HTTP version";
 pub(crate) const INVALID_HTTP_METHOD: &str = "Invalid HTTP method";
 pub(crate) const PROXY_AUTH_ERROR: &str = "Invalid proxy authentication or target";
+pub(crate) const PROXY_CONNECT_FAILED: &str = "HTTP proxy CONNECT handshake failed";
+pub(crate) const PROXY_HEAD_TOO_LARGE: &str = "HTTP proxy CONNECT response head too large";
+pub(crate) const SOCKS5_HANDSHAKE_FAILED: &str = "SOCKS5 proxy handshake failed";
+pub(crate) const SOCKS5_AUTH_FAILED: &str = "SOCKS5 proxy authentication failed";
+pub(crate) const SOCKS5_CONNECT_REJECTED: &str = "SOCKS5 proxy CONNECT request rejected";
+pub(crate) const HEADER_TRANSFER_ENCODING: &str = "transfer-encoding";
+pub(crate) const HEADER_CONTENT_ENCODING: &str = "content-encoding";
 pub(crate) const HTTP_CONNECT_PREFIX_1_1: &[u8] = b"HTTP/1.1 ";
 pub(crate) const HTTP_CONNECT_PREFIX_1_0: &[u8] = b"HTTP/1.0 ";
 pub(crate) const DEFAULT_EFFECTIVE_BUFFER_SIZE: usize = 4096;
@@ -15513,8 +16935,9 @@ mod r#const;
 mod r#impl;
 mod r#struct;
 mod r#trait;
+mod r#type;
 pub use {r#struct::*, r#trait::*};
-pub(crate) use r#const::*;
+pub(crate) use {r#const::*, r#type::*};
 use super::*;
 ```
 # Path: hyperlane/request/src/request/http_request/struct.rs
@@ -15552,14 +16975,28 @@ pub(crate) trait ReadWrite: Read + Write + Send {}
 ```rust
 pub(crate) const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 pub(crate) const FORM_URLENCODED_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+pub(crate) const JSON_CONTENT_TYPE: &str = "application/json";
+pub(crate) const SET_COOKIE_DELIMITER: char = '\n';
 pub(crate) const MULTIPART_BOUNDARY_PREFIX: &str = "hyperlane-boundary-";
 pub(crate) const BEARER_PREFIX: &str = "Bearer ";
 pub(crate) const BASIC_PREFIX: &str = "Basic ";
-pub(crate) const HTTP_1_0_PREFIX: &[u8] = b"HTTP/1.0 ";
 pub(crate) const H2_ALPN_MISMATCH: &str = "Server did not negotiate HTTP/2 via ALPN";
 pub(crate) const RESPONSE_HEADER_STACK_LIMIT: usize = 64;
 pub(crate) const MAX_RETRY_BACKOFF_MS: u64 = 1000;
 pub(crate) const BASE_RETRY_BACKOFF_MS: u64 = 50;
+pub(crate) const MAX_RETRY_AFTER_MS: u64 = 10_000;
+pub(crate) const HEADER_RETRY_AFTER: &str = "retry-after";
+pub(crate) const H2_INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
+pub(crate) const H2_INITIAL_CONN_WINDOW: u32 = 4 * 1024 * 1024;
+pub(crate) const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+pub(crate) const H2_URI_STACK_CAP: usize = 256;
+pub(crate) const DEFAULT_WIRE_TAIL_KEEP_ALIVE: &[u8] =
+    b"\r\naccept: */*\r\nuser-agent: hyperlane\r\nconnection: keep-alive\r\n\r\n";
+pub(crate) const DEFAULT_WIRE_TAIL_CLOSE: &[u8] =
+    b"\r\naccept: */*\r\nuser-agent: hyperlane\r\nconnection: close\r\n\r\n";
+pub(crate) const SYNC_READ_SCRATCH_CAP: usize = 8192;
+pub(crate) const H2_SEND_CAPACITY_CLOSED: &str =
+    "HTTP/2 send stream closed before granting capacity";
 pub(crate) const MULTIPART_DASH_BYTES: &[u8] = b"--";
 pub(crate) const MULTIPART_DISPOSITION_PREFIX: &[u8] = b"Content-Disposition: form-data; name=\"";
 pub(crate) const MULTIPART_FILENAME_PREFIX: &[u8] = b"; filename=\"";
@@ -15584,14 +17021,12 @@ use super::*;
 ```rust
 use super::*;
 pub(crate) struct H2ExchangeTarget<'a> {
-    pub(crate) url_obj: &'a HttpUrlComponents,
+    pub(crate) url: FastUrlParts<'a>,
     pub(crate) method_token: &'a str,
     pub(crate) is_head: bool,
-    pub(crate) host: &'a str,
-    pub(crate) port: u16,
-    pub(crate) is_https: bool,
-    pub(crate) pool_key: PoolKey,
+    pub(crate) lookup: PoolLookup<'a>,
 }
+#[derive(Clone, Copy)]
 pub(crate) struct FastUrlParts<'a> {
     pub(crate) is_https: bool,
     pub(crate) host: &'a str,
@@ -15819,6 +17254,85 @@ pub(crate) fn build_wire_request_parts_into(
     } else {
         request.get_body().as_slice()
     };
+    if headers.is_empty() {
+        if !is_valid_header_value(host_value.as_bytes()) {
+            return Err(RequestError::Request(INVALID_REQUEST_HEADER.to_owned()));
+        }
+        let tail: &[u8] = if request.get_config().get_keep_alive() {
+            DEFAULT_WIRE_TAIL_KEEP_ALIVE
+        } else {
+            DEFAULT_WIRE_TAIL_CLOSE
+        };
+        let needs_brackets: bool = host_value.contains(':') && !host_value.starts_with('[');
+        let is_default_port: bool = (target.is_https && target.port == HTTPS_DEFAULT_PORT)
+            || (!target.is_https && target.port == HTTP_DEFAULT_PORT);
+        let query_extra: usize = if query.is_empty() { 0 } else { 1 + query.len() };
+        let total_cap: usize = method_token.len()
+            + path.len()
+            + query_extra
+            + version.len()
+            + host_value.len()
+            + tail.len()
+            + body_slice.len()
+            + 64;
+        out.clear();
+        if out.capacity() < total_cap {
+            out.reserve(total_cap - out.capacity());
+        }
+        out.extend_from_slice(method_token.as_bytes());
+        out.push(SPACE_U8);
+        out.extend_from_slice(path.as_bytes());
+        if !query.is_empty() {
+            out.push(QUERY_U8);
+            out.extend_from_slice(query.as_bytes());
+        }
+        out.push(SPACE_U8);
+        out.extend_from_slice(version.as_bytes());
+        out.extend_from_slice(HTTP_BR_BYTES);
+        out.extend_from_slice(HOST.as_bytes());
+        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
+        if needs_brackets {
+            out.push(b'[');
+            out.extend_from_slice(host_value.as_bytes());
+            out.push(b']');
+        } else {
+            out.extend_from_slice(host_value.as_bytes());
+        }
+        if !is_default_port {
+            out.push(COLON_U8);
+            let mut port_digits: [u8; 5] = [0u8; 5];
+            let mut port_val: u16 = target.port;
+            let mut p_idx: usize = port_digits.len();
+            while port_val > 0 {
+                p_idx -= 1;
+                port_digits[p_idx] = ZERO_STR_U8 + (port_val % 10) as u8;
+                port_val /= 10;
+            }
+            out.extend_from_slice(&port_digits[p_idx..]);
+        }
+        out.extend_from_slice(HTTP_BR_BYTES);
+        out.extend_from_slice(CONTENT_LENGTH.as_bytes());
+        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
+        let mut digits: [u8; 20] = [0u8; 20];
+        let mut n: usize = body_slice.len();
+        let mut idx: usize = digits.len();
+        if n == 0 {
+            idx -= 1;
+            digits[idx] = ZERO_STR_U8;
+        } else {
+            while n > 0 {
+                idx -= 1;
+                digits[idx] = ZERO_STR_U8 + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        out.extend_from_slice(&digits[idx..]);
+        out.extend_from_slice(tail);
+        if !body_slice.is_empty() {
+            out.extend_from_slice(body_slice);
+        }
+        return Ok(());
+    }
     let mut has_host: bool = false;
     let mut has_content_length: bool = false;
     let mut has_accept: bool = false;
@@ -15849,7 +17363,7 @@ pub(crate) fn build_wire_request_parts_into(
         + 2
         + header_cap
         + host_value.len()
-        + 2
+        + 10
         + body_slice.len();
     out.clear();
     if out.capacity() < total_cap {
@@ -15875,9 +17389,30 @@ pub(crate) fn build_wire_request_parts_into(
         if !is_valid_header_value(host_value.as_bytes()) {
             return Err(RequestError::Request(INVALID_REQUEST_HEADER.to_owned()));
         }
+        let needs_brackets: bool = host_value.contains(':') && !host_value.starts_with('[');
+        let is_default_port: bool = (target.is_https && target.port == HTTPS_DEFAULT_PORT)
+            || (!target.is_https && target.port == HTTP_DEFAULT_PORT);
         out.extend_from_slice(HOST.as_bytes());
         out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        out.extend_from_slice(host_value.as_bytes());
+        if needs_brackets {
+            out.push(b'[');
+            out.extend_from_slice(host_value.as_bytes());
+            out.push(b']');
+        } else {
+            out.extend_from_slice(host_value.as_bytes());
+        }
+        if !is_default_port {
+            out.push(COLON_U8);
+            let mut port_digits: [u8; 5] = [0u8; 5];
+            let mut port_val: u16 = target.port;
+            let mut p_idx: usize = port_digits.len();
+            while port_val > 0 {
+                p_idx -= 1;
+                port_digits[p_idx] = ZERO_STR_U8 + (port_val % 10) as u8;
+                port_val /= 10;
+            }
+            out.extend_from_slice(&port_digits[p_idx..]);
+        }
         out.extend_from_slice(HTTP_BR_BYTES);
     }
     if !has_content_length {
@@ -15911,10 +17446,14 @@ pub(crate) fn build_wire_request_parts_into(
         out.extend_from_slice(APP_NAME.as_bytes());
         out.extend_from_slice(HTTP_BR_BYTES);
     }
-    if !has_connection && request.get_config().get_keep_alive() {
+    if !has_connection {
         out.extend_from_slice(CONNECTION.as_bytes());
         out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        out.extend_from_slice(KEEP_ALIVE.as_bytes());
+        if request.get_config().get_keep_alive() {
+            out.extend_from_slice(KEEP_ALIVE.as_bytes());
+        } else {
+            out.extend_from_slice(CLOSE.as_bytes());
+        }
         out.extend_from_slice(HTTP_BR_BYTES);
     }
     out.extend_from_slice(HTTP_BR_BYTES);
@@ -15922,51 +17461,6 @@ pub(crate) fn build_wire_request_parts_into(
         out.extend_from_slice(body_slice);
     }
     Ok(())
-}
-pub(crate) fn response_allows_pool_reuse(
-    head_bytes: &[u8],
-    framing: ResponseFraming,
-    has_trailing_bytes: bool,
-    disable_keep_alive: bool,
-) -> bool {
-    if disable_keep_alive || has_trailing_bytes {
-        return false;
-    }
-    if framing == ResponseFraming::Close {
-        return false;
-    }
-    let is_http_1_0: bool = head_bytes.starts_with(HTTP_1_0_PREFIX);
-    let mut saw_keep_alive: bool = false;
-    let mut pos: usize = 0;
-    while pos < head_bytes.len() {
-        let end: usize = find_crlf(head_bytes, pos).unwrap_or(head_bytes.len());
-        let line: &[u8] = &head_bytes[pos..end];
-        if line.is_empty() {
-            break;
-        }
-        if pos > 0
-            && let Some(sep) = line.iter().position(|b: &u8| *b == COLON_U8)
-        {
-            let name: &[u8] = &line[..sep];
-            if name.eq_ignore_ascii_case(CONNECTION.as_bytes()) {
-                let raw_val: &[u8] = &line[sep + 1..];
-                for token in raw_val.split(|b: &u8| *b == COMMA_U8) {
-                    let trimmed: &[u8] = token.trim_ascii();
-                    if trimmed.eq_ignore_ascii_case(CLOSE.as_bytes()) {
-                        return false;
-                    }
-                    if trimmed.eq_ignore_ascii_case(KEEP_ALIVE.as_bytes()) {
-                        saw_keep_alive = true;
-                    }
-                }
-            }
-        }
-        if end == head_bytes.len() {
-            break;
-        }
-        pos = end + HTTP_BR_BYTES.len();
-    }
-    if is_http_1_0 { saw_keep_alive } else { true }
 }
 pub(crate) fn request_disables_keep_alive(request: &HttpRequest) -> bool {
     if !request.get_config().get_keep_alive() {
@@ -15995,6 +17489,11 @@ pub(crate) fn is_retryable_error(error: &RequestError) -> bool {
                 | RESPONSE_TOO_LARGE
                 | TOO_MANY_INTERIM_RESPONSES
                 | PROXY_AUTH_ERROR
+                | PROXY_CONNECT_FAILED
+                | PROXY_HEAD_TOO_LARGE
+                | SOCKS5_HANDSHAKE_FAILED
+                | SOCKS5_AUTH_FAILED
+                | SOCKS5_CONNECT_REJECTED
                 | H2_ALPN_MISMATCH
                 | MISSING_REDIRECT_URL
                 | REDIRECT_URL_DEAD_LOOP
@@ -16019,6 +17518,17 @@ pub(crate) fn is_idempotent_method(method: &Method) -> bool {
 pub(crate) fn is_retryable_status(status: usize) -> bool {
     [429, 502, 503, 504].contains(&status)
 }
+pub(crate) fn retry_delay_for_response(resp: &HttpResponse, attempt: usize) -> Duration {
+    let status: usize = resp.get_status_code();
+    if (status == 429 || status == 503)
+        && let Some(raw) = resp.get_header(HEADER_RETRY_AFTER)
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        let ms: u64 = secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS);
+        return Duration::from_millis(ms);
+    }
+    retry_backoff_duration(attempt)
+}
 pub(crate) async fn send_h2_exchange_async(
     request: &HttpRequest,
     target: H2ExchangeTarget<'_>,
@@ -16027,17 +17537,22 @@ pub(crate) async fn send_h2_exchange_async(
     let pool_enabled: bool = !request_disables_keep_alive(request);
     loop {
         let sender_opt: Option<SendRequest<Bytes>> = if pool_enabled && !attempted_pooled {
-            get_h2_sender(&target.pool_key)
+            get_h2_sender(target.lookup)
         } else {
             None
         };
         let (sender, from_pool): (SendRequest<Bytes>, bool) = match sender_opt {
             Some(existing) => (existing, true),
             None => {
-                let fresh: SendRequest<Bytes> =
-                    establish_h2_sender(request, target.host, target.port, target.is_https).await?;
+                let fresh: SendRequest<Bytes> = Box::pin(establish_h2_sender(
+                    request,
+                    target.url.host,
+                    target.url.port,
+                    target.url.is_https,
+                ))
+                .await?;
                 if pool_enabled {
-                    put_h2_sender(target.pool_key.clone(), fresh.clone());
+                    put_h2_sender(target.lookup, fresh.clone());
                 }
                 (fresh, false)
             }
@@ -16047,16 +17562,21 @@ pub(crate) async fn send_h2_exchange_async(
             Ok(mut ready_sender) => {
                 let exchange: Result<(HttpResponse, Option<Vec<u8>>), RequestError> =
                     run_h2_request_on_sender(&mut ready_sender, request, &target).await;
-                if exchange.is_err() && from_pool {
-                    remove_h2_sender(&target.pool_key);
-                    attempted_pooled = true;
-                    continue;
+                if let Err(ref err) = exchange
+                    && from_pool
+                    && is_retryable_error(err)
+                {
+                    remove_h2_sender(target.lookup);
+                    if is_idempotent_method(&request.get_method()) {
+                        attempted_pooled = true;
+                        continue;
+                    }
                 }
                 return exchange;
             }
             Err(error) => {
                 if from_pool {
-                    remove_h2_sender(&target.pool_key);
+                    remove_h2_sender(target.lookup);
                     attempted_pooled = true;
                     continue;
                 }
@@ -16071,9 +17591,14 @@ async fn establish_h2_sender(
     port: u16,
     is_https: bool,
 ) -> Result<SendRequest<Bytes>, RequestError> {
-    let stream: Box<dyn AsyncReadWrite> =
-        request.open_async_stream_h2(host, port, is_https).await?;
-    let (sender, conn): (SendRequest<Bytes>, _) = h2::client::handshake(stream)
+    let stream: AsyncClientTransport = request.open_async_stream_h2(host, port, is_https).await?;
+    let mut h2_builder: Builder = Builder::new();
+    h2_builder
+        .initial_window_size(H2_INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+        .max_frame_size(H2_MAX_FRAME_SIZE);
+    let (sender, conn): (SendRequest<Bytes>, _) = h2_builder
+        .handshake(stream)
         .await
         .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
     tokio::spawn(async move {
@@ -16081,36 +17606,157 @@ async fn establish_h2_sender(
     });
     Ok(sender)
 }
+fn build_h2_uri(url: &FastUrlParts<'_>) -> Result<Uri, RequestError> {
+    let scheme: &[u8] = if url.is_https {
+        HTTPS_LOWERCASE.as_bytes()
+    } else {
+        HTTP_SCHEME.as_bytes()
+    };
+    let host_bytes: &[u8] = url.host.as_bytes();
+    let needs_brackets: bool = url.host.contains(':') && !url.host.starts_with('[');
+    let is_default_port: bool = (url.is_https && url.port == HTTPS_DEFAULT_PORT)
+        || (!url.is_https && url.port == HTTP_DEFAULT_PORT);
+    let mut port_buf: [u8; 5] = [0u8; 5];
+    let port_slice: &[u8] = if is_default_port {
+        &[]
+    } else {
+        let mut val: u16 = url.port;
+        let mut p_idx: usize = port_buf.len();
+        while val > 0 {
+            p_idx -= 1;
+            port_buf[p_idx] = ZERO_STR_U8 + (val % 10) as u8;
+            val /= 10;
+        }
+        &port_buf[p_idx..]
+    };
+    let path_bytes: &[u8] = if url.path.is_empty() {
+        DEFAULT_HTTP_PATH.as_bytes()
+    } else {
+        url.path.as_bytes()
+    };
+    let query_bytes: &[u8] = url.query.as_bytes();
+    let total_len: usize = scheme.len()
+        + 3
+        + host_bytes.len()
+        + if needs_brackets { 2 } else { 0 }
+        + if port_slice.is_empty() {
+            0
+        } else {
+            1 + port_slice.len()
+        }
+        + path_bytes.len()
+        + if query_bytes.is_empty() {
+            0
+        } else {
+            1 + query_bytes.len()
+        };
+    if total_len <= H2_URI_STACK_CAP {
+        let mut stack: [u8; H2_URI_STACK_CAP] = [0u8; H2_URI_STACK_CAP];
+        let mut off: usize = 0;
+        stack[off..off + scheme.len()].copy_from_slice(scheme);
+        off += scheme.len();
+        stack[off..off + 3].copy_from_slice(b"://");
+        off += 3;
+        if needs_brackets {
+            stack[off] = b'[';
+            off += 1;
+        }
+        stack[off..off + host_bytes.len()].copy_from_slice(host_bytes);
+        off += host_bytes.len();
+        if needs_brackets {
+            stack[off] = b']';
+            off += 1;
+        }
+        if !port_slice.is_empty() {
+            stack[off] = COLON_U8;
+            off += 1;
+            stack[off..off + port_slice.len()].copy_from_slice(port_slice);
+            off += port_slice.len();
+        }
+        stack[off..off + path_bytes.len()].copy_from_slice(path_bytes);
+        off += path_bytes.len();
+        if !query_bytes.is_empty() {
+            stack[off] = QUERY_U8;
+            off += 1;
+            stack[off..off + query_bytes.len()].copy_from_slice(query_bytes);
+            off += query_bytes.len();
+        }
+        return Uri::try_from(&stack[..off])
+            .map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest));
+    }
+    let mut owned: Vec<u8> = Vec::with_capacity(total_len);
+    owned.extend_from_slice(scheme);
+    owned.extend_from_slice(b"://");
+    if needs_brackets {
+        owned.push(b'[');
+    }
+    owned.extend_from_slice(host_bytes);
+    if needs_brackets {
+        owned.push(b']');
+    }
+    if !port_slice.is_empty() {
+        owned.push(COLON_U8);
+        owned.extend_from_slice(port_slice);
+    }
+    owned.extend_from_slice(path_bytes);
+    if !query_bytes.is_empty() {
+        owned.push(QUERY_U8);
+        owned.extend_from_slice(query_bytes);
+    }
+    Uri::try_from(owned.as_slice()).map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest))
+}
+async fn send_h2_body_flow_controlled(
+    send_stream: &mut SendStream<Bytes>,
+    body_bytes: &[u8],
+) -> Result<(), RequestError> {
+    let mut offset: usize = 0;
+    let total: usize = body_bytes.len();
+    while offset < total {
+        let remaining: usize = total - offset;
+        send_stream.reserve_capacity(remaining);
+        let granted: usize = loop {
+            match poll_fn(|cx: &mut Context<'_>| send_stream.poll_capacity(cx)).await {
+                Some(Ok(cap)) if cap > 0 => break cap,
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => return Err(RequestError::Request(error.to_string())),
+                None => return Err(RequestError::Request(H2_SEND_CAPACITY_CLOSED.to_owned())),
+            }
+        };
+        let take: usize = granted.min(remaining);
+        let next_offset: usize = offset + take;
+        let is_final: bool = next_offset == total;
+        send_stream
+            .send_data(
+                Bytes::copy_from_slice(&body_bytes[offset..next_offset]),
+                is_final,
+            )
+            .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+        offset = next_offset;
+    }
+    Ok(())
+}
 async fn run_h2_request_on_sender(
     sender: &mut SendRequest<Bytes>,
     request: &HttpRequest,
     target: &H2ExchangeTarget<'_>,
 ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
-    let method: http::Method = http::Method::from_bytes(target.method_token.as_bytes())
-        .map_err(|_| RequestError::Request(INVALID_HTTP_METHOD.to_owned()))?;
-    let scheme: &str = if target.is_https {
-        HTTPS_LOWERCASE
-    } else {
-        HTTP_SCHEME
+    let method: http::Method = match target.method_token {
+        GET => http::Method::GET,
+        POST => http::Method::POST,
+        PUT => http::Method::PUT,
+        DELETE => http::Method::DELETE,
+        PATCH => http::Method::PATCH,
+        HEAD => http::Method::HEAD,
+        OPTIONS => http::Method::OPTIONS,
+        _ => http::Method::from_bytes(target.method_token.as_bytes())
+            .map_err(|_| RequestError::Request(INVALID_HTTP_METHOD.to_owned()))?,
     };
-    let path: String = target.url_obj.get_path().unwrap_or_default();
-    let query: String = target.url_obj.get_query().unwrap_or_default();
-    let authority: String = if (target.is_https && target.port == HTTPS_DEFAULT_PORT)
-        || (!target.is_https && target.port == HTTP_DEFAULT_PORT)
-    {
-        target.host.to_owned()
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
-    let uri_str: String = if query.is_empty() {
-        format!("{scheme}://{authority}{path}")
-    } else {
-        format!("{scheme}://{authority}{path}?{query}")
-    };
-    let uri: Uri = uri_str
-        .parse::<Uri>()
-        .map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest))?;
-    let mut builder: Builder = Request::builder().method(method).uri(uri);
+    let uri: Uri = build_h2_uri(&target.url)?;
+    let mut proto_req: Request<()> = Request::new(());
+    *proto_req.method_mut() = method;
+    *proto_req.uri_mut() = uri;
+    let req_headers: &mut HeaderMap = proto_req.headers_mut();
+    req_headers.reserve(request.get_headers().len() + 2);
     let mut has_accept: bool = false;
     let mut has_user_agent: bool = false;
     for (name, value) in request.get_headers() {
@@ -16131,13 +17777,19 @@ async fn run_h2_request_on_sender(
             .map_err(|_| RequestError::Request(INVALID_REQUEST_HEADER.to_owned()))?;
         let header_value: HeaderValue = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| RequestError::Request(INVALID_REQUEST_HEADER.to_owned()))?;
-        builder = builder.header(header_name, header_value);
+        req_headers.append(header_name, header_value);
     }
     if !has_accept {
-        builder = builder.header(ACCEPT, ACCEPT_ANY);
+        req_headers.append(
+            HeaderName::from_static(ACCEPT),
+            HeaderValue::from_static(ACCEPT_ANY),
+        );
     }
     if !has_user_agent {
-        builder = builder.header(USER_AGENT, APP_NAME);
+        req_headers.append(
+            HeaderName::from_static(USER_AGENT),
+            HeaderValue::from_static(APP_NAME),
+        );
     }
     let body_bytes: &[u8] = if target.is_head {
         &[]
@@ -16145,38 +17797,51 @@ async fn run_h2_request_on_sender(
         request.get_body().as_slice()
     };
     let end_of_stream: bool = body_bytes.is_empty();
-    let proto_req: Request<()> = builder
-        .body(())
-        .map_err(|error: http::Error| RequestError::Request(error.to_string()))?;
     let (response_fut, mut send_stream) = sender
         .send_request(proto_req, end_of_stream)
         .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
     if !end_of_stream {
-        send_stream
-            .send_data(Bytes::copy_from_slice(body_bytes), true)
-            .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+        send_h2_body_flow_controlled(&mut send_stream, body_bytes).await?;
     }
     let proto_resp: Response<RecvStream> = response_fut
         .await
         .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
     let status: StatusCode = proto_resp.status();
     let status_code: usize = usize::from(status.as_u16());
-    let reason_phrase: String = status
-        .canonical_reason()
-        .map(str::to_owned)
-        .unwrap_or_else(|| HttpStatus::phrase_ref(status_code).to_owned());
-    let mut headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    let reason_phrase: String = if status == StatusCode::OK {
+        "OK".to_owned()
+    } else {
+        status
+            .canonical_reason()
+            .map(str::to_owned)
+            .unwrap_or_else(|| HttpStatus::phrase_ref(status_code).to_owned())
+    };
+    let h2_headers_len: usize = proto_resp.headers().len();
+    let mut headers: HashMapXxHash3_64<String, String> = if h2_headers_len > 0 {
+        HashMap::with_capacity_and_hasher(h2_headers_len, BuildHasherDefault::default())
+    } else {
+        new_response_headers()
+    };
+    let is_redirect_status: bool = [301, 302, 303, 307, 308].contains(&status_code);
     let mut redirect_url: Option<Vec<u8>> = None;
     for (name, value) in proto_resp.headers() {
-        let key: String = name.as_str().to_owned();
-        let val_str: String = String::from_utf8_lossy(value.as_bytes()).into_owned();
-        if [301, 302, 303, 307, 308].contains(&status_code)
-            && key == LOCATION
-            && redirect_url.is_none()
-        {
-            redirect_url = Some(value.as_bytes().to_vec());
+        let key_str: &str = name.as_str();
+        let val_bytes: &[u8] = value.as_bytes();
+        let val_str: String = match from_utf8(val_bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(val_bytes).into_owned(),
+        };
+        if is_redirect_status && key_str == LOCATION && redirect_url.is_none() {
+            redirect_url = Some(val_bytes.to_vec());
         }
-        headers.insert(key, val_str);
+        if key_str == SET_COOKIE
+            && let Some(existing) = headers.get_mut(SET_COOKIE)
+        {
+            existing.push(SET_COOKIE_DELIMITER);
+            existing.push_str(&val_str);
+        } else {
+            headers.insert(key_str.to_owned(), val_str);
+        }
     }
     let mut body: Vec<u8> = Vec::new();
     if !target.is_head {
@@ -16186,6 +17851,13 @@ async fn run_h2_request_on_sender(
                 chunk_res.map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
                 return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+            }
+            if body.is_empty() && recv_stream.is_end_stream() {
+                let release_len: usize = chunk.len();
+                body = chunk.to_vec();
+                let _: Result<(), h2::Error> =
+                    recv_stream.flow_control().release_capacity(release_len);
+                break;
             }
             body.extend_from_slice(&chunk);
             let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(chunk.len());
@@ -16201,17 +17873,24 @@ async fn run_h2_request_on_sender(
     Ok((response, redirect_url))
 }
 ```
+# Path: hyperlane/request/src/tls/type.rs
+```rust
+use super::*;
+pub(crate) type CustomTlsConfigMap = HashMap<(u64, bool), Arc<ClientConfig>>;
+```
 # Path: hyperlane/request/src/tls/static.rs
 ```rust
 use super::*;
 pub(crate) static DEFAULT_H1_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 pub(crate) static DEFAULT_H2_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+pub(crate) static CUSTOM_TLS_CONFIG_CACHE: OnceLock<Mutex<CustomTlsConfigMap>> = OnceLock::new();
 ```
 # Path: hyperlane/request/src/tls/const.rs
 ```rust
 pub(crate) const ALPN_HTTP1_1: &[u8] = b"http/1.1";
 pub(crate) const ALPN_H2: &[u8] = b"h2";
 pub(crate) const TLS_CLIENT_SESSION_CACHE_CAP: usize = 1024;
+pub(crate) const CUSTOM_TLS_CONFIG_CACHE_CAP: usize = 64;
 pub(crate) const INVALID_PEM_CERT_ERROR: &str = "Invalid PEM root certificate";
 ```
 # Path: hyperlane/request/src/tls/mod.rs
@@ -16219,7 +17898,8 @@ pub(crate) const INVALID_PEM_CERT_ERROR: &str = "Invalid PEM root certificate";
 mod r#const;
 mod r#fn;
 mod r#static;
-pub(crate) use {r#const::*, r#fn::*, r#static::*};
+mod r#type;
+pub(crate) use {r#const::*, r#fn::*, r#static::*, r#type::*};
 use super::*;
 ```
 # Path: hyperlane/request/src/tls/fn.rs
@@ -16237,11 +17917,29 @@ fn build_client_config(roots: RootCertStore, enable_h2: bool) -> Arc<ClientConfi
     };
     Arc::new(cfg)
 }
+#[inline(always)]
+pub(crate) fn root_cert_fingerprint(roots: Option<&RootCertStore>) -> u64 {
+    let Some(store) = roots else {
+        return 0;
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for anchor in &store.roots {
+        for &byte in anchor.subject.as_ref() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &byte in anchor.subject_public_key_info.as_ref() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    (hash ^ (store.roots.len() as u64)) | 1
+}
 pub(crate) fn resolve_tls_client_config(
-    roots: &RootCertStore,
+    roots: Option<&RootCertStore>,
     enable_h2: bool,
 ) -> Arc<ClientConfig> {
-    if roots.roots.len() == TLS_SERVER_ROOTS.len() {
+    let Some(custom) = roots else {
         let cache: &OnceLock<Arc<ClientConfig>> = if enable_h2 {
             &DEFAULT_H2_TLS_CONFIG
         } else {
@@ -16253,8 +17951,23 @@ pub(crate) fn resolve_tls_client_config(
             };
             build_client_config(default_roots, enable_h2)
         }));
+    };
+    let key: (u64, bool) = (root_cert_fingerprint(Some(custom)), enable_h2);
+    let cache_lock: &Mutex<CustomTlsConfigMap> =
+        CUSTOM_TLS_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache_lock.lock()
+        && let Some(existing) = cache.get(&key)
+    {
+        return Arc::clone(existing);
     }
-    build_client_config(roots.clone(), enable_h2)
+    let built: Arc<ClientConfig> = build_client_config(custom.clone(), enable_h2);
+    if let Ok(mut cache) = cache_lock.lock() {
+        if cache.len() >= CUSTOM_TLS_CONFIG_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&built));
+    }
+    built
 }
 pub(crate) fn add_pem_certs_to_store(
     roots: &mut RootCertStore,
@@ -16278,24 +17991,342 @@ pub(crate) fn add_pem_certs_to_store(
 # Path: hyperlane/request/src/pool/type.rs
 ```rust
 use super::*;
-pub(crate) type AsyncH1PoolMap = HashMap<u16, Vec<(PoolKey, VecDeque<PooledAsyncConn>)>>;
-pub(crate) type SyncH1PoolMap = HashMap<u16, Vec<(PoolKey, VecDeque<PooledSyncConn>)>>;
+pub(crate) type H1StripeEntry<T> = (PoolKey, VecDeque<PooledConn<T>>);
+pub(crate) type H2PoolList = Vec<(PoolKey, SendRequest<Bytes>)>;
+#[cfg(test)]
+pub(crate) type PooledAsyncConn = PooledConn<AsyncClientTransport>;
+#[cfg(test)]
+pub(crate) type PooledSyncConn = PooledConn<SyncClientTransport>;
+```
+# Path: hyperlane/request/src/pool/impl.rs
+```rust
+use super::*;
+impl AsyncRead for AsyncClientTransport {
+    #[inline(always)]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
+            Self::Proxy(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
+        }
+    }
+}
+impl AsyncWrite for AsyncClientTransport {
+    #[inline(always)]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
+            Self::Proxy(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
+        }
+    }
+    #[inline(always)]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(&mut **stream).poll_flush(cx),
+            Self::Proxy(stream) => Pin::new(&mut **stream).poll_flush(cx),
+        }
+    }
+    #[inline(always)]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
+            Self::Proxy(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
+        }
+    }
+}
+impl Read for SyncClientTransport {
+    #[inline(always)]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+            Self::Proxy(stream) => stream.read(buf),
+        }
+    }
+}
+impl Write for SyncClientTransport {
+    #[inline(always)]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+            Self::Proxy(stream) => stream.write(buf),
+        }
+    }
+    #[inline(always)]
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+            Self::Proxy(stream) => stream.flush(),
+        }
+    }
+}
+impl SyncClientTransport {
+    #[inline(always)]
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) {
+        match self {
+            Self::Tcp(stream) => {
+                let _: Result<(), io::Error> = stream.set_read_timeout(timeout);
+            }
+            Self::Tls(stream) => {
+                let _: Result<(), io::Error> = stream.get_ref().set_read_timeout(timeout);
+            }
+            Self::Proxy(_) => {}
+        }
+    }
+}
+impl<T> H1PoolStripe<T> {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total: 0,
+        }
+    }
+    pub(crate) fn evict_expired(&mut self, now: Instant, ttl: Duration) {
+        let Self { entries, total } = self;
+        let mut remaining: usize = 0;
+        entries.retain_mut(|(_, queue): &mut (PoolKey, VecDeque<PooledConn<T>>)| {
+            queue.retain(|item: &PooledConn<T>| {
+                now.saturating_duration_since(item.idle_since) < ttl
+            });
+            remaining += queue.len();
+            !queue.is_empty()
+        });
+        *total = remaining;
+    }
+}
+impl<T> StripedH1Pool<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            stripes: array::from_fn(|_: usize| Mutex::new(H1PoolStripe::new())),
+            non_empty_mask: AtomicU64::new(0),
+        }
+    }
+    #[inline(always)]
+    fn take_from_stripe(&self, stripe_idx: usize, lookup: PoolLookup<'_>) -> Option<T> {
+        let Self {
+            stripes,
+            non_empty_mask,
+        } = self;
+        let Ok(mut stripe) = stripes[stripe_idx].lock() else {
+            return None;
+        };
+        if stripe.total == 0 {
+            non_empty_mask.fetch_and(!(1u64 << stripe_idx), Ordering::Release);
+            return None;
+        }
+        let pos: usize = stripe
+            .entries
+            .iter()
+            .position(|(k, _): &H1StripeEntry<T>| {
+                pool_key_matches(
+                    k,
+                    lookup.is_https,
+                    lookup.host,
+                    lookup.port,
+                    lookup.proxy,
+                    lookup.root_fp,
+                    lookup.sync_timeout_ms,
+                )
+            })?;
+        let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
+        let now: Instant = Instant::now();
+        let mut found: Option<T> = None;
+        while let Some(conn) = stripe.entries[pos].1.pop_back() {
+            stripe.total = stripe.total.saturating_sub(1);
+            if now.saturating_duration_since(conn.idle_since) < ttl {
+                found = Some(conn.stream);
+                break;
+            }
+        }
+        if stripe.entries[pos].1.is_empty() {
+            let _: H1StripeEntry<T> = stripe.entries.swap_remove(pos);
+        }
+        if stripe.total == 0 {
+            non_empty_mask.fetch_and(!(1u64 << stripe_idx), Ordering::Release);
+        }
+        found
+    }
+    #[inline(always)]
+    pub(crate) fn take(&self, lookup: PoolLookup<'_>) -> Option<T> {
+        let Self { non_empty_mask, .. } = self;
+        let mask: u64 = non_empty_mask.load(Ordering::Acquire);
+        if mask == 0 {
+            return None;
+        }
+        let pref: usize = WORKER_H1_STRIPE.with(|idx: &usize| *idx);
+        let pref_bit: u64 = 1u64 << pref;
+        if (mask & pref_bit) != 0
+            && let Some(conn) = self.take_from_stripe(pref, lookup)
+        {
+            return Some(conn);
+        }
+        let mut remaining: u64 = mask & !pref_bit;
+        while remaining != 0 {
+            let idx: usize = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            if let Some(conn) = self.take_from_stripe(idx, lookup) {
+                return Some(conn);
+            }
+        }
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn put(&self, lookup: PoolLookup<'_>, stream: T) {
+        let Self {
+            stripes,
+            non_empty_mask,
+        } = self;
+        let pref: usize = WORKER_H1_STRIPE.with(|idx: &usize| *idx);
+        let mut chosen_idx: usize = pref;
+        let mut locked: Option<MutexGuard<'_, H1PoolStripe<T>>> = None;
+        for probe in 0..H1_POOL_PROBE_ATTEMPTS {
+            let idx: usize = (pref + probe) & (H1_POOL_STRIPES - 1);
+            if let Ok(guard) = stripes[idx].try_lock() {
+                chosen_idx = idx;
+                locked = Some(guard);
+                break;
+            }
+        }
+        let mut stripe: MutexGuard<'_, H1PoolStripe<T>> = match locked {
+            Some(guard) => guard,
+            None => match stripes[pref].lock() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            },
+        };
+        let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
+        let now: Instant = Instant::now();
+        if stripe.total >= POOL_MAX_IDLE_PER_STRIPE {
+            stripe.evict_expired(now, ttl);
+            if stripe.total >= POOL_MAX_IDLE_PER_STRIPE {
+                return;
+            }
+        }
+        let H1PoolStripe { entries, total } = &mut *stripe;
+        let queue_idx: usize = if let Some(pos) =
+            entries.iter().position(|(k, _): &H1StripeEntry<T>| {
+                pool_key_matches(
+                    k,
+                    lookup.is_https,
+                    lookup.host,
+                    lookup.port,
+                    lookup.proxy,
+                    lookup.root_fp,
+                    lookup.sync_timeout_ms,
+                )
+            }) {
+            pos
+        } else {
+            let key: PoolKey = make_pool_key(
+                lookup.is_https,
+                lookup.host,
+                lookup.port,
+                lookup.proxy,
+                lookup.roots,
+                lookup.sync_timeout_ms,
+            );
+            entries.push((key, VecDeque::with_capacity(4)));
+            entries.len() - 1
+        };
+        let queue: &mut VecDeque<PooledConn<T>> = &mut entries[queue_idx].1;
+        if queue.len() >= POOL_MAX_IDLE_PER_STRIPE_HOST {
+            let before: usize = queue.len();
+            queue.retain(|item: &PooledConn<T>| {
+                now.saturating_duration_since(item.idle_since) < ttl
+            });
+            let evicted: usize = before - queue.len();
+            *total = total.saturating_sub(evicted);
+            if queue.len() >= POOL_MAX_IDLE_PER_STRIPE_HOST {
+                return;
+            }
+        }
+        queue.push_back(PooledConn {
+            stream,
+            idle_since: now,
+        });
+        *total += 1;
+        non_empty_mask.fetch_or(1u64 << chosen_idx, Ordering::Release);
+    }
+    #[cfg(test)]
+    pub(crate) fn contains_port(&self, port: u16) -> bool {
+        let Self { stripes, .. } = self;
+        for stripe_lock in stripes {
+            if let Ok(stripe) = stripe_lock.lock()
+                && stripe
+                    .entries
+                    .iter()
+                    .any(|(k, _): &(PoolKey, VecDeque<PooledConn<T>>)| k.port == port)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, key: PoolKey, conn: PooledConn<T>) {
+        let Self {
+            stripes,
+            non_empty_mask,
+        } = self;
+        if let Ok(mut stripe) = stripes[0].lock() {
+            let mut queue: VecDeque<PooledConn<T>> = VecDeque::new();
+            queue.push_back(conn);
+            stripe.entries.push((key, queue));
+            stripe.total += 1;
+            non_empty_mask.fetch_or(1u64, Ordering::Release);
+        }
+    }
+}
+```
+# Path: hyperlane/request/src/pool/enum.rs
+```rust
+use super::*;
+pub(crate) enum AsyncClientTransport {
+    Tcp(tokio::net::TcpStream),
+    Tls(Box<TlsStream<tokio::net::TcpStream>>),
+    Proxy(Box<dyn AsyncReadWrite>),
+}
+pub(crate) enum SyncClientTransport {
+    Tcp(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Proxy(Box<dyn ReadWrite>),
+}
 ```
 # Path: hyperlane/request/src/pool/static.rs
 ```rust
 use super::*;
-pub(crate) static ASYNC_H1_POOL: OnceLock<Mutex<AsyncH1PoolMap>> = OnceLock::new();
-pub(crate) static SYNC_H1_POOL: OnceLock<Mutex<SyncH1PoolMap>> = OnceLock::new();
-pub(crate) static ASYNC_H2_POOL: OnceLock<Mutex<HashMap<PoolKey, SendRequest<Bytes>>>> =
-    OnceLock::new();
+pub(crate) static ASYNC_H1_POOL: OnceLock<StripedH1Pool<AsyncClientTransport>> = OnceLock::new();
+pub(crate) static SYNC_H1_POOL: OnceLock<StripedH1Pool<SyncClientTransport>> = OnceLock::new();
+pub(crate) static ASYNC_H2_POOL: OnceLock<RwLock<H2PoolList>> = OnceLock::new();
+pub(crate) static NEXT_H1_STRIPE_ID: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
+    pub(crate) static WORKER_H1_STRIPE: usize =
+        NEXT_H1_STRIPE_ID.fetch_add(1, Ordering::Relaxed) & (H1_POOL_STRIPES - 1);
     pub(crate) static CLIENT_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static SYNC_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 ```
 # Path: hyperlane/request/src/pool/const.rs
 ```rust
-pub(crate) const POOL_MAX_IDLE_PER_HOST: usize = 32;
-pub(crate) const POOL_MAX_IDLE_TOTAL: usize = 256;
+pub(crate) const H1_POOL_STRIPES: usize = 16;
+pub(crate) const POOL_MAX_IDLE_PER_STRIPE_HOST: usize = 16;
+pub(crate) const POOL_MAX_IDLE_PER_STRIPE: usize = 64;
+pub(crate) const POOL_MAX_IDLE_TOTAL: usize = 1024;
+pub(crate) const H1_POOL_PROBE_ATTEMPTS: usize = 4;
 pub(crate) const POOL_IDLE_TTL_SECS: u64 = 60;
 pub(crate) const CLIENT_MAX_POOLED_BUFFERS: usize = 32;
 pub(crate) const CLIENT_MAX_POOLED_BUFFER_CAP: usize = 64 * 1024;
@@ -16303,11 +18334,13 @@ pub(crate) const CLIENT_MAX_POOLED_BUFFER_CAP: usize = 64 * 1024;
 # Path: hyperlane/request/src/pool/mod.rs
 ```rust
 mod r#const;
+mod r#enum;
 mod r#fn;
+mod r#impl;
 mod r#static;
 mod r#struct;
 mod r#type;
-pub(crate) use {r#const::*, r#fn::*, r#static::*, r#struct::*, r#type::*};
+pub(crate) use {r#const::*, r#enum::*, r#fn::*, r#static::*, r#struct::*, r#type::*};
 use super::*;
 ```
 # Path: hyperlane/request/src/pool/struct.rs
@@ -16330,42 +18363,38 @@ pub(crate) struct ProxyKey {
     pub(crate) username: Option<String>,
     pub(crate) password: Option<String>,
 }
-pub(crate) struct PooledAsyncConn {
-    pub(crate) stream: Box<dyn AsyncReadWrite>,
+#[derive(Clone, Copy)]
+pub(crate) struct PoolLookup<'a> {
+    pub(crate) is_https: bool,
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    pub(crate) proxy: Option<&'a Proxy>,
+    pub(crate) roots: Option<&'a RootCertStore>,
+    pub(crate) root_fp: u64,
+    pub(crate) sync_timeout_ms: u64,
+}
+pub(crate) struct PooledConn<T> {
+    pub(crate) stream: T,
     pub(crate) idle_since: Instant,
 }
-pub(crate) struct PooledSyncConn {
-    pub(crate) stream: Box<dyn ReadWrite>,
-    pub(crate) idle_since: Instant,
+pub(crate) struct H1PoolStripe<T> {
+    pub(crate) entries: Vec<H1StripeEntry<T>>,
+    pub(crate) total: usize,
+}
+pub(crate) struct StripedH1Pool<T> {
+    pub(crate) stripes: [Mutex<H1PoolStripe<T>>; H1_POOL_STRIPES],
+    pub(crate) non_empty_mask: AtomicU64,
 }
 ```
 # Path: hyperlane/request/src/pool/fn.rs
 ```rust
 use super::*;
-fn root_cert_fingerprint(roots: &RootCertStore) -> u64 {
-    if roots.roots.len() == TLS_SERVER_ROOTS.len() {
-        return 0;
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let extra_start: usize = roots.roots.len().min(TLS_SERVER_ROOTS.len());
-    for anchor in &roots.roots[extra_start..] {
-        for &byte in anchor.subject.as_ref() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        for &byte in anchor.subject_public_key_info.as_ref() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    hash ^ (roots.roots.len() as u64)
-}
 pub(crate) fn make_pool_key(
     is_https: bool,
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: &RootCertStore,
+    roots: Option<&RootCertStore>,
     sync_timeout_ms: u64,
 ) -> PoolKey {
     let proxy_key: Option<ProxyKey> = proxy.map(|p: &Proxy| ProxyKey {
@@ -16389,7 +18418,7 @@ pub(crate) fn make_pool_key(
     }
 }
 #[inline(always)]
-fn pool_key_matches(
+pub(super) fn pool_key_matches(
     key: &PoolKey,
     is_https: bool,
     host: &str,
@@ -16423,234 +18452,165 @@ fn pool_key_matches(
         _ => false,
     }
 }
+#[inline(always)]
 pub(crate) fn take_async_h1_conn(
     is_https: bool,
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: &RootCertStore,
-) -> Option<Box<dyn AsyncReadWrite>> {
-    let map_lock: &Mutex<AsyncH1PoolMap> = ASYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut map) = map_lock.lock() else {
-        return None;
+    roots: Option<&RootCertStore>,
+) -> Option<AsyncClientTransport> {
+    let lookup: PoolLookup<'_> = PoolLookup {
+        is_https,
+        host,
+        port,
+        proxy,
+        roots,
+        root_fp: root_cert_fingerprint(roots),
+        sync_timeout_ms: 0,
     };
-    let root_fp: u64 = root_cert_fingerprint(roots);
-    let bucket: &mut Vec<(PoolKey, VecDeque<PooledAsyncConn>)> = map.get_mut(&port)?;
-    let pos: usize = bucket
-        .iter()
-        .position(|(k, _): &(PoolKey, VecDeque<PooledAsyncConn>)| {
-            pool_key_matches(k, is_https, host, port, proxy, root_fp, 0)
-        })?;
-    let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
-    let now: Instant = Instant::now();
-    let mut found: Option<Box<dyn AsyncReadWrite>> = None;
-    while let Some(conn) = bucket[pos].1.pop_back() {
-        if now.saturating_duration_since(conn.idle_since) < ttl {
-            found = Some(conn.stream);
-            break;
-        }
-    }
-    if bucket[pos].1.is_empty() {
-        let _: (PoolKey, VecDeque<PooledAsyncConn>) = bucket.swap_remove(pos);
-        if bucket.is_empty() {
-            let _: Option<Vec<(PoolKey, VecDeque<PooledAsyncConn>)>> = map.remove(&port);
-        }
-    }
-    found
+    ASYNC_H1_POOL.get_or_init(StripedH1Pool::new).take(lookup)
 }
+#[inline(always)]
 pub(crate) fn put_async_h1_conn(
     is_https: bool,
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: &RootCertStore,
-    stream: Box<dyn AsyncReadWrite>,
+    roots: Option<&RootCertStore>,
+    stream: AsyncClientTransport,
 ) {
-    let map_lock: &Mutex<AsyncH1PoolMap> = ASYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut map) = map_lock.lock() else {
-        return;
+    let lookup: PoolLookup<'_> = PoolLookup {
+        is_https,
+        host,
+        port,
+        proxy,
+        roots,
+        root_fp: root_cert_fingerprint(roots),
+        sync_timeout_ms: 0,
     };
-    let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
-    let now: Instant = Instant::now();
-    let mut total: usize = map
-        .values()
-        .map(|bucket: &Vec<(PoolKey, VecDeque<PooledAsyncConn>)>| {
-            bucket
-                .iter()
-                .map(|(_, q): &(PoolKey, VecDeque<PooledAsyncConn>)| q.len())
-                .sum::<usize>()
-        })
-        .sum();
-    if total >= POOL_MAX_IDLE_TOTAL {
-        total = 0;
-        map.retain(
-            |_: &u16, bucket: &mut Vec<(PoolKey, VecDeque<PooledAsyncConn>)>| {
-                bucket.retain_mut(|(_, q): &mut (PoolKey, VecDeque<PooledAsyncConn>)| {
-                    q.retain(|item: &PooledAsyncConn| {
-                        now.saturating_duration_since(item.idle_since) < ttl
-                    });
-                    total += q.len();
-                    !q.is_empty()
-                });
-                !bucket.is_empty()
-            },
-        );
-        if total >= POOL_MAX_IDLE_TOTAL {
-            return;
-        }
-    }
-    let root_fp: u64 = root_cert_fingerprint(roots);
-    let bucket: &mut Vec<(PoolKey, VecDeque<PooledAsyncConn>)> = map.entry(port).or_default();
-    let queue: &mut VecDeque<PooledAsyncConn> = if let Some(pos) =
-        bucket
-            .iter()
-            .position(|(k, _): &(PoolKey, VecDeque<PooledAsyncConn>)| {
-                pool_key_matches(k, is_https, host, port, proxy, root_fp, 0)
-            }) {
-        &mut bucket[pos].1
-    } else {
-        let key: PoolKey = make_pool_key(is_https, host, port, proxy, roots, 0);
-        bucket.push((key, VecDeque::with_capacity(4)));
-        let last: usize = bucket.len() - 1;
-        &mut bucket[last].1
-    };
-    if queue.len() >= POOL_MAX_IDLE_PER_HOST {
-        queue.retain(|item: &PooledAsyncConn| now.saturating_duration_since(item.idle_since) < ttl);
-    }
-    if queue.len() < POOL_MAX_IDLE_PER_HOST {
-        queue.push_back(PooledAsyncConn {
-            stream,
-            idle_since: now,
-        });
-    }
+    ASYNC_H1_POOL
+        .get_or_init(StripedH1Pool::new)
+        .put(lookup, stream);
 }
+#[inline(always)]
 pub(crate) fn take_sync_h1_conn(
     is_https: bool,
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: &RootCertStore,
+    roots: Option<&RootCertStore>,
     sync_timeout_ms: u64,
-) -> Option<Box<dyn ReadWrite>> {
-    let map_lock: &Mutex<SyncH1PoolMap> = SYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut map) = map_lock.lock() else {
-        return None;
+) -> Option<SyncClientTransport> {
+    let lookup: PoolLookup<'_> = PoolLookup {
+        is_https,
+        host,
+        port,
+        proxy,
+        roots,
+        root_fp: root_cert_fingerprint(roots),
+        sync_timeout_ms,
     };
-    let root_fp: u64 = root_cert_fingerprint(roots);
-    let bucket: &mut Vec<(PoolKey, VecDeque<PooledSyncConn>)> = map.get_mut(&port)?;
-    let pos: usize = bucket
-        .iter()
-        .position(|(k, _): &(PoolKey, VecDeque<PooledSyncConn>)| {
-            pool_key_matches(k, is_https, host, port, proxy, root_fp, sync_timeout_ms)
-        })?;
-    let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
-    let now: Instant = Instant::now();
-    let mut found: Option<Box<dyn ReadWrite>> = None;
-    while let Some(conn) = bucket[pos].1.pop_back() {
-        if now.saturating_duration_since(conn.idle_since) < ttl {
-            found = Some(conn.stream);
-            break;
-        }
-    }
-    if bucket[pos].1.is_empty() {
-        let _: (PoolKey, VecDeque<PooledSyncConn>) = bucket.swap_remove(pos);
-        if bucket.is_empty() {
-            let _: Option<Vec<(PoolKey, VecDeque<PooledSyncConn>)>> = map.remove(&port);
-        }
-    }
-    found
+    SYNC_H1_POOL.get_or_init(StripedH1Pool::new).take(lookup)
 }
+#[inline(always)]
 pub(crate) fn put_sync_h1_conn(
     is_https: bool,
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: &RootCertStore,
+    roots: Option<&RootCertStore>,
     sync_timeout_ms: u64,
-    stream: Box<dyn ReadWrite>,
+    stream: SyncClientTransport,
 ) {
-    let map_lock: &Mutex<SyncH1PoolMap> = SYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut map) = map_lock.lock() else {
-        return;
+    let lookup: PoolLookup<'_> = PoolLookup {
+        is_https,
+        host,
+        port,
+        proxy,
+        roots,
+        root_fp: root_cert_fingerprint(roots),
+        sync_timeout_ms,
     };
-    let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
-    let now: Instant = Instant::now();
-    let mut total: usize = map
-        .values()
-        .map(|bucket: &Vec<(PoolKey, VecDeque<PooledSyncConn>)>| {
-            bucket
-                .iter()
-                .map(|(_, q): &(PoolKey, VecDeque<PooledSyncConn>)| q.len())
-                .sum::<usize>()
-        })
-        .sum();
-    if total >= POOL_MAX_IDLE_TOTAL {
-        total = 0;
-        map.retain(
-            |_: &u16, bucket: &mut Vec<(PoolKey, VecDeque<PooledSyncConn>)>| {
-                bucket.retain_mut(|(_, q): &mut (PoolKey, VecDeque<PooledSyncConn>)| {
-                    q.retain(|item: &PooledSyncConn| {
-                        now.saturating_duration_since(item.idle_since) < ttl
-                    });
-                    total += q.len();
-                    !q.is_empty()
-                });
-                !bucket.is_empty()
-            },
-        );
-        if total >= POOL_MAX_IDLE_TOTAL {
-            return;
-        }
-    }
-    let root_fp: u64 = root_cert_fingerprint(roots);
-    let bucket: &mut Vec<(PoolKey, VecDeque<PooledSyncConn>)> = map.entry(port).or_default();
-    let queue: &mut VecDeque<PooledSyncConn> = if let Some(pos) =
-        bucket
-            .iter()
-            .position(|(k, _): &(PoolKey, VecDeque<PooledSyncConn>)| {
-                pool_key_matches(k, is_https, host, port, proxy, root_fp, sync_timeout_ms)
-            }) {
-        &mut bucket[pos].1
-    } else {
-        let key: PoolKey = make_pool_key(is_https, host, port, proxy, roots, sync_timeout_ms);
-        bucket.push((key, VecDeque::with_capacity(4)));
-        let last: usize = bucket.len() - 1;
-        &mut bucket[last].1
-    };
-    if queue.len() >= POOL_MAX_IDLE_PER_HOST {
-        queue.retain(|item: &PooledSyncConn| now.saturating_duration_since(item.idle_since) < ttl);
-    }
-    if queue.len() < POOL_MAX_IDLE_PER_HOST {
-        queue.push_back(PooledSyncConn {
-            stream,
-            idle_since: now,
-        });
-    }
+    SYNC_H1_POOL
+        .get_or_init(StripedH1Pool::new)
+        .put(lookup, stream);
 }
-pub(crate) fn get_h2_sender(key: &PoolKey) -> Option<SendRequest<Bytes>> {
-    let map_lock: &Mutex<HashMap<PoolKey, SendRequest<Bytes>>> =
-        ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(map) = map_lock.lock() else {
+#[inline(always)]
+pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>> {
+    let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
+    let Ok(entries) = lock.read() else {
         return None;
     };
-    map.get(key).cloned()
+    entries
+        .iter()
+        .find(|(k, _): &&(PoolKey, SendRequest<Bytes>)| {
+            pool_key_matches(
+                k,
+                lookup.is_https,
+                lookup.host,
+                lookup.port,
+                lookup.proxy,
+                lookup.root_fp,
+                0,
+            )
+        })
+        .map(|(_, sender): &(PoolKey, SendRequest<Bytes>)| sender.clone())
 }
-pub(crate) fn put_h2_sender(key: PoolKey, sender: SendRequest<Bytes>) {
-    let map_lock: &Mutex<HashMap<PoolKey, SendRequest<Bytes>>> =
-        ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut map) = map_lock.lock() else {
+pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) {
+    let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
+    let Ok(mut entries) = lock.write() else {
         return;
     };
-    if map.len() >= POOL_MAX_IDLE_TOTAL {
-        map.clear();
+    if let Some((_, existing)) =
+        entries
+            .iter_mut()
+            .find(|(k, _): &&mut (PoolKey, SendRequest<Bytes>)| {
+                pool_key_matches(
+                    k,
+                    lookup.is_https,
+                    lookup.host,
+                    lookup.port,
+                    lookup.proxy,
+                    lookup.root_fp,
+                    0,
+                )
+            })
+    {
+        *existing = sender;
+        return;
     }
-    map.insert(key, sender);
+    if entries.len() >= POOL_MAX_IDLE_TOTAL {
+        entries.clear();
+    }
+    let key: PoolKey = make_pool_key(
+        lookup.is_https,
+        lookup.host,
+        lookup.port,
+        lookup.proxy,
+        lookup.roots,
+        0,
+    );
+    entries.push((key, sender));
 }
-pub(crate) fn remove_h2_sender(key: &PoolKey) {
-    let map_lock: &Mutex<HashMap<PoolKey, SendRequest<Bytes>>> =
-        ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut map) = map_lock.lock() {
-        map.remove(key);
+pub(crate) fn remove_h2_sender(lookup: PoolLookup<'_>) {
+    let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
+    if let Ok(mut entries) = lock.write()
+        && let Some(pos) = entries
+            .iter()
+            .position(|(k, _): &(PoolKey, SendRequest<Bytes>)| {
+                pool_key_matches(
+                    k,
+                    lookup.is_https,
+                    lookup.host,
+                    lookup.port,
+                    lookup.proxy,
+                    lookup.root_fp,
+                    0,
+                )
+            })
+    {
+        let _: (PoolKey, SendRequest<Bytes>) = entries.swap_remove(pos);
     }
 }
 #[inline(always)]
@@ -23606,9 +25566,14 @@ impl Response {
     }
     #[inline(always)]
     fn is_valid_header_value(value: &str) -> bool {
-        value
-            .bytes()
-            .all(|byte: u8| HTTP_HEADER_VALUE_VALID_TABLE[byte as usize])
+        let bytes: &[u8] = value.as_bytes();
+        let len: usize = bytes.len();
+        if len < 8 {
+            return bytes
+                .iter()
+                .all(|byte: &u8| HTTP_HEADER_VALUE_VALID_TABLE[*byte as usize]);
+        }
+        validate_header_value_swar(bytes).is_some()
     }
     #[inline(always)]
     fn is_valid_http_version(version: &str) -> bool {
@@ -23629,7 +25594,9 @@ impl Response {
     {
         let key: &str = key.as_ref();
         let value: &str = value.as_ref();
-        if let Some(values) = self.get_mut_headers().get_mut(key) {
+        if !self.get_headers().is_empty()
+            && let Some(values) = self.get_mut_headers().get_mut(key)
+        {
             values.truncate(1);
             if let Some(slot) = values.front_mut() {
                 slot.clear();
@@ -23668,6 +25635,65 @@ impl Response {
             return self;
         }
         self.set_header_without_check(key, value)
+    }
+    #[inline]
+    pub fn set_headers_batch<K, V>(&mut self, pairs: &[(K, V)]) -> &mut Self
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        if pairs.is_empty() {
+            return self;
+        }
+        let headers: &mut ResponseHeaders = self.get_mut_headers();
+        let was_empty: bool = headers.is_empty();
+        if was_empty {
+            headers.reserve(pairs.len());
+        }
+        HEADER_ENTRY_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+            let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+            for (raw_key, raw_value) in pairs {
+                let key: &str = raw_key.as_ref();
+                let value: &str = raw_value.as_ref();
+                if !Self::is_valid_header_name(key)
+                    || key.eq_ignore_ascii_case(CONTENT_LENGTH)
+                    || !Self::is_valid_header_value(value)
+                {
+                    continue;
+                }
+                if !was_empty && let Some(values) = headers.get_mut(key) {
+                    values.truncate(1);
+                    if let Some(slot) = values.front_mut() {
+                        slot.clear();
+                        slot.push_str(value);
+                    } else {
+                        values.push_back(value.to_owned());
+                    }
+                    continue;
+                }
+                let (mut name, mut values): (String, VecDeque<String>) = pool
+                    .pop()
+                    .unwrap_or_else(|| (String::new(), VecDeque::new()));
+                name.clear();
+                name.push_str(key);
+                if values.len() == 1 {
+                    values[0].clear();
+                    values[0].push_str(value);
+                } else {
+                    while values.len() > 1 {
+                        values.pop_back();
+                    }
+                    if let Some(slot) = values.front_mut() {
+                        slot.clear();
+                        slot.push_str(value);
+                    } else {
+                        values.push_back(value.to_owned());
+                    }
+                }
+                headers.insert(name, values);
+            }
+        });
+        self
     }
     #[inline(always)]
     pub fn add_header<K, V>(&mut self, key: K, value: V) -> &mut Self
@@ -23732,6 +25758,7 @@ impl Response {
         self.recycle_headers();
         self
     }
+    #[inline(always)]
     pub fn reset(&mut self) -> &mut Self {
         let http_status: HttpStatus = HttpStatus::default();
         self.set_version(HttpVersion::Http1_1);
@@ -23780,10 +25807,28 @@ impl Response {
     where
         K: AsRef<str>,
     {
-        self.try_get_cookies()
-            .and_then(|cookies: HashMapXxHash3_64<String, String>| {
-                cookies.get(key.as_ref()).cloned()
-            })
+        let key_ref: &str = key.as_ref();
+        if key_ref.is_empty() || !is_cookie_name_valid(key_ref) {
+            return None;
+        }
+        let mut found: Option<&str> = None;
+        for (name, values) in self.get_headers() {
+            if !name.eq_ignore_ascii_case(SET_COOKIE) {
+                continue;
+            }
+            for header_value in values {
+                let first_part: &str = header_value.split(SEMICOLON).next().unwrap_or(EMPTY_STR);
+                if let Some((cookie_name, cookie_val)) = first_part.trim().split_once(EQUAL)
+                    && cookie_name.trim() == key_ref
+                {
+                    let val: &str = cookie_val.trim();
+                    if !val.bytes().any(is_control_byte) {
+                        found = Some(val);
+                    }
+                }
+            }
+        }
+        found.map(str::to_owned)
     }
     #[inline(always)]
     pub fn get_cookie<K>(&self, key: K) -> String
@@ -23802,13 +25847,28 @@ impl Response {
     }
     #[inline]
     pub fn build(&mut self) -> Vec<u8> {
-        Self::build_wire::<true>(self)
+        let mut out: Vec<u8> = Vec::new();
+        Self::build_wire_into::<true, true>(self, &mut out);
+        out
+    }
+    #[inline]
+    pub fn build_into(&mut self, out: &mut Vec<u8>) {
+        Self::build_wire_into::<true, false>(self, out);
     }
     #[must_use]
     pub fn build_head(&mut self) -> Vec<u8> {
-        Self::build_wire::<false>(self)
+        let mut out: Vec<u8> = Vec::new();
+        Self::build_wire_into::<false, true>(self, &mut out);
+        out
     }
-    fn build_wire<const INCLUDE_BODY: bool>(&mut self) -> Vec<u8> {
+    #[inline]
+    pub fn build_head_into(&mut self, out: &mut Vec<u8>) {
+        Self::build_wire_into::<false, false>(self, out);
+    }
+    fn build_wire_into<const INCLUDE_BODY: bool, const POPULATE_HEADERS: bool>(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) {
         let status_code: usize = self.get_status_code();
         let is_default_ok: bool =
             status_code == HttpStatus::Ok.code() && self.get_reason_phrase().as_str() == OK;
@@ -23846,15 +25906,16 @@ impl Response {
                 None
             };
             let body_slice: &[u8] = self.get_body().as_slice();
-            let response_bytes: Vec<u8> = if let Some(prefix) = fast_prefix {
+            if let Some(prefix) = fast_prefix {
                 let prefix_len: usize = prefix.len();
                 let digits_bytes: &[u8] = rendered_len.as_bytes();
                 let digits_len: usize = digits_bytes.len();
                 let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
                 let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
-                let mut out: Vec<u8> = Vec::with_capacity(total_size);
+                let base: usize = out.len();
+                out.reserve(total_size);
                 unsafe {
-                    let mut dst: *mut u8 = out.as_mut_ptr();
+                    let mut dst: *mut u8 = out.as_mut_ptr().add(base);
                     ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix_len);
                     dst = dst.add(prefix_len);
                     ptr::copy_nonoverlapping(digits_bytes.as_ptr(), dst, digits_len);
@@ -23864,9 +25925,8 @@ impl Response {
                     if body_len > 0 {
                         ptr::copy_nonoverlapping(body_slice.as_ptr(), dst, body_len);
                     }
-                    out.set_len(total_size);
+                    out.set_len(base + total_size);
                 }
-                out
             } else {
                 let raw_version: &str = self.get_version().as_str();
                 let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
@@ -23888,7 +25948,7 @@ impl Response {
                     + rendered_len.len()
                     + FAST_DEFAULT_HEADERS_SUFFIX.len()
                     + body_len;
-                let mut out: Vec<u8> = Vec::with_capacity(total_size);
+                out.reserve(total_size);
                 out.extend_from_slice(version_str.as_bytes());
                 out.push(b' ');
                 out.extend_from_slice(rendered_code.as_bytes());
@@ -23898,10 +25958,11 @@ impl Response {
                 out.extend_from_slice(rendered_len.as_bytes());
                 out.extend_from_slice(FAST_DEFAULT_HEADERS_SUFFIX);
                 out.extend_from_slice(body_slice);
-                out
-            };
-            self.populate_default_headers_batch(content_type, rendered_len);
-            return response_bytes;
+            }
+            if POPULATE_HEADERS {
+                self.populate_default_headers_batch(content_type, rendered_len);
+            }
+            return;
         }
         let mut has_connection: bool = false;
         let mut has_content_type: bool = false;
@@ -23909,6 +25970,7 @@ impl Response {
         let mut has_transfer_encoding: bool = false;
         let mut has_non_canonical_cl: bool = false;
         let mut compress_type: Option<Compress> = None;
+        let mut existing_headers_bytes: usize = 0;
         for (name, values) in self.get_headers() {
             if name.len() == 14
                 && name != CONTENT_LENGTH
@@ -23918,6 +25980,10 @@ impl Response {
             }
             if values.is_empty() {
                 continue;
+            }
+            for header_value in values.iter() {
+                existing_headers_bytes +=
+                    name.len() + COLON.len() + header_value.len() + HTTP_BR.len();
             }
             match name.len() {
                 10 if name.eq_ignore_ascii_case(CONNECTION) => {
@@ -23945,110 +26011,216 @@ impl Response {
                 _ => {}
             }
         }
-        if !has_connection {
-            self.set_header_without_check(CONNECTION, KEEP_ALIVE);
-        }
-        let compressed_body: Option<Vec<u8>>;
-        let body: &[u8] = match status_code {
-            100..=199 | 204 | 205 | 304 => {
-                self.clear_framing_headers();
-                if status_code == HttpStatus::ResetContent.code() {
-                    self.set_header_without_check(CONTENT_LENGTH, ZERO_STR);
-                }
-                &[]
+        let is_bodyless: bool = (100..=199).contains(&status_code)
+            || status_code == HttpStatus::NoContent.code()
+            || status_code == HttpStatus::ResetContent.code()
+            || status_code == HttpStatus::NotModified.code();
+        let mut compressed_body: Option<Vec<u8>> = None;
+        let mut emit_content_length: Option<usize> = None;
+        let mut skip_wire_cl: bool = false;
+        let mut skip_wire_te: bool = false;
+        let body: &[u8] = if POPULATE_HEADERS {
+            if !has_connection {
+                self.set_header_without_check(CONNECTION, KEEP_ALIVE);
             }
-            _ => {
-                if !has_content_type {
-                    self.set_header_without_check(CONTENT_TYPE, default_content_type());
-                }
-                if INCLUDE_BODY {
-                    compressed_body = match compress_type {
-                        Some(encoding) if !encoding.is_unknown() => Some(
-                            encoding
-                                .encode(self.get_body(), DEFAULT_BUFFER_SIZE)
-                                .into_owned(),
-                        ),
-                        _ => None,
-                    };
-                    if has_transfer_encoding {
-                        self.get_mut_headers()
-                            .retain(|name: &String, _: &mut VecDeque<String>| {
-                                !name.eq_ignore_ascii_case(CONTENT_LENGTH)
-                            });
-                    } else if !is_event_stream {
-                        if has_non_canonical_cl {
-                            self.get_mut_headers().retain(
-                                |name: &String, _: &mut VecDeque<String>| {
-                                    name == CONTENT_LENGTH
-                                        || !name.eq_ignore_ascii_case(CONTENT_LENGTH)
-                                },
-                            );
-                        }
-                        let body_len: usize = compressed_body
-                            .as_ref()
-                            .map_or_else(|| self.get_body().len(), Vec::len);
-                        self.set_wire_content_length(body_len);
-                    }
-                    compressed_body
-                        .as_deref()
-                        .unwrap_or_else(|| self.get_body().as_slice())
-                } else {
+            match status_code {
+                100..=199 | 204 | 205 | 304 => {
                     self.clear_framing_headers();
-                    let body_len: usize = self.get_body().len();
-                    if body_len != 0
-                        && !is_event_stream
-                        && !compress_type.is_some_and(|encoding: Compress| !encoding.is_unknown())
-                    {
-                        self.set_wire_content_length(body_len);
+                    if status_code == HttpStatus::ResetContent.code() {
+                        self.set_header_without_check(CONTENT_LENGTH, ZERO_STR);
                     }
                     &[]
                 }
-            }
-        };
-        let mut head_size: usize = self.get_reason_phrase().len() + B_16 + HTTP_BR.len();
-        head_size += self
-            .get_headers()
-            .iter()
-            .map(|header_entry: (&String, &VecDeque<String>)| {
-                let (header_key, header_values): (&String, &VecDeque<String>) = header_entry;
-                header_values
-                    .iter()
-                    .map(|header_value: &String| {
-                        header_key.len() + COLON.len() + header_value.len() + HTTP_BR.len()
-                    })
-                    .sum::<usize>()
-            })
-            .sum::<usize>();
-        let raw_version: &str = self.get_version().as_str();
-        let version_str: &str = if Self::is_valid_http_version(raw_version) {
-            raw_version
-        } else {
-            HTTP_VERSION_1_1
-        };
-        let mut response_bytes: Vec<u8> = Vec::with_capacity(head_size + body.len());
-        response_bytes.extend_from_slice(version_str.as_bytes());
-        response_bytes.push(b' ');
-        let mut code: [u8; B_20] = [0; B_20];
-        response_bytes.extend_from_slice(render_length(status_code, &mut code).as_bytes());
-        response_bytes.push(b' ');
-        response_bytes.extend_from_slice(self.get_reason_phrase().as_bytes());
-        response_bytes.extend_from_slice(HTTP_BR.as_bytes());
-        self.get_headers()
-            .iter()
-            .for_each(|header_entry: (&String, &VecDeque<String>)| {
-                let (header_key, header_values): (&String, &VecDeque<String>) = header_entry;
-                if !Self::is_valid_header_name(header_key) {
-                    return;
-                }
-                for header_value in header_values.iter() {
-                    if Self::is_valid_header_value(header_value) {
-                        Self::push_header(&mut response_bytes, header_key, header_value);
+                _ => {
+                    if !has_content_type {
+                        self.set_header_without_check(CONTENT_TYPE, default_content_type());
+                    }
+                    if INCLUDE_BODY {
+                        if let Some(encoding) = compress_type
+                            && !encoding.is_unknown()
+                        {
+                            let mut buf: Vec<u8> = take_compress_buffer();
+                            let _: bool = encoding.encode_into(self.get_body(), &mut buf);
+                            compressed_body = Some(buf);
+                        }
+                        if has_transfer_encoding {
+                            self.get_mut_headers().retain(
+                                |name: &String, _: &mut VecDeque<String>| {
+                                    !name.eq_ignore_ascii_case(CONTENT_LENGTH)
+                                },
+                            );
+                        } else if !is_event_stream {
+                            if has_non_canonical_cl {
+                                self.get_mut_headers().retain(
+                                    |name: &String, _: &mut VecDeque<String>| {
+                                        name == CONTENT_LENGTH
+                                            || !name.eq_ignore_ascii_case(CONTENT_LENGTH)
+                                    },
+                                );
+                            }
+                            let body_len: usize = compressed_body
+                                .as_ref()
+                                .map_or_else(|| self.get_body().len(), Vec::len);
+                            self.set_wire_content_length(body_len);
+                        }
+                        compressed_body
+                            .as_deref()
+                            .unwrap_or_else(|| self.get_body().as_slice())
+                    } else {
+                        self.clear_framing_headers();
+                        let body_len: usize = self.get_body().len();
+                        if body_len != 0
+                            && !is_event_stream
+                            && !compress_type
+                                .is_some_and(|encoding: Compress| !encoding.is_unknown())
+                        {
+                            self.set_wire_content_length(body_len);
+                        }
+                        &[]
                     }
                 }
-            });
-        response_bytes.extend_from_slice(HTTP_BR.as_bytes());
-        response_bytes.extend_from_slice(body);
-        response_bytes
+            }
+        } else if is_bodyless {
+            skip_wire_cl = true;
+            skip_wire_te = true;
+            if status_code == HttpStatus::ResetContent.code() {
+                emit_content_length = Some(0);
+            }
+            &[]
+        } else if INCLUDE_BODY {
+            if let Some(encoding) = compress_type
+                && !encoding.is_unknown()
+            {
+                let mut buf: Vec<u8> = take_compress_buffer();
+                let _: bool = encoding.encode_into(self.get_body(), &mut buf);
+                compressed_body = Some(buf);
+            }
+            if has_transfer_encoding {
+                skip_wire_cl = true;
+            } else if !is_event_stream {
+                let body_len: usize = compressed_body
+                    .as_ref()
+                    .map_or_else(|| self.get_body().len(), Vec::len);
+                skip_wire_cl = true;
+                emit_content_length = Some(body_len);
+            }
+            compressed_body
+                .as_deref()
+                .unwrap_or_else(|| self.get_body().as_slice())
+        } else {
+            skip_wire_cl = true;
+            skip_wire_te = true;
+            let body_len: usize = self.get_body().len();
+            if body_len != 0
+                && !is_event_stream
+                && !compress_type.is_some_and(|encoding: Compress| !encoding.is_unknown())
+            {
+                emit_content_length = Some(body_len);
+            }
+            &[]
+        };
+        let extra_default_bytes: usize = if POPULATE_HEADERS {
+            FAST_CONNECTION_KEEP_ALIVE_LINE.len()
+                + FAST_DEFAULT_CONTENT_TYPE_LINE.len()
+                + FAST_CONTENT_LENGTH_PREFIX.len()
+                + B_20
+                + HTTP_BR.len()
+        } else {
+            let mut extra: usize = 0;
+            if !has_connection {
+                extra += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+            }
+            if !is_bodyless && !has_content_type {
+                extra += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+            }
+            if emit_content_length.is_some() {
+                extra += FAST_CONTENT_LENGTH_PREFIX.len() + B_20 + HTTP_BR.len();
+            }
+            extra
+        };
+        let head_size: usize = self.get_reason_phrase().len()
+            + B_16
+            + HTTP_BR.len()
+            + existing_headers_bytes
+            + extra_default_bytes;
+        out.reserve(head_size + body.len());
+        let fast_status_line: Option<&[u8]> = if is_default_ok {
+            match self.get_version() {
+                HttpVersion::Http1_1 => Some(FAST_HTTP11_200_LINE),
+                HttpVersion::Http2 => Some(FAST_HTTP2_200_LINE),
+                HttpVersion::Http3 => Some(FAST_HTTP3_200_LINE),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(status_line) = fast_status_line {
+            out.extend_from_slice(status_line);
+        } else {
+            let raw_version: &str = self.get_version().as_str();
+            let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
+                || Self::is_valid_http_version(raw_version)
+            {
+                raw_version
+            } else {
+                HTTP_VERSION_1_1
+            };
+            out.extend_from_slice(version_str.as_bytes());
+            out.push(b' ');
+            let mut code: [u8; B_20] = [0; B_20];
+            out.extend_from_slice(render_length(status_code, &mut code).as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(self.get_reason_phrase().as_bytes());
+            out.extend_from_slice(HTTP_BR.as_bytes());
+        }
+        for (header_key, header_values) in self.get_headers().iter() {
+            if !POPULATE_HEADERS {
+                if skip_wire_cl
+                    && header_key.len() == 14
+                    && header_key.eq_ignore_ascii_case(CONTENT_LENGTH)
+                {
+                    continue;
+                }
+                if skip_wire_te
+                    && header_key.len() == 17
+                    && header_key.eq_ignore_ascii_case(TRANSFER_ENCODING)
+                {
+                    continue;
+                }
+            }
+            if !Self::is_valid_header_name(header_key) {
+                continue;
+            }
+            for header_value in header_values.iter() {
+                if Self::is_valid_header_value(header_value) {
+                    Self::push_header(out, header_key, header_value);
+                }
+            }
+        }
+        if !POPULATE_HEADERS {
+            if !has_connection {
+                out.extend_from_slice(FAST_CONNECTION_KEEP_ALIVE_LINE);
+            }
+            if !is_bodyless && !has_content_type {
+                out.extend_from_slice(FAST_DEFAULT_CONTENT_TYPE_LINE);
+            }
+            if let Some(body_len) = emit_content_length {
+                if body_len == 0 {
+                    out.extend_from_slice(FAST_CONTENT_LENGTH_ZERO_LINE);
+                } else {
+                    let mut cl_digits: [u8; B_20] = [0; B_20];
+                    let rendered: &str = render_length(body_len, &mut cl_digits);
+                    out.extend_from_slice(FAST_CONTENT_LENGTH_PREFIX);
+                    out.extend_from_slice(rendered.as_bytes());
+                    out.extend_from_slice(HTTP_BR.as_bytes());
+                }
+            }
+        }
+        out.extend_from_slice(HTTP_BR.as_bytes());
+        out.extend_from_slice(body);
+        if let Some(buf) = compressed_body {
+            return_compress_buffer(buf);
+        }
     }
     #[inline(always)]
     fn populate_default_headers_batch(&mut self, content_type: &str, rendered_len: &str) {
@@ -24108,9 +26280,17 @@ pub enum ResponseError {
 ```
 # Path: hyperlane/type/src/response/const.rs
 ```rust
+pub(crate) const FAST_HTTP11_200_LINE: &[u8] = b"HTTP/1.1 200 OK\r\n";
+pub(crate) const FAST_HTTP2_200_LINE: &[u8] = b"HTTP/2 200 OK\r\n";
+pub(crate) const FAST_HTTP3_200_LINE: &[u8] = b"HTTP/3 200 OK\r\n";
 pub(crate) const FAST_HTTP11_200_CL_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length:";
 pub(crate) const FAST_HTTP2_200_CL_PREFIX: &[u8] = b"HTTP/2 200 OK\r\ncontent-length:";
 pub(crate) const FAST_HTTP3_200_CL_PREFIX: &[u8] = b"HTTP/3 200 OK\r\ncontent-length:";
+pub(crate) const FAST_CONNECTION_KEEP_ALIVE_LINE: &[u8] = b"connection:keep-alive\r\n";
+pub(crate) const FAST_DEFAULT_CONTENT_TYPE_LINE: &[u8] =
+    b"content-type:text/html; charset=utf-8\r\n";
+pub(crate) const FAST_CONTENT_LENGTH_PREFIX: &[u8] = b"content-length:";
+pub(crate) const FAST_CONTENT_LENGTH_ZERO_LINE: &[u8] = b"content-length:0\r\n";
 pub(crate) const FAST_DEFAULT_HEADERS_SUFFIX: &[u8] =
     b"\r\nconnection:keep-alive\r\ncontent-type:text/html; charset=utf-8\r\n\r\n";
 pub(crate) const FAST_CL_PREFIX: &[u8] = b"\r\ncontent-length:";
@@ -24469,6 +26649,28 @@ impl CookieBuilder {
     }
 }
 impl Cookie {
+    #[inline]
+    pub fn find_value<'a>(cookie: &'a str, target_name: &str) -> Option<&'a str> {
+        if target_name.is_empty() || !is_cookie_name_valid(target_name) {
+            return None;
+        }
+        for part in cookie.split(SEMICOLON) {
+            let trimmed: &str = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((name, value)) = trimmed.split_once(EQUAL) {
+                let name: &str = name.trim();
+                if name == target_name {
+                    let value: &str = value.trim();
+                    if !value.bytes().any(is_control_byte) {
+                        return Some(value);
+                    }
+                }
+            }
+        }
+        None
+    }
     pub fn parse<C>(cookie: C) -> HashMapXxHash3_64<String, String>
     where
         C: AsRef<str>,
@@ -24927,21 +27129,76 @@ impl Stream {
             header_line_buffer: String::new(),
             websocket_state: None,
             read_timer: StreamTimer::None,
+            write_buffer: Vec::new(),
+            line_target_start: 0,
+            line_target_end: 0,
+            cached_peer_addr: OnceLock::new(),
+            cached_local_addr: OnceLock::new(),
         }
     }
     pub fn new(stream: TcpStream, request_config: RequestConfig, closed: bool) -> Self {
         Self::from_transport(stream, request_config, closed)
     }
     #[inline(always)]
+    pub fn clear_cached_addrs(&mut self) {
+        let Self {
+            cached_peer_addr,
+            cached_local_addr,
+            ..
+        } = self;
+        let _: Option<SocketAddr> = cached_peer_addr.take();
+        let _: Option<SocketAddr> = cached_local_addr.take();
+    }
+    #[inline(always)]
     pub fn get_peer_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_stream().peer_addr()
+        if let Some(&addr) = self.get_cached_peer_addr().get() {
+            return Ok(addr);
+        }
+        let addr: SocketAddr = self.get_stream().peer_addr()?;
+        let _: Result<(), SocketAddr> = self.get_cached_peer_addr().set(addr);
+        Ok(addr)
     }
     #[inline(always)]
     pub fn get_local_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_stream().local_addr()
+        if let Some(&addr) = self.get_cached_local_addr().get() {
+            return Ok(addr);
+        }
+        let addr: SocketAddr = self.get_stream().local_addr()?;
+        let _: Result<(), SocketAddr> = self.get_cached_local_addr().set(addr);
+        Ok(addr)
+    }
+    #[inline(always)]
+    pub fn get_request_target_slice(&self) -> Option<&str> {
+        let start: usize = self.get_line_target_start();
+        let end: usize = self.get_line_target_end();
+        let line: &str = self.get_line_buffer().as_str();
+        if end > start && end <= line.len() {
+            line.get(start..end)
+        } else {
+            None
+        }
+    }
+    #[inline(always)]
+    async fn flush_write_buffer_io(&mut self) -> Result<(), io::Error> {
+        if self.get_write_buffer().is_empty() {
+            return Ok(());
+        }
+        let Self {
+            stream,
+            write_buffer,
+            ..
+        } = self;
+        let result: Result<(), io::Error> = stream.write_all(write_buffer).await;
+        write_buffer.clear();
+        result
+    }
+    #[inline(always)]
+    pub async fn try_flush_write_buffer(&mut self) -> Result<(), ResponseError> {
+        Ok(self.flush_write_buffer_io().await?)
     }
     #[inline(always)]
     pub async fn shutdown(&mut self) -> Result<(), io::Error> {
+        self.flush_write_buffer_io().await?;
         self.get_mut_stream().shutdown().await
     }
     #[inline(always)]
@@ -24963,14 +27220,19 @@ impl Stream {
             if !buffer.is_empty() {
                 return_read_buffer(buffer);
             }
+            self.flush_write_buffer_io().await?;
             let read_cap: usize = buffer_size.clamp(1, STACK_READ_BUF_SIZE);
             let fast_outcome: FastHttpRead = {
                 let Stream {
                     stream,
                     line_buffer,
+                    line_target_start,
+                    line_target_end,
                     ..
                 } = self;
                 line_buffer.clear();
+                *line_target_start = 0;
+                *line_target_end = 0;
                 future::poll_fn(|cx: &mut Context<'_>| {
                     let mut stack_buf: [MaybeUninit<u8>; STACK_READ_BUF_SIZE] =
                         [const { MaybeUninit::uninit() }; STACK_READ_BUF_SIZE];
@@ -24988,7 +27250,14 @@ impl Stream {
                             }
                             match request.parse_http_head_from_slice(filled, &config, line_buffer) {
                                 Err(error) => Poll::Ready(Err(error)),
-                                Ok(Some((RequestFraming::Fixed(content_size), consumed))) => {
+                                Ok(Some((
+                                    RequestFraming::Fixed(content_size),
+                                    consumed,
+                                    t_start,
+                                    t_end,
+                                ))) => {
+                                    *line_target_start = t_start;
+                                    *line_target_end = t_end;
                                     let avail: usize = filled_len - consumed;
                                     if content_size <= avail {
                                         if content_size > 0 {
@@ -25027,7 +27296,9 @@ impl Stream {
                                         )))
                                     }
                                 }
-                                Ok(Some((RequestFraming::Chunked, consumed))) => {
+                                Ok(Some((RequestFraming::Chunked, consumed, t_start, t_end))) => {
+                                    *line_target_start = t_start;
+                                    *line_target_end = t_end;
                                     let avail: usize = filled_len - consumed;
                                     let pooled: Vec<u8> = if avail > 0 {
                                         let mut buf: Vec<u8> =
@@ -25078,10 +27349,58 @@ impl Stream {
                 }
             }
         }
+        if pre_parsed_framing.is_none() && start < end {
+            let buffered_slice: &[u8] = &buffer[start..end];
+            let Stream {
+                line_buffer,
+                line_target_start,
+                line_target_end,
+                ..
+            } = self;
+            line_buffer.clear();
+            *line_target_start = 0;
+            *line_target_end = 0;
+            match request.parse_http_head_from_slice(buffered_slice, &config, line_buffer)? {
+                Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end)) => {
+                    *line_target_start = t_start;
+                    *line_target_end = t_end;
+                    let body_start: usize = start + consumed;
+                    let avail: usize = end - body_start;
+                    if content_size <= avail {
+                        if content_size > 0 {
+                            let body: &mut Vec<u8> = request.get_mut_body();
+                            body.clear();
+                            body.extend_from_slice(&buffer[body_start..body_start + content_size]);
+                        }
+                        let next_start: usize = body_start + content_size;
+                        if next_start < end {
+                            self.set_leftover(buffer);
+                            self.set_leftover_start(next_start);
+                            self.set_leftover_end(end);
+                        } else {
+                            return_read_buffer(buffer);
+                        }
+                        return Ok(());
+                    }
+                    start = body_start;
+                    pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
+                }
+                Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
+                    *line_target_start = t_start;
+                    *line_target_end = t_end;
+                    start += consumed;
+                    pre_parsed_framing = Some(RequestFraming::Chunked);
+                }
+                None => {}
+            }
+        }
+        self.flush_write_buffer_io().await?;
         let Stream {
             stream,
             line_buffer,
             header_line_buffer,
+            line_target_start,
+            line_target_end,
             ..
         } = self;
         let mut reader: PooledReader<'_> = PooledReader::new(stream, buffer, buffer_size);
@@ -25091,6 +27410,8 @@ impl Stream {
             Some(framing) => framing,
             None => {
                 line_buffer.clear();
+                *line_target_start = 0;
+                *line_target_end = 0;
                 let filled_len: usize = future::poll_fn(|cx: &mut Context<'_>| {
                     Pin::new(&mut reader).poll_fill_buf(cx).map_ok(<[u8]>::len)
                 })
@@ -25101,7 +27422,9 @@ impl Stream {
                 let fast_framing: Option<RequestFraming> = {
                     let slice: &[u8] = &reader.get_buffer()[reader.get_start()..reader.get_end()];
                     match request.parse_http_head_from_slice(slice, &config, line_buffer)? {
-                        Some((framing, consumed)) => {
+                        Some((framing, consumed, t_start, t_end)) => {
+                            *line_target_start = t_start;
+                            *line_target_end = t_end;
                             Pin::new(&mut reader).consume(consumed);
                             Some(framing)
                         }
@@ -25254,6 +27577,13 @@ impl Stream {
             return self.reset_websocket_state_on_error(Err(RequestError::ServerClosedConnection(
                 HttpStatus::BadRequest,
             )));
+        }
+        if !self.get_write_buffer().is_empty() {
+            let flush_res: Result<(), RequestError> = self
+                .flush_write_buffer_io()
+                .await
+                .map_err(RequestError::from);
+            self.reset_websocket_state_on_error(flush_res)?;
         }
         if self.get_line_buffer().capacity() > 0 {
             self.set_line_buffer(String::new());
@@ -25507,13 +27837,56 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
-        Ok(self.get_mut_stream().write_all(data.as_ref()).await?)
+        let bytes: &[u8] = data.as_ref();
+        let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
+        if has_pipelined
+            && self.get_write_buffer().len().saturating_add(bytes.len())
+                <= PIPELINED_WRITE_FLUSH_THRESHOLD
+        {
+            self.get_mut_write_buffer().extend_from_slice(bytes);
+            return Ok(());
+        }
+        if !self.get_write_buffer().is_empty() {
+            self.get_mut_write_buffer().extend_from_slice(bytes);
+            return self.try_flush_write_buffer().await;
+        }
+        Ok(self.get_mut_stream().write_all(bytes).await?)
     }
     pub async fn send<D>(&mut self, data: D)
     where
         D: AsRef<[u8]>,
     {
         self.try_send(data).await.unwrap();
+    }
+    #[inline(always)]
+    pub async fn try_send_response(
+        &mut self,
+        response: &mut Response,
+    ) -> Result<(), ResponseError> {
+        if self.get_closed() {
+            return Err(ResponseError::ConnectionClosed);
+        }
+        response.build_into(self.get_mut_write_buffer());
+        let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
+        if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
+            return Ok(());
+        }
+        self.try_flush_write_buffer().await
+    }
+    #[inline(always)]
+    pub async fn try_send_response_head(
+        &mut self,
+        response: &mut Response,
+    ) -> Result<(), ResponseError> {
+        if self.get_closed() {
+            return Err(ResponseError::ConnectionClosed);
+        }
+        response.build_head_into(self.get_mut_write_buffer());
+        let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
+        if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
+            return Ok(());
+        }
+        self.try_flush_write_buffer().await
     }
     pub async fn try_send_list<I, D>(&mut self, data_iter: I) -> Result<(), ResponseError>
     where
@@ -25523,6 +27896,7 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
+        self.try_flush_write_buffer().await?;
         let stream: &mut Box<dyn Transport> = self.get_mut_stream();
         for data in data_iter {
             stream.write_all(data.as_ref()).await?;
@@ -25540,6 +27914,7 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
+        self.try_flush_write_buffer().await?;
         Ok(self.get_mut_stream().flush().await?)
     }
     pub async fn flush(&mut self) {
@@ -25584,6 +27959,7 @@ thread_local! {
     pub(crate) static READ_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     pub(crate) static HEADER_ENTRY_POOL: RefCell<Vec<(String, VecDeque<String>)>> =
         const { RefCell::new(Vec::new()) };
+    pub(crate) static COMPRESS_BODY_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 ```
 # Path: hyperlane/type/src/stream/const.rs
@@ -25598,6 +27974,7 @@ pub(crate) const MAX_POOLED_HEADER_ENTRIES: usize = B_128;
 pub(crate) const MAX_POOLED_HEADER_STRING_CAPACITY: usize = 4 * 1024;
 pub(crate) const MAX_POOLED_HEADER_VALUE_CAPACITY: usize = B_4;
 pub(crate) const STACK_READ_BUF_SIZE: usize = DEFAULT_BUFFER_SIZE;
+pub(crate) const PIPELINED_WRITE_FLUSH_THRESHOLD: usize = 16 * 1024;
 pub(crate) const WS_HEARTBEAT_BUCKETS: usize = 16;
 pub(crate) const WS_HEARTBEAT_MIN_WHEEL_MS: u64 = 1_000;
 pub(crate) const WS_MICROS_PER_MS: u64 = 1_000;
@@ -25667,6 +28044,26 @@ pub struct Stream {
     #[get_mut(skip)]
     #[set(skip)]
     pub(super) read_timer: StreamTimer,
+    #[get(pub(super))]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) write_buffer: Vec<u8>,
+    #[get(pub(super), type(copy))]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) line_target_start: usize,
+    #[get(pub(super), type(copy))]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) line_target_end: usize,
+    #[get(pub(super))]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) cached_peer_addr: OnceLock<SocketAddr>,
+    #[get(pub(super))]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) cached_local_addr: OnceLock<SocketAddr>,
 }
 pub(crate) struct WsHeartbeatWheel {
     pub(crate) buckets: Box<[Sender<u64>]>,
@@ -25776,6 +28173,27 @@ fn contains_continue_member(value: &str) -> bool {
 pub(crate) fn take_header_entry() -> Option<(String, VecDeque<String>)> {
     HEADER_ENTRY_POOL
         .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().pop())
+}
+#[inline(always)]
+pub(crate) fn take_compress_buffer() -> Vec<u8> {
+    COMPRESS_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut buf: Vec<u8> = pool.borrow_mut().pop().unwrap_or_default();
+        buf.clear();
+        buf
+    })
+}
+#[inline(always)]
+pub(crate) fn return_compress_buffer(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > DEFAULT_BUFFER_SIZE * 8 {
+        return;
+    }
+    buf.clear();
+    COMPRESS_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        if pool.len() < B_16 {
+            pool.push(buf);
+        }
+    });
 }
 pub(crate) fn return_header_entry(entry: (String, VecDeque<String>)) {
     if entry.0.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY
@@ -27090,7 +29508,7 @@ impl Request {
         buffer: &[u8],
         config: &RequestConfig,
         line_buffer: &mut String,
-    ) -> Result<Option<(RequestFraming, usize)>, RequestError> {
+    ) -> Result<Option<(RequestFraming, usize, usize, usize)>, RequestError> {
         let Some(first_lf) = r#fn::find_byte_swar(buffer, BR_U8) else {
             return Ok(None);
         };
@@ -27113,6 +29531,8 @@ impl Request {
             Option<usize>,
             HttpVersion,
         ) = Self::parse_http_first_line_fused(first_line)?;
+        let target_start: usize = full_path.as_ptr() as usize - first_line.as_ptr() as usize;
+        let target_end: usize = target_start + full_path.len();
         let max_path_size: usize = config.get_max_path_size();
         Self::check_http_path_size(full_path, max_path_size)?;
         let query: &str = Self::get_http_query(full_path, query_index, hash_index);
@@ -27262,9 +29682,19 @@ impl Request {
             let values: &VecDeque<String> = headers
                 .get(HTTP_HEADER_TRANSFER_ENCODING)
                 .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-            return Ok(Some((r#fn::parse_transfer_encoding(values)?, pos)));
+            return Ok(Some((
+                r#fn::parse_transfer_encoding(values)?,
+                pos,
+                target_start,
+                target_end,
+            )));
         }
-        Ok(Some((RequestFraming::Fixed(content_size), pos)))
+        Ok(Some((
+            RequestFraming::Fixed(content_size),
+            pos,
+            target_start,
+            target_end,
+        )))
     }
     pub(crate) async fn get_http_headers<R>(
         &mut self,
@@ -27404,14 +29834,9 @@ impl Request {
             .pop()
             .unwrap_or_else(|| (String::new(), VecDeque::new()));
         name.clear();
+        name.push_str(key);
         if has_upper {
-            let dst: &mut Vec<u8> = unsafe { name.as_mut_vec() };
-            dst.reserve(key.len());
-            for &byte in key.as_bytes() {
-                dst.push(byte.to_ascii_lowercase());
-            }
-        } else {
-            name.push_str(key);
+            name.make_ascii_lowercase();
         }
         match headers.entry(name) {
             Entry::Occupied(mut occupied) => {
@@ -27727,6 +30152,11 @@ impl Request {
         if values.is_empty() {
             return None;
         }
+        if values.len() == 1
+            && let Some(single) = values.front()
+        {
+            return Some(Cookie::parse(single));
+        }
         let mut merged: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
         for header_value in values {
             let parsed: HashMapXxHash3_64<String, String> = Cookie::parse(header_value);
@@ -27741,14 +30171,25 @@ impl Request {
         self.try_get_cookies().unwrap()
     }
     #[inline(always)]
+    pub fn try_get_cookie_ref<K>(&self, key: K) -> Option<&str>
+    where
+        K: AsRef<str>,
+    {
+        let key_ref: &str = key.as_ref();
+        let values: &VecDeque<String> = self.get_header_ref(COOKIE)?;
+        for header_value in values {
+            if let Some(found) = Cookie::find_value(header_value, key_ref) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    #[inline(always)]
     pub fn try_get_cookie<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
-        self.try_get_cookies()
-            .and_then(|cookies: HashMapXxHash3_64<String, String>| {
-                cookies.get(key.as_ref()).cloned()
-            })
+        self.try_get_cookie_ref(key).map(str::to_owned)
     }
     #[inline(always)]
     pub fn get_cookie<K>(&self, key: K) -> String
@@ -32500,29 +34941,43 @@ plugin is held to the same rules as the framework.
 | `hyperlane-plugin-tracing`         | `plugin/tracing`         | `-130` / `90`           | lock-free 128-bit W3C `traceparent`/`tracestate`, `X-Request-Id`, `Server-Timing`, pluggable `SpanExporter`                                               |
 | `hyperlane-plugin-ip-filter`       | `plugin/ip_filter`       | `-125` / —              | anti-spoofing right-to-left proxy peeling (`XFF`/`Forwarded`/`X-Real-IP`), `ClientIp` `Context` attr, `/8` radix IPv4/IPv6 CIDR filter, prebuilt `403`    |
 | `hyperlane-plugin-logger`          | `plugin/logger`          | `-120` / `100`          | non-blocking buffered console/file logging, Plain/JSON formats, `LogSink` trait, CRLF/ANSI sanitization                                                   |
+| `hyperlane-plugin-audit`           | `plugin/audit`           | `-118` / `92`           | tamper-evident SHA-256 hash-chained security audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction                                    |
 | `hyperlane-plugin-metrics`         | `plugin/metrics`         | `-115` / `95`           | lock-free atomic counters, gauges, latency histograms, Prometheus 0.0.4 `/metrics` scrape endpoint                                                        |
+| `hyperlane-plugin-timeout`         | `plugin/timeout`         | `-112` / `82`           | global + per-prefix request deadline budgets, `X-Request-Timeout` clamping, `timeout_future`, automatic `504` conversion                                  |
 | `hyperlane-plugin-health`          | `plugin/health`          | `-110` / —              | `/healthz`, `/livez`, `/readyz` probes with concurrent async `HealthCheck`, timeouts, snapshot cache, drain flag                                          |
+| `hyperlane-plugin-maintenance`     | `plugin/maintenance`     | `-109` / —              | lock-free atomic live `Active`/`ReadOnly`/`Maintenance` mode toggle, path & constant-time bypass tokens, prebuilt `503`                                   |
 | `hyperlane-plugin-concurrency`     | `plugin/concurrency`     | `-108` / `85`           | lock-free atomic global + prefix concurrency limiter, AIMD adaptive load shedding, optional `Semaphore` wait queue, RAII `Context` permit, prebuilt `503` |
+| `hyperlane-plugin-body-limit`      | `plugin/body_limit`      | `-106` / —              | global, segment-bounded per-prefix & per-MIME request payload limits checking body + `Content-Length`, prebuilt `413`                                     |
 | `hyperlane-plugin-security`        | `plugin/security`        | `-105` / `-75`          | prebuilt HSTS/CSP/COOP/COEP/CORP/Referrer headers, stateless HMAC-SHA256 CSRF, host/URI/body/traversal guards, `SecurityRule`                             |
+| `hyperlane-plugin-compression`     | `plugin/compression`     | `-104` / `-55`          | full-duplex bounded request decompression (`br`/`gzip`/`deflate`) + `Accept-Encoding` response negotiation, MIME exclusions, `Vary` merging               |
 | `hyperlane-plugin-rewrite`         | `plugin/rewrite`         | `-102` / —              | canonical host/HTTPS redirect (`X-Forwarded-Proto`), slash normalization, `O(1)` `XxHash3_64` static table, segment-bounded prefix & compiled regex rules |
 | `hyperlane-plugin-cors`            | `plugin/cors`            | `-100` / `-80`          | precompiled zero-alloc CORS headers, exact/suffix/predicate origin matching, credentials safety guard, `OPTIONS` preflight                                |
+| `hyperlane-plugin-tenant`          | `plugin/tenant`          | `-98` / —               | multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver`, `TenantContext`, prebuilt `400`/`403`/`404`                        |
 | `hyperlane-plugin-rate-limit`      | `plugin/rate_limit`      | `-95` / —               | 64-shard lock-free atomic GCRA & fixed-window limiter, bounded key store, `KeyExtractor`/`RateLimitStore` traits, RFC `RateLimit-*` headers               |
 | `hyperlane-plugin-circuit-breaker` | `plugin/circuit_breaker` | `-92` / `88`            | route/prefix-scoped lock-free atomic sliding-window HTTP circuit breaker (`Closed`/`Open`/`HalfOpen` probe gating), status predicate, prebuilt `503`      |
 | `hyperlane-plugin-auth`            | `plugin/auth`            | `-90` / —               | pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, extensible async `Authenticator`                                         |
+| `hyperlane-plugin-canary`          | `plugin/canary`          | `-88` / `-68`           | feature flags, A/B experiments & deterministic `XxHash3_64` basis-point sticky rollouts, forced overrides, `X-Variant` + `Vary`                           |
 | `hyperlane-plugin-session`         | `plugin/session`         | `-85` / `-70`           | 64-shard bounded `InMemorySessionStore` + pluggable `SessionStore`, HMAC-SHA256 signed cookies, dirty-tracked reads, `regenerate_id()`                    |
 | `hyperlane-plugin-cache`           | `plugin/cache`           | `-80` / `-65`           | 64-shard bounded cache, single-flight stampede coalescing, pluggable `CacheStore`, HTTP `Cache-Control`/`Age`/`X-Cache`                                   |
 | `hyperlane-plugin-idempotency`     | `plugin/idempotency`     | `-78` / `-60`           | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint (`422`), 64-shard bounded + async store, `InFlight` guard (`409`), zero-copy replay   |
+| `hyperlane-plugin-multipart`       | `plugin/multipart`       | `-76` / —               | bounded RFC 7578 `multipart/form-data` guard, traversal-proof filename sanitization, magic-byte MIME sniffing, prebuilt `400`/`413`/`415`                 |
+| `hyperlane-plugin-etag`            | `plugin/etag`            | `-72` / `-58`           | strong/weak `XxHash3_64` ETags, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) optimistic concurrency via `EtagValidator`                        |
 | `hyperlane-plugin-rpc`             | `plugin/rpc`             | `-70` / —               | JSON-RPC 2.0 `XxHash3_64` router, concurrent batch/notification dispatch, DoS caps, `RpcInterceptor`, `RpcHook`                                           |
 | `hyperlane-plugin-grpc`            | `plugin/grpc`            | `-65` / —               | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`, `GrpcInterceptor`, `GrpcHook`                                |
+| `hyperlane-plugin-graphql`         | `plugin/graphql`         | `-62` / —               | zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` query/mutation resolvers                                   |
+| `hyperlane-plugin-problem-details` | `plugin/problem_details` | — / `-62`               | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer with `2xx`/`3xx` fast path                              |
 | `hyperlane-plugin-mcp`             | `plugin/mcp`             | `-60` / —               | Model Context Protocol Streamable HTTP server, `XxHash3_64` registries, 16-shard TTL sessions, `Origin` guard, `McpHook`                                  |
-| `hyperlane-plugin-webhook`         | `plugin/webhook`         | `-58` / —               | inbound HTTP webhook verifier, precomputed-midstate pure-Rust HMAC-SHA256 (Hex/Base64/Stripe), secret rotation, skew guard, 64-shard TTL replay cache     |
+| `hyperlane-plugin-webhook`         | `plugin/webhook`         | `-58` / —               | inbound HTTP webhook verifier, precomputed-midstate pure-Rust HMAC-SHA256 (Hex/Base64/Stripe), skew guard, 64-shard TTL replay cache                      |
 | `hyperlane-plugin-static-files`    | `plugin/static_files`    | `-55` / —               | traversal-proof static server, `FileExtension` MIME table, 64-shard hot-file cache, `.br`/`.gz` sidecars, `ETag`/`304`, `Range` `206`/`416`, SPA fallback |
+| `hyperlane-plugin-openapi`         | `plugin/openapi`         | `-52` / —               | OpenAPI 3.1.0 builder, pre-serialized ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` HTML API explorer                             |
 | `hyperlane-plugin-gateway`         | `plugin/gateway`         | `-50` / —               | reverse proxy & API gateway with pooled H1/H2 `http-request`, RR/Weighted/LC/P2C balancing, circuit breaker, lock-free GCRA limiter, `GatewayInterceptor` |
 | `hyperlane-plugin-negotiate`       | `plugin/negotiate`       | explicit                | `Accept-Encoding` compression negotiation and conditional `304 Not Modified` strong/weak ETag validation                                                  |
 | `hyperlane-plugin-shutdown`        | `plugin/shutdown`        | control hook            | graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII `ShutdownGuard` draining, LIFO async `ShutdownCallback` hooks                          |
 | `hyperlane-plugin-websocket`       | `plugin/websocket`       | route helper            | WebSocket room broadcast with lag recovery, connection lifecycle hooks, and opt-in `WebSocketPlugin`                                                      |
 | `hyperlane-plugin-sse`             | `plugin/sse`             | route helper            | WHATWG Server-Sent Events framing, CRLF sanitization, 64-shard topic pub/sub, `Last-Event-ID` replay, heartbeats                                          |
 | `hyperlane-plugin-mq`              | `plugin/mq`              | broker                  | pluggable `MessageBroker` trait and 64-shard `InMemoryBroker` with consumer groups, TTL, retries, $O(\log N)$ deadline heap, DLQ                          |
+| `hyperlane-plugin-env`             | `plugin/env`             | startup config          | zero-dep `.env` parser, layered typed environment loader, redacting `SecretValue` & `HYPERLANE_*` `ServerConfig` builder                                  |
+| `hyperlane-plugin-scheduler`       | `plugin/scheduler`       | background jobs         | async interval & 5-field UTC cron job scheduler with lock-free overlap guard, panic isolation, atomic metrics & graceful shutdown                         |
 ## The plugins, in the order they are worth building
 ### P0 - the ground every service needs
 | plugin                      | what it gives                                                                                                               |
@@ -32609,6 +35064,441 @@ application calls. Everything else is private.
   needs it set before the server starts, and that is a second thing the
   application has to remember. A single configuration entry point would be
   better than one per plugin, and it is a decision, not an implementation.
+# Path: hyperlane/plugin/timeout/README.md
+# hyperlane-plugin-timeout
+Global and per-route request deadline budgets for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Longest-prefix route timeout overrides with optional `0` (disabled) exemption for streaming routes.
+- Optional `X-Request-Timeout` header clamping (clients may tighten but never extend server budgets).
+- Attaches `RequestDeadline` to `Context` for handlers and exposes `timeout_future(ctx, fut)`.
+- Automatic `504 Gateway Timeout` conversion when deadlines expire before response serialization.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`-112` / `82`).
+# Path: hyperlane/plugin/timeout/tests/mod.rs
+```rust
+mod timeout;
+use super::*;
+use std::collections::VecDeque;
+use hyperlane::tokio;
+```
+# Path: hyperlane/plugin/timeout/tests/timeout/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/timeout/tests/timeout/fn.rs
+```rust
+use super::*;
+fn put_req_header(req: &mut Request, key: &str, value: &str) {
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), dq);
+}
+#[test]
+fn test_timeout_budget_resolution_and_clamping() {
+    let config: TimeoutConfig = TimeoutConfig::default()
+        .with_default_timeout_ms(10_000)
+        .with_prefix_timeout("/reports", 60_000)
+        .with_prefix_timeout("/stream", 0);
+    let plugin: TimeoutPlugin = TimeoutPlugin::new(config);
+    let mut default_req: Request = Request::default();
+    default_req.set_path("/api/users".to_owned());
+    assert_eq!(plugin.resolve_budget_ms(&default_req), 10_000);
+    let mut clamped_req: Request = Request::default();
+    clamped_req.set_path("/api/users".to_owned());
+    put_req_header(&mut clamped_req, "x-request-timeout", "2s");
+    assert_eq!(plugin.resolve_budget_ms(&clamped_req), 2_000);
+    let mut inflated_req: Request = Request::default();
+    inflated_req.set_path("/api/users".to_owned());
+    put_req_header(&mut inflated_req, "x-request-timeout", "999999");
+    assert_eq!(plugin.resolve_budget_ms(&inflated_req), 10_000);
+    let mut report_req: Request = Request::default();
+    report_req.set_path("/reports/monthly".to_owned());
+    assert_eq!(plugin.resolve_budget_ms(&report_req), 60_000);
+    let mut stream_req: Request = Request::default();
+    stream_req.set_path("/stream/events".to_owned());
+    assert_eq!(plugin.resolve_budget_ms(&stream_req), 0);
+}
+#[tokio::test]
+async fn test_timeout_future_helper() {
+    let mut ctx: Context = Context::default();
+    ctx.set_attribute(
+        ATTR_REQUEST_DEADLINE,
+        RequestDeadline::from_instant(Instant::now(), 25),
+    );
+    let fast: Result<u32, TimeoutError> = timeout_future(&ctx, async { 42u32 }).await;
+    assert_eq!(fast, Ok(42));
+    let slow: Result<u32, TimeoutError> = timeout_future(&ctx, async {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        7u32
+    })
+    .await;
+    assert_eq!(slow, Err(TimeoutError::DeadlineExceeded));
+}
+```
+# Path: hyperlane/plugin/timeout/src/impl.rs
+```rust
+use super::*;
+impl Display for TimeoutError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(ERR_DEADLINE_EXCEEDED)
+    }
+}
+impl Error for TimeoutError {}
+impl PrefixTimeout {
+    pub fn new<P>(prefix: P, timeout_ms: u64) -> Self
+    where
+        P: Into<String>,
+    {
+        Self {
+            prefix: prefix.into(),
+            timeout_ms,
+        }
+    }
+}
+impl RequestDeadline {
+    #[inline(always)]
+    pub fn from_instant(now: Instant, budget_ms: u64) -> Self {
+        let dur: Duration = Duration::from_millis(budget_ms);
+        let deadline: Instant = now.checked_add(dur).unwrap_or(now);
+        Self {
+            started_at: now,
+            deadline,
+            budget_ms,
+        }
+    }
+    #[inline]
+    pub fn from_context(ctx: &Context) -> Option<Self> {
+        ctx.try_get_attribute::<Self, _>(ATTR_REQUEST_DEADLINE)
+    }
+    #[inline(always)]
+    pub fn remaining(&self) -> Duration {
+        self.get_deadline()
+            .saturating_duration_since(Instant::now())
+    }
+    #[inline(always)]
+    pub fn elapsed(&self) -> Duration {
+        self.get_started_at().elapsed()
+    }
+    #[inline(always)]
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.get_deadline()
+    }
+}
+impl Default for TimeoutConfig {
+    fn default() -> Self {
+        Self {
+            default_timeout_ms: DEFAULT_TIMEOUT_MS,
+            prefix_timeouts: Vec::new(),
+            honor_client_header: true,
+            client_header_name: DEFAULT_TIMEOUT_HEADER.to_owned(),
+            expose_remaining_header: false,
+            timeout_status: HttpStatus::GatewayTimeout,
+            timeout_content_type: DEFAULT_TIMEOUT_CONTENT_TYPE.to_owned(),
+            timeout_body: DEFAULT_TIMEOUT_BODY.to_vec(),
+        }
+    }
+}
+impl TimeoutConfig {
+    pub fn with_default_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.set_default_timeout_ms(timeout_ms);
+        self
+    }
+    pub fn with_prefix_timeout<P>(mut self, prefix: P, timeout_ms: u64) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_prefix_timeouts()
+            .push(PrefixTimeout::new(prefix, timeout_ms));
+        self
+    }
+    pub fn with_honor_client_header(mut self, enabled: bool) -> Self {
+        self.set_honor_client_header(enabled);
+        self
+    }
+    pub fn with_expose_remaining_header(mut self, enabled: bool) -> Self {
+        self.set_expose_remaining_header(enabled);
+        self
+    }
+}
+impl TimeoutPlugin {
+    pub fn new(config: TimeoutConfig) -> Self {
+        let mut prefix_rules: Vec<(String, u64)> = config
+            .get_prefix_timeouts()
+            .iter()
+            .map(|r: &PrefixTimeout| (normalize_prefix(r.get_prefix()), r.get_timeout_ms()))
+            .collect();
+        prefix_rules.sort_by_key(|a: &(String, u64)| Reverse(a.0.len()));
+        let client_header_lower: String =
+            config.get_client_header_name().trim().to_ascii_lowercase();
+        Self {
+            config,
+            prefix_rules: prefix_rules.into_boxed_slice(),
+            client_header_lower,
+        }
+    }
+    pub fn init(config: TimeoutConfig) -> &'static Self {
+        TIMEOUT_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        TIMEOUT_PLUGIN.get()
+    }
+    pub fn get_config(&self) -> &TimeoutConfig {
+        let Self { config, .. } = self;
+        config
+    }
+    #[inline]
+    pub fn resolve_budget_ms(&self, request: &Request) -> u64 {
+        let Self {
+            config,
+            prefix_rules,
+            client_header_lower,
+            ..
+        } = self;
+        let mut base_ms: u64 = config.get_default_timeout_ms();
+        if !prefix_rules.is_empty() {
+            let path: &str = request.get_path();
+            for (prefix, ms) in prefix_rules.iter() {
+                if path_matches_prefix(path, prefix) {
+                    base_ms = *ms;
+                    break;
+                }
+            }
+        }
+        if base_ms == 0 {
+            return 0;
+        }
+        if config.get_honor_client_header()
+            && !client_header_lower.is_empty()
+            && let Some(values) = request.get_headers().get(client_header_lower.as_str())
+            && let Some(raw) = values.back()
+            && let Some(client_ms) = parse_timeout_header_ms(raw)
+        {
+            return base_ms.min(client_ms);
+        }
+        base_ms
+    }
+    pub fn apply_timeout_response(&self, response: &mut Response) {
+        let Self { config, .. } = self;
+        response
+            .set_status_code(config.get_timeout_status().code())
+            .set_header(CONTENT_TYPE, config.get_timeout_content_type())
+            .set_body(config.get_timeout_body().clone());
+    }
+}
+impl ServerHook for TimeoutRequestHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = TimeoutPlugin::get() else {
+            return Status::Continue;
+        };
+        let budget_ms: u64 = plugin.resolve_budget_ms(ctx.get_request());
+        if budget_ms > 0 {
+            let deadline: RequestDeadline =
+                RequestDeadline::from_instant(Instant::now(), budget_ms);
+            ctx.set_attribute(ATTR_REQUEST_DEADLINE, deadline);
+        }
+        Status::Continue
+    }
+}
+impl ServerHook for TimeoutResponseHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = TimeoutPlugin::get() else {
+            return Status::Continue;
+        };
+        let Some(deadline) = ctx.try_get_attribute_ref::<RequestDeadline, _>(ATTR_REQUEST_DEADLINE)
+        else {
+            return Status::Continue;
+        };
+        if deadline.is_expired() {
+            plugin.apply_timeout_response(ctx.get_mut_response());
+        } else if plugin.get_config().get_expose_remaining_header() {
+            let mut rem_ms: u64 = deadline.remaining().as_millis().min(u64::MAX as u128) as u64;
+            let mut buf: [u8; 20] = [0u8; 20];
+            let mut pos: usize = buf.len();
+            if rem_ms == 0 {
+                pos -= 1;
+                buf[pos] = b'0';
+            } else {
+                while rem_ms > 0 {
+                    pos -= 1;
+                    buf[pos] = b'0' + ((rem_ms % 10) as u8);
+                    rem_ms /= 10;
+                }
+            }
+            if let Ok(rem_str) = from_utf8(&buf[pos..]) {
+                ctx.get_mut_response()
+                    .set_header(HEADER_TIMEOUT_REMAINING_MS, rem_str);
+            }
+        }
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/timeout/src/enum.rs
+```rust
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimeoutError {
+    DeadlineExceeded,
+}
+```
+# Path: hyperlane/plugin/timeout/src/static.rs
+```rust
+use super::*;
+pub(crate) static TIMEOUT_PLUGIN: OnceLock<TimeoutPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/timeout/src/const.rs
+```rust
+pub const ATTR_REQUEST_DEADLINE: &str = "hyperlane_plugin_timeout.deadline";
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_TIMEOUT_HEADER: &str = "x-request-timeout";
+pub const HEADER_TIMEOUT_REMAINING_MS: &str = "x-timeout-remaining-ms";
+pub const DEFAULT_TIMEOUT_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub const DEFAULT_TIMEOUT_BODY: &[u8] =
+    br#"{"error":"gateway_timeout","message":"request deadline exceeded"}"#;
+pub(crate) const ERR_DEADLINE_EXCEEDED: &str = "request deadline exceeded";
+pub(crate) const ROOT_SLASH: &str = "/";
+```
+# Path: hyperlane/plugin/timeout/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct PrefixTimeout {
+    pub(crate) prefix: String,
+    #[get(type(copy))]
+    pub(crate) timeout_ms: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, Getter, PartialEq)]
+pub struct RequestDeadline {
+    #[get(type(copy))]
+    pub(crate) started_at: Instant,
+    #[get(type(copy))]
+    pub(crate) deadline: Instant,
+    #[get(type(copy))]
+    pub(crate) budget_ms: u64,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct TimeoutConfig {
+    #[get(type(copy))]
+    pub(crate) default_timeout_ms: u64,
+    pub(crate) prefix_timeouts: Vec<PrefixTimeout>,
+    #[get(type(copy))]
+    pub(crate) honor_client_header: bool,
+    pub(crate) client_header_name: String,
+    #[get(type(copy))]
+    pub(crate) expose_remaining_header: bool,
+    #[get(type(copy))]
+    pub(crate) timeout_status: HttpStatus,
+    pub(crate) timeout_content_type: String,
+    pub(crate) timeout_body: Vec<u8>,
+}
+#[derive(Clone, Debug)]
+pub struct TimeoutPlugin {
+    pub(crate) config: TimeoutConfig,
+    pub(crate) prefix_rules: Box<[(String, u64)]>,
+    pub(crate) client_header_lower: String,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-112)]
+pub struct TimeoutRequestHook;
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(82)]
+pub struct TimeoutResponseHook;
+```
+# Path: hyperlane/plugin/timeout/src/fn.rs
+```rust
+use super::*;
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+        return ROOT_SLASH.to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+#[inline]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_SLASH {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        rest.is_empty() || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+pub fn parse_timeout_header_ms(raw: &str) -> Option<u64> {
+    let trimmed: &str = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ms: u64 = if let Some(s) = trimmed.strip_suffix("ms") {
+        s.trim().parse::<u64>().ok()?
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        s.trim().parse::<u64>().ok()?.saturating_mul(1000)
+    } else {
+        trimmed.parse::<u64>().ok()?
+    };
+    if ms == 0 { None } else { Some(ms) }
+}
+pub async fn timeout_future<F, T>(ctx: &Context, future: F) -> Result<T, TimeoutError>
+where
+    F: Future<Output = T>,
+{
+    let Some(deadline) = RequestDeadline::from_context(ctx) else {
+        return Ok(future.await);
+    };
+    let remaining: Duration = deadline.remaining();
+    if remaining.is_zero() {
+        return Err(TimeoutError::DeadlineExceeded);
+    }
+    timeout(remaining, future)
+        .await
+        .map_err(|_| TimeoutError::DeadlineExceeded)
+}
+```
+# Path: hyperlane/plugin/timeout/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
+pub(crate) use r#static::*;
+use std::{
+    cmp::Reverse,
+    error::Error,
+    fmt::{self, Display, Formatter},
+    future::Future,
+    str::from_utf8,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+use {
+    hyperlane::{
+        CONTENT_TYPE, Context, HttpStatus, Request, Response, ServerHook, Status, Stream,
+        tokio::time::timeout,
+    },
+    lombok_macros::*,
+};
+```
 # Path: hyperlane/plugin/metrics/README.md
 <div align="center">
 # hyperlane-plugin-metrics
@@ -33235,8 +36125,7 @@ impl ServerHook for MetricsRequestHook {
                     .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
                     .set_body(body);
             }
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         plugin.get_registry().record_request_start();
@@ -33253,7 +36142,8 @@ impl ServerHook for MetricsResponseHook {
         let Some(plugin) = MetricsPlugin::get() else {
             return Status::Continue;
         };
-        let Some(started_at) = ctx.try_get_attribute::<Instant, _>(ATTR_METRICS_STARTED_AT) else {
+        let Some(started_at) = ctx.try_get_attribute_ref::<Instant, _>(ATTR_METRICS_STARTED_AT)
+        else {
             return Status::Continue;
         };
         let status: usize = ctx.get_response().get_status_code();
@@ -33518,6 +36408,1285 @@ use {
     hyperlane::{
         AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus,
         Request, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+    },
+    lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/audit/README.md
+# hyperlane-plugin-audit
+Tamper-evident SHA-256 hash-chained security audit trail middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Cryptographic SHA-256 hash chaining (`prev_hash` -> `entry_hash`) with `verify_audit_chain()`.
+- Automatic redaction of sensitive headers (`Authorization`, `Cookie`, and custom names).
+- Method and path prefix filtering (`mutations_only`, `include_prefixes`, `exclude_prefixes`).
+- Bounded `InMemoryAuditSink` ring buffer plus pluggable `AuditSink` trait.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`-118` / `92`).
+# Path: hyperlane/plugin/audit/tests/mod.rs
+```rust
+mod audit;
+use super::*;
+```
+# Path: hyperlane/plugin/audit/tests/audit/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/audit/tests/audit/fn.rs
+```rust
+use super::*;
+fn put_req_header(req: &mut Request, key: &str, value: &str) {
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), dq);
+}
+#[test]
+fn test_audit_hash_chain_redaction_and_tamper_detection() {
+    let config: AuditConfig = AuditConfig::default()
+        .with_mutations_only(true)
+        .with_exclude_prefixes(["/healthz"])
+        .with_capture_headers(["authorization", "x-client"]);
+    let plugin: AuditPlugin = AuditPlugin::new(config);
+    let mut get_ctx: Context = Context::default();
+    get_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/api/orders".to_owned());
+    assert!(!plugin.should_audit(get_ctx.get_request()));
+    let mut ctx1: Context = Context::default();
+    ctx1.get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/api/orders".to_owned());
+    put_req_header(ctx1.get_mut_request(), "authorization", "Bearer secret-jwt");
+    put_req_header(ctx1.get_mut_request(), "x-client", "web-app");
+    ctx1.get_mut_response().set_status_code(201);
+    set_audit_actor(&mut ctx1, "user:42");
+    set_audit_action(&mut ctx1, "order.create");
+    let r1: AuditRecord = plugin.record_context(&ctx1);
+    let mut ctx2: Context = Context::default();
+    ctx2.get_mut_request()
+        .set_method(Method::Delete)
+        .set_path("/api/orders/9".to_owned());
+    ctx2.get_mut_response().set_status_code(204);
+    let r2: AuditRecord = plugin.record_context(&ctx2);
+    assert_eq!(r1.get_prev_hash(), AUDIT_GENESIS_HASH);
+    assert_eq!(r2.get_prev_hash(), r1.get_entry_hash());
+    assert_eq!(r1.get_actor(), "user:42");
+    assert_eq!(r1.get_action(), "order.create");
+    assert!(
+        r1.get_headers()
+            .iter()
+            .any(|(k, v): &(String, String)| k == "authorization" && v == REDACTED_VALUE)
+    );
+    let mut snap: Vec<AuditRecord> = plugin.memory_sink().unwrap().snapshot();
+    assert!(verify_audit_chain(&snap));
+    snap[0].status_code = 500;
+    assert!(!verify_audit_chain(&snap));
+}
+```
+# Path: hyperlane/plugin/audit/src/impl.rs
+```rust
+use super::*;
+impl AuditSha256 {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: SHA256_H0,
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn update_byte(&mut self, byte: u8) {
+        let Self {
+            state,
+            block,
+            block_len,
+            total_bytes,
+        } = self;
+        *total_bytes = total_bytes.wrapping_add(1);
+        block[*block_len] = byte;
+        *block_len += 1;
+        if *block_len == 64 {
+            sha256_compress(state, block);
+            *block_len = 0;
+        }
+    }
+    #[inline]
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let Self {
+            state,
+            block,
+            block_len,
+            total_bytes,
+        } = self;
+        *total_bytes = total_bytes.wrapping_add(data.len() as u64);
+        if *block_len > 0 {
+            let need: usize = 64 - *block_len;
+            if data.len() < need {
+                block[*block_len..*block_len + data.len()].copy_from_slice(data);
+                *block_len += data.len();
+                return;
+            }
+            block[*block_len..64].copy_from_slice(&data[..need]);
+            sha256_compress(state, block);
+            *block_len = 0;
+            data = &data[need..];
+        }
+        let (chunks, rem): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
+        for chunk in chunks {
+            sha256_compress(state, chunk);
+        }
+        if !rem.is_empty() {
+            block[..rem.len()].copy_from_slice(rem);
+            *block_len = rem.len();
+        }
+    }
+    #[inline]
+    pub(crate) fn finalize_hex(self) -> [u8; 64] {
+        let Self {
+            mut state,
+            mut block,
+            block_len,
+            total_bytes,
+        } = self;
+        let bit_len: u64 = total_bytes.wrapping_mul(8);
+        block[block_len] = 0x80;
+        if block_len < 56 {
+            block[block_len + 1..56].fill(0);
+            block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress(&mut state, &block);
+        } else {
+            block[block_len + 1..64].fill(0);
+            sha256_compress(&mut state, &block);
+            let mut last_block: [u8; 64] = [0u8; 64];
+            last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress(&mut state, &last_block);
+        }
+        let mut out: [u8; 64] = [0u8; 64];
+        let mut pos: usize = 0;
+        for word in state {
+            for byte in word.to_be_bytes() {
+                out[pos] = HEX_LOWER[(byte >> 4) as usize];
+                out[pos + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+                pos += 2;
+            }
+        }
+        out
+    }
+}
+impl InMemoryAuditSink {
+    pub fn new(capacity: usize) -> Self {
+        let cap: usize = capacity.max(1);
+        Self {
+            capacity: cap,
+            records: Mutex::new(VecDeque::with_capacity(cap.min(256))),
+        }
+    }
+    pub fn snapshot(&self) -> Vec<AuditRecord> {
+        let Self { records, .. } = self;
+        match records.lock() {
+            Ok(guard) => guard.iter().cloned().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+    pub fn len(&self) -> usize {
+        let Self { records, .. } = self;
+        match records.lock() {
+            Ok(guard) => guard.len(),
+            Err(_) => 0,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn clear(&self) {
+        let Self { records, .. } = self;
+        if let Ok(mut guard) = records.lock() {
+            guard.clear();
+        }
+    }
+}
+impl AuditSink for InMemoryAuditSink {
+    fn record(&self, event: AuditRecord) {
+        let Self {
+            capacity, records, ..
+        } = self;
+        let evicted: Option<AuditRecord> = if let Ok(mut guard) = records.lock() {
+            let old: Option<AuditRecord> = if guard.len() >= *capacity {
+                guard.pop_front()
+            } else {
+                None
+            };
+            guard.push_back(event);
+            old
+        } else {
+            None
+        };
+        drop(evicted);
+    }
+}
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            mutations_only: true,
+            include_prefixes: Vec::new(),
+            exclude_prefixes: Vec::new(),
+            capture_headers: Vec::new(),
+            redact_headers: vec![AUTHORIZATION.to_owned(), COOKIE.to_owned()],
+            request_id_header: DEFAULT_REQUEST_ID_HEADER.to_owned(),
+            in_memory_capacity: DEFAULT_AUDIT_CAPACITY,
+        }
+    }
+}
+impl AuditConfig {
+    pub fn with_mutations_only(mut self, enabled: bool) -> Self {
+        self.set_mutations_only(enabled);
+        self
+    }
+    pub fn with_include_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_include_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+    pub fn with_exclude_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exclude_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+    pub fn with_capture_headers<I, S>(mut self, headers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_capture_headers(headers.into_iter().map(Into::into).collect());
+        self
+    }
+}
+impl AuditPlugin {
+    pub fn new(config: AuditConfig) -> Self {
+        let mem: Arc<InMemoryAuditSink> =
+            Arc::new(InMemoryAuditSink::new(config.get_in_memory_capacity()));
+        let sink: Arc<dyn AuditSink> = Arc::clone(&mem) as Arc<dyn AuditSink>;
+        Self::build(config, sink, Some(mem))
+    }
+    pub fn with_sink(config: AuditConfig, sink: Arc<dyn AuditSink>) -> Self {
+        Self::build(config, sink, None)
+    }
+    fn build(
+        config: AuditConfig,
+        sink: Arc<dyn AuditSink>,
+        memory_sink: Option<Arc<InMemoryAuditSink>>,
+    ) -> Self {
+        let include_prefixes: Box<[String]> = config
+            .get_include_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let exclude_prefixes: Box<[String]> = config
+            .get_exclude_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let capture_headers_lower: Box<[String]> = config
+            .get_capture_headers()
+            .iter()
+            .map(|h: &String| h.trim().to_ascii_lowercase())
+            .filter(|h: &String| !h.is_empty())
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let redact_headers_lower: Box<[String]> = config
+            .get_redact_headers()
+            .iter()
+            .map(|h: &String| h.trim().to_ascii_lowercase())
+            .filter(|h: &String| !h.is_empty())
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let request_id_header_lower: String =
+            config.get_request_id_header().trim().to_ascii_lowercase();
+        Self {
+            config,
+            include_prefixes,
+            exclude_prefixes,
+            capture_headers_lower,
+            redact_headers_lower,
+            request_id_header_lower,
+            seq: AtomicU64::new(1),
+            last_hash: Mutex::new(AUDIT_GENESIS_BYTES),
+            sink,
+            memory_sink,
+        }
+    }
+    pub fn init(config: AuditConfig) -> &'static Self {
+        AUDIT_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    pub fn init_with_sink(config: AuditConfig, sink: Arc<dyn AuditSink>) -> &'static Self {
+        AUDIT_PLUGIN.get_or_init(|| Self::with_sink(config, sink))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        AUDIT_PLUGIN.get()
+    }
+    pub fn memory_sink(&self) -> Option<&Arc<InMemoryAuditSink>> {
+        let Self { memory_sink, .. } = self;
+        memory_sink.as_ref()
+    }
+    #[inline]
+    pub fn should_audit(&self, request: &Request) -> bool {
+        let Self {
+            config,
+            include_prefixes,
+            exclude_prefixes,
+            ..
+        } = self;
+        if config.get_mutations_only() && !is_mutating_method(request.get_method()) {
+            return false;
+        }
+        let path: &str = request.get_path();
+        if exclude_prefixes
+            .iter()
+            .any(|p: &String| path_matches_prefix(path, p))
+        {
+            return false;
+        }
+        if !include_prefixes.is_empty()
+            && !include_prefixes
+                .iter()
+                .any(|p: &String| path_matches_prefix(path, p))
+        {
+            return false;
+        }
+        true
+    }
+    #[inline]
+    fn build_record_for_context(&self, ctx: &Context) -> AuditRecord {
+        let Self {
+            capture_headers_lower,
+            redact_headers_lower,
+            request_id_header_lower,
+            seq,
+            last_hash,
+            ..
+        } = self;
+        let request: &Request = ctx.get_request();
+        let latency_us: u64 = ctx
+            .try_get_attribute_ref::<Instant, _>(ATTR_AUDIT_START)
+            .map(|started: &Instant| started.elapsed().as_micros() as u64)
+            .unwrap_or(0);
+        let actor_ref: &str = ctx
+            .try_get_attribute_ref::<String, _>(ATTR_AUDIT_ACTOR)
+            .map(String::as_str)
+            .unwrap_or(ANONYMOUS_ACTOR);
+        let action_ref: &str = ctx
+            .try_get_attribute_ref::<String, _>(ATTR_AUDIT_ACTION)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let request_id_ref: &str = if request_id_header_lower.is_empty() {
+            EMPTY_STR
+        } else {
+            request
+                .get_headers()
+                .get(request_id_header_lower.as_str())
+                .and_then(|vals: &VecDeque<String>| vals.back())
+                .map(String::as_str)
+                .unwrap_or_default()
+        };
+        let headers: Vec<(String, String)> = if capture_headers_lower.is_empty() {
+            Vec::new()
+        } else {
+            let mut list: Vec<(String, String)> = Vec::with_capacity(capture_headers_lower.len());
+            for name in capture_headers_lower.iter() {
+                if let Some(vals) = request.get_headers().get(name.as_str())
+                    && let Some(val) = vals.back()
+                {
+                    let redacted: bool = redact_headers_lower
+                        .iter()
+                        .any(|r: &String| r.as_str() == name.as_str());
+                    let out_val: String = if redacted {
+                        REDACTED_VALUE.to_owned()
+                    } else {
+                        val.clone()
+                    };
+                    list.push((name.clone(), out_val));
+                }
+            }
+            list
+        };
+        let method_str: String = request.get_method().to_string();
+        let path_ref: &str = request.get_path();
+        let status_code: usize = ctx.get_response().get_status_code();
+        let sequence: u64 = seq.fetch_add(1, Ordering::Relaxed);
+        let timestamp_ms: u64 = current_unix_ms();
+        let (prev_bytes, digest_bytes): ([u8; 64], [u8; 64]) =
+            if let Ok(mut prev_guard) = last_hash.lock() {
+                let prev: [u8; 64] = *prev_guard;
+                let digest: [u8; 64] = compute_record_hash_bytes(
+                    (sequence, timestamp_ms, status_code),
+                    &prev,
+                    (&method_str, path_ref),
+                    (actor_ref, action_ref, request_id_ref),
+                );
+                *prev_guard = digest;
+                (prev, digest)
+            } else {
+                let prev: [u8; 64] = AUDIT_GENESIS_BYTES;
+                let digest: [u8; 64] = compute_record_hash_bytes(
+                    (sequence, timestamp_ms, status_code),
+                    &prev,
+                    (&method_str, path_ref),
+                    (actor_ref, action_ref, request_id_ref),
+                );
+                (prev, digest)
+            };
+        let prev_hash: String = from_utf8(&prev_bytes).unwrap_or_default().to_owned();
+        let entry_hash: String = from_utf8(&digest_bytes).unwrap_or_default().to_owned();
+        AuditRecord {
+            sequence,
+            timestamp_ms,
+            method: method_str,
+            path: path_ref.to_owned(),
+            status_code,
+            latency_us,
+            actor: actor_ref.to_owned(),
+            action: action_ref.to_owned(),
+            request_id: request_id_ref.to_owned(),
+            headers,
+            prev_hash,
+            entry_hash,
+        }
+    }
+    pub fn record_context(&self, ctx: &Context) -> AuditRecord {
+        let Self { sink, .. } = self;
+        let record: AuditRecord = self.build_record_for_context(ctx);
+        sink.record(record.clone());
+        record
+    }
+    #[inline]
+    pub(crate) fn record_context_hook(&self, ctx: &Context) {
+        let Self { sink, .. } = self;
+        let record: AuditRecord = self.build_record_for_context(ctx);
+        sink.record(record);
+    }
+}
+impl ServerHook for AuditRequestHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = AuditPlugin::get() else {
+            return Status::Continue;
+        };
+        if plugin.should_audit(ctx.get_request()) {
+            ctx.set_attribute(ATTR_AUDIT_START, Instant::now());
+        }
+        Status::Continue
+    }
+}
+impl ServerHook for AuditResponseHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = AuditPlugin::get() else {
+            return Status::Continue;
+        };
+        if plugin.should_audit(ctx.get_request()) {
+            plugin.record_context_hook(ctx);
+        }
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/audit/src/static.rs
+```rust
+use super::*;
+pub(crate) static AUDIT_PLUGIN: OnceLock<AuditPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/audit/src/const.rs
+```rust
+pub const ATTR_AUDIT_START: &str = "hyperlane_plugin_audit.start";
+pub const ATTR_AUDIT_ACTOR: &str = "hyperlane_plugin_audit.actor";
+pub const ATTR_AUDIT_ACTION: &str = "hyperlane_plugin_audit.action";
+pub const DEFAULT_AUDIT_CAPACITY: usize = 4096;
+pub const AUDIT_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+pub const REDACTED_VALUE: &str = "[REDACTED]";
+pub const ANONYMOUS_ACTOR: &str = "anonymous";
+pub const DEFAULT_REQUEST_ID_HEADER: &str = "x-request-id";
+pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const SHA256_H0: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+pub(crate) const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+pub(crate) const ROOT_SLASH: &str = "/";
+pub(crate) const EMPTY_STR: &str = "";
+pub(crate) const AUDIT_GENESIS_BYTES: [u8; 64] = [b'0'; 64];
+pub(crate) const AUDIT_FIELD_SEP: u8 = b'|';
+pub(crate) const U64_STACK_BUF_LEN: usize = 20;
+pub(crate) const ASCII_ZERO: u8 = b'0';
+```
+# Path: hyperlane/plugin/audit/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Debug, Deserialize, Eq, Getter, PartialEq, Serialize)]
+pub struct AuditRecord {
+    #[get(type(copy))]
+    pub(crate) sequence: u64,
+    #[get(type(copy))]
+    pub(crate) timestamp_ms: u64,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    #[get(type(copy))]
+    pub(crate) status_code: usize,
+    #[get(type(copy))]
+    pub(crate) latency_us: u64,
+    pub(crate) actor: String,
+    pub(crate) action: String,
+    pub(crate) request_id: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) prev_hash: String,
+    pub(crate) entry_hash: String,
+}
+#[derive(Debug)]
+pub struct InMemoryAuditSink {
+    pub(crate) capacity: usize,
+    pub(crate) records: Mutex<VecDeque<AuditRecord>>,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct AuditConfig {
+    #[get(type(copy))]
+    pub(crate) mutations_only: bool,
+    pub(crate) include_prefixes: Vec<String>,
+    pub(crate) exclude_prefixes: Vec<String>,
+    pub(crate) capture_headers: Vec<String>,
+    pub(crate) redact_headers: Vec<String>,
+    pub(crate) request_id_header: String,
+    #[get(type(copy))]
+    pub(crate) in_memory_capacity: usize,
+}
+pub struct AuditPlugin {
+    pub(crate) config: AuditConfig,
+    pub(crate) include_prefixes: Box<[String]>,
+    pub(crate) exclude_prefixes: Box<[String]>,
+    pub(crate) capture_headers_lower: Box<[String]>,
+    pub(crate) redact_headers_lower: Box<[String]>,
+    pub(crate) request_id_header_lower: String,
+    pub(crate) seq: AtomicU64,
+    pub(crate) last_hash: Mutex<[u8; 64]>,
+    pub(crate) sink: Arc<dyn AuditSink>,
+    pub(crate) memory_sink: Option<Arc<InMemoryAuditSink>>,
+}
+pub(crate) struct AuditSha256 {
+    pub(crate) state: [u32; 8],
+    pub(crate) block: [u8; 64],
+    pub(crate) block_len: usize,
+    pub(crate) total_bytes: u64,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-118)]
+pub struct AuditRequestHook;
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(92)]
+pub struct AuditResponseHook;
+```
+# Path: hyperlane/plugin/audit/src/fn.rs
+```rust
+use super::*;
+#[inline(always)]
+pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w: [u32; 64] = [0u32; 64];
+    for (i, slot) in w.iter_mut().enumerate().take(16usize) {
+        let j: usize = i * 4;
+        *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+    }
+    for i in 16..64usize {
+        let s0: u32 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1: u32 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let mut a: u32 = state[0];
+    let mut b: u32 = state[1];
+    let mut c: u32 = state[2];
+    let mut d: u32 = state[3];
+    let mut e: u32 = state[4];
+    let mut f: u32 = state[5];
+    let mut g: u32 = state[6];
+    let mut h: u32 = state[7];
+    for i in 0..64usize {
+        let s1: u32 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch: u32 = (e & f) ^ ((!e) & g);
+        let t1: u32 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0: u32 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+        let t2: u32 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+#[inline(always)]
+pub(crate) fn format_u64_bytes(mut value: u64, buf: &mut [u8; U64_STACK_BUF_LEN]) -> &[u8] {
+    if value == 0 {
+        buf[U64_STACK_BUF_LEN - 1] = ASCII_ZERO;
+        return &buf[U64_STACK_BUF_LEN - 1..];
+    }
+    let mut pos: usize = U64_STACK_BUF_LEN;
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = ASCII_ZERO + ((value % 10) as u8);
+        value /= 10;
+    }
+    &buf[pos..]
+}
+#[inline]
+pub(crate) fn compute_record_hash_bytes(
+    meta: (u64, u64, usize),
+    prev_hash: &[u8],
+    req: (&str, &str),
+    ctx_fields: (&str, &str, &str),
+) -> [u8; 64] {
+    let (sequence, timestamp_ms, status_code): (u64, u64, usize) = meta;
+    let (method, path): (&str, &str) = req;
+    let (actor, action, request_id): (&str, &str, &str) = ctx_fields;
+    let mut hasher: AuditSha256 = AuditSha256::new();
+    let mut num_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+    hasher.update(format_u64_bytes(sequence, &mut num_buf));
+    hasher.update_byte(AUDIT_FIELD_SEP);
+    hasher.update(format_u64_bytes(timestamp_ms, &mut num_buf));
+    hasher.update_byte(AUDIT_FIELD_SEP);
+    hasher.update(prev_hash);
+    hasher.update_byte(AUDIT_FIELD_SEP);
+    hasher.update(method.as_bytes());
+    hasher.update_byte(AUDIT_FIELD_SEP);
+    hasher.update(path.as_bytes());
+    hasher.update_byte(AUDIT_FIELD_SEP);
+    hasher.update(format_u64_bytes(status_code as u64, &mut num_buf));
+    hasher.update_byte(AUDIT_FIELD_SEP);
+    hasher.update(actor.as_bytes());
+    hasher.update_byte(AUDIT_FIELD_SEP);
+    hasher.update(action.as_bytes());
+    hasher.update_byte(AUDIT_FIELD_SEP);
+    hasher.update(request_id.as_bytes());
+    hasher.finalize_hex()
+}
+pub fn compute_record_hash(record: &AuditRecord) -> String {
+    let digest: [u8; 64] = compute_record_hash_bytes(
+        (
+            record.get_sequence(),
+            record.get_timestamp_ms(),
+            record.get_status_code(),
+        ),
+        record.get_prev_hash().as_bytes(),
+        (record.get_method(), record.get_path()),
+        (
+            record.get_actor(),
+            record.get_action(),
+            record.get_request_id(),
+        ),
+    );
+    from_utf8(&digest).unwrap_or_default().to_owned()
+}
+pub fn verify_audit_chain(records: &[AuditRecord]) -> bool {
+    let mut expected_prev: Option<&str> = None;
+    for rec in records {
+        if let Some(prev) = expected_prev
+            && rec.get_prev_hash().as_str() != prev
+        {
+            return false;
+        }
+        let recomputed: String = compute_record_hash(rec);
+        if recomputed != *rec.get_entry_hash() {
+            return false;
+        }
+        expected_prev = Some(rec.get_entry_hash().as_str());
+    }
+    true
+}
+#[inline]
+pub(crate) fn current_unix_ms() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as u64,
+        Err(_) => 0,
+    }
+}
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+        return ROOT_SLASH.to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+#[inline]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_SLASH {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        rest.is_empty() || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+#[inline(always)]
+pub(crate) fn is_mutating_method(method: &Method) -> bool {
+    !method.is_get() && !method.is_head() && !method.is_options()
+}
+pub fn set_audit_actor<S>(ctx: &mut Context, actor: S)
+where
+    S: Into<String>,
+{
+    ctx.set_attribute(ATTR_AUDIT_ACTOR, actor.into());
+}
+pub fn set_audit_action<S>(ctx: &mut Context, action: S)
+where
+    S: Into<String>,
+{
+    ctx.set_attribute(ATTR_AUDIT_ACTION, action.into());
+}
+```
+# Path: hyperlane/plugin/audit/src/trait.rs
+```rust
+use super::*;
+pub trait AuditSink: Send + Sync + 'static {
+    fn record(&self, event: AuditRecord);
+}
+```
+# Path: hyperlane/plugin/audit/src/lib.rs
+```rust
+mod r#const;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+mod r#trait;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*};
+pub(crate) use r#static::*;
+use std::{
+    collections::VecDeque,
+    str::from_utf8,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use {
+    hyperlane::{AUTHORIZATION, COOKIE, Context, Method, Request, ServerHook, Status, Stream},
+    lombok_macros::*,
+    serde::{Deserialize, Serialize},
+};
+```
+# Path: hyperlane/plugin/scheduler/README.md
+# hyperlane-plugin-scheduler
+Background async interval and 5-field cron job scheduler for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+# Path: hyperlane/plugin/scheduler/tests/mod.rs
+```rust
+mod scheduler;
+use super::*;
+use hyperlane::tokio;
+```
+# Path: hyperlane/plugin/scheduler/tests/scheduler/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/scheduler/tests/scheduler/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_cron_mask_parsing_and_next_tick() {
+    let mask: CronMask = CronMask::parse("*/15 9-17 * * 1-5").unwrap();
+    assert!(mask.matches_unix_secs(1_704_100_500));
+    let next: i64 = mask.next_unix_secs_after(1_704_100_500).unwrap();
+    assert_eq!(next, 1_704_101_400);
+    assert_eq!(
+        CronMask::parse("bad cron"),
+        Err(SchedulerError::InvalidCron)
+    );
+}
+#[tokio::test]
+async fn test_scheduler_interval_metrics_and_graceful_shutdown() {
+    let counter: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+    let counter_job: Arc<AtomicU64> = Arc::clone(&counter);
+    let mut scheduler: Scheduler = Scheduler::default();
+    let _: &mut Scheduler = scheduler
+        .add_interval_job(
+            "heartbeat",
+            Duration::from_millis(15),
+            true,
+            true,
+            move || {
+                let c: Arc<AtomicU64> = Arc::clone(&counter_job);
+                async move {
+                    let _: u64 = c.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+    let handle: SchedulerHandle = scheduler.start();
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    let snap: JobMetricsSnapshot = handle.job_metrics("heartbeat").unwrap();
+    assert!(snap.get_runs() >= 2);
+    assert_eq!(snap.get_successes(), snap.get_runs());
+    assert_eq!(snap.get_panics(), 0);
+    handle.shutdown().await;
+}
+```
+# Path: hyperlane/plugin/scheduler/src/impl.rs
+```rust
+use super::*;
+impl Display for SchedulerError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let msg: &str = match self {
+            Self::InvalidCron => ERR_INVALID_CRON,
+            Self::ZeroInterval => ERR_ZERO_INTERVAL,
+        };
+        f.write_str(msg)
+    }
+}
+impl Error for SchedulerError {}
+impl CronMask {
+    #[inline]
+    pub fn matches_unix_secs(&self, unix_secs: i64) -> bool {
+        let Self {
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+        } = self;
+        let epoch_days: i64 = unix_secs.div_euclid(86_400);
+        let sod: u32 = unix_secs.rem_euclid(86_400) as u32;
+        let hour: u32 = sod / 3600;
+        let minute: u32 = (sod % 3600) / 60;
+        let (_, month, day): (i32, u8, u8) = civil_from_days(epoch_days);
+        let dow: u8 = (epoch_days + 4).rem_euclid(7) as u8;
+        ((*minutes & (1u64 << minute)) != 0)
+            && ((*hours & (1u32 << hour)) != 0)
+            && ((*days & (1u32 << u32::from(day))) != 0)
+            && ((*months & (1u16 << u32::from(month))) != 0)
+            && ((*weekdays & (1u8 << u32::from(dow))) != 0)
+    }
+    pub fn next_unix_secs_after(&self, unix_secs: i64) -> Option<i64> {
+        let mut candidate: i64 = (unix_secs.div_euclid(60) + 1) * 60;
+        let max_steps: usize = 527_040;
+        for _ in 0..max_steps {
+            if self.matches_unix_secs(candidate) {
+                return Some(candidate);
+            }
+            candidate += 60;
+        }
+        None
+    }
+}
+impl JobMetrics {
+    pub fn snapshot(&self) -> JobMetricsSnapshot {
+        let Self {
+            runs,
+            successes,
+            failures,
+            panics,
+            skipped,
+        } = self;
+        JobMetricsSnapshot {
+            runs: runs.load(Ordering::Relaxed),
+            successes: successes.load(Ordering::Relaxed),
+            failures: failures.load(Ordering::Relaxed),
+            panics: panics.load(Ordering::Relaxed),
+            skipped: skipped.load(Ordering::Relaxed),
+        }
+    }
+}
+impl<F, Fut> JobHandler for FnJobHandler<F, Fut>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), String>> + Send + 'static,
+{
+    fn run(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+        let Self { func, .. } = self;
+        Box::pin(func())
+    }
+}
+impl Scheduler {
+    pub fn add_interval_job<N, F, Fut>(
+        &mut self,
+        name: N,
+        interval: Duration,
+        skip_if_running: bool,
+        run_immediately: bool,
+        func: F,
+    ) -> Result<&mut Self, SchedulerError>
+    where
+        N: Into<String>,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        if interval.is_zero() {
+            return Err(SchedulerError::ZeroInterval);
+        }
+        let Self { jobs } = self;
+        jobs.push(Arc::new(RegisteredJob {
+            name: name.into(),
+            schedule: JobSchedule::Interval(interval),
+            skip_if_running,
+            run_immediately,
+            in_flight: AtomicBool::new(false),
+            metrics: Arc::new(JobMetrics::default()),
+            handler: Arc::new(FnJobHandler {
+                func,
+                _marker: PhantomData,
+            }),
+        }));
+        Ok(self)
+    }
+```
+# Path: hyperlane/plugin/scheduler/src/enum.rs
+```rust
+use super::*;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JobSchedule {
+    Interval(Duration),
+    Cron(CronMask),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchedulerError {
+    InvalidCron,
+    ZeroInterval,
+}
+```
+# Path: hyperlane/plugin/scheduler/src/const.rs
+```rust
+```
+# Path: hyperlane/plugin/scheduler/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CronMask {
+    pub(crate) minutes: u64,
+    pub(crate) hours: u32,
+    pub(crate) days: u32,
+    pub(crate) months: u16,
+    pub(crate) weekdays: u8,
+}
+#[derive(Debug, Default)]
+pub struct JobMetrics {
+    pub(crate) runs: AtomicU64,
+    pub(crate) successes: AtomicU64,
+    pub(crate) failures: AtomicU64,
+    pub(crate) panics: AtomicU64,
+    pub(crate) skipped: AtomicU64,
+}
+#[derive(Clone, Copy, Debug, Eq, Getter, PartialEq)]
+pub struct JobMetricsSnapshot {
+    #[get(type(copy))]
+    pub(crate) runs: u64,
+    #[get(type(copy))]
+    pub(crate) successes: u64,
+    #[get(type(copy))]
+    pub(crate) failures: u64,
+    #[get(type(copy))]
+    pub(crate) panics: u64,
+    #[get(type(copy))]
+    pub(crate) skipped: u64,
+}
+pub struct FnJobHandler<F, Fut> {
+    pub(crate) func: F,
+    pub(crate) _marker: PhantomData<fn() -> Fut>,
+}
+pub(crate) struct RegisteredJob {
+    pub(crate) name: String,
+    pub(crate) schedule: JobSchedule,
+    pub(crate) skip_if_running: bool,
+    pub(crate) run_immediately: bool,
+    pub(crate) in_flight: AtomicBool,
+    pub(crate) metrics: Arc<JobMetrics>,
+    pub(crate) handler: Arc<dyn JobHandler>,
+}
+#[derive(Default)]
+pub struct Scheduler {
+    pub(crate) jobs: Vec<Arc<RegisteredJob>>,
+}
+pub struct SchedulerHandle {
+    pub(crate) stop_tx: Sender<bool>,
+    pub(crate) tasks: Vec<JoinHandle<()>>,
+    pub(crate) metrics: Vec<(String, Arc<JobMetrics>)>,
+}
+```
+# Path: hyperlane/plugin/scheduler/src/fn.rs
+```rust
+use super::*;
+pub(crate) fn parse_cron_field(
+    raw: &str,
+    min_val: u8,
+    max_val: u8,
+    wrap_seven: bool,
+) -> Result<u64, SchedulerError> {
+    if raw.is_empty() {
+        return Err(SchedulerError::InvalidCron);
+    }
+    let mut mask: u64 = 0;
+    for part in raw.split(',') {
+        let (base, step): (&str, u8) = match part.split_once('/') {
+            Some((b, s)) => {
+                let st: u8 = s.parse::<u8>().map_err(|_| SchedulerError::InvalidCron)?;
+                if st == 0 {
+                    return Err(SchedulerError::InvalidCron);
+                }
+                (b, st)
+            }
+            None => (part, 1),
+        };
+        let (start, end): (u8, u8) = if base == "*" {
+            (min_val, max_val)
+        } else if let Some((lo_s, hi_s)) = base.split_once('-') {
+            let lo: u8 = lo_s
+                .parse::<u8>()
+                .map_err(|_| SchedulerError::InvalidCron)?;
+            let hi: u8 = hi_s
+                .parse::<u8>()
+                .map_err(|_| SchedulerError::InvalidCron)?;
+            (lo, hi)
+        } else {
+            let single: u8 = base
+                .parse::<u8>()
+                .map_err(|_| SchedulerError::InvalidCron)?;
+            let hi: u8 = if part.contains('/') { max_val } else { single };
+            (single, hi)
+        };
+        let limit_hi: u8 = if wrap_seven { 7 } else { max_val };
+        if (start < min_val || end > limit_hi) || start > end {
+            return Err(SchedulerError::InvalidCron);
+        }
+        let mut cur: u8 = start;
+        while cur <= end {
+            let bit: u8 = if wrap_seven && cur == 7 { 0 } else { cur };
+            mask |= 1u64 << u32::from(bit);
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    if mask == 0 {
+        Err(SchedulerError::InvalidCron)
+    } else {
+        Ok(mask)
+    }
+}
+#[inline]
+pub(crate) fn civil_from_days(z: i64) -> (i32, u8, u8) {
+    let shifted: i64 = z + 719_468;
+    let era: i64 = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let doe: u64 = (shifted - era * 146_097) as u64;
+    let yoe: u64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y: i64 = (yoe as i64) + era * 400;
+    let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: u64 = (5 * doy + 2) / 153;
+    let d: u8 = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m: u8 = if mp < 10 {
+        (mp + 3) as u8
+    } else {
+        (mp - 9) as u8
+    };
+    let year: i32 = (y + i64::from(m <= 2)) as i32;
+    (year, m, d)
+}
+#[inline]
+pub(crate) fn current_unix_secs() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(_) => 0,
+    }
+}
+pub(crate) async fn execute_job_once(job: Arc<RegisteredJob>) {
+    if job.skip_if_running
+        && job
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        let _: u64 = job.metrics.skipped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let _: u64 = job.metrics.runs.fetch_add(1, Ordering::Relaxed);
+    let handler: Arc<dyn JobHandler> = Arc::clone(&job.handler);
+    let handle: JoinHandle<Result<(), String>> = spawn(async move { handler.run().await });
+    match handle.await {
+        Ok(Ok(())) => {
+            let _: u64 = job.metrics.successes.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Err(_)) => {
+            let _: u64 = job.metrics.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(_) => {
+            let _: u64 = job.metrics.panics.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if job.skip_if_running {
+        job.in_flight.store(false, Ordering::Release);
+    }
+}
+```
+# Path: hyperlane/plugin/scheduler/src/trait.rs
+```rust
+use super::*;
+pub trait JobHandler: Send + Sync + 'static {
+    fn run(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+}
+```
+# Path: hyperlane/plugin/scheduler/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#struct;
+mod r#trait;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
+pub(crate) use r#fn::*;
+use std::{
+    error::Error,
+    fmt::{self, Display, Formatter},
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use {
+    hyperlane::tokio::{
+        select, spawn,
+        sync::watch::{self, Receiver, Sender},
+        task::{JoinError, JoinHandle},
+        time::{Instant, sleep, sleep_until},
     },
     lombok_macros::*,
 };
@@ -35337,24 +39506,20 @@ impl TracingPlugin {
         let emit_tp: bool = config.get_emit_traceparent();
         let emit_req: bool = config.get_emit_request_id();
         if emit_tp || emit_req {
-            let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-            let extra: usize = usize::from(emit_tp) + usize::from(emit_req);
-            if headers.capacity() < headers.len() + extra {
-                headers.reserve(extra);
-            }
+            let response: &mut Response = ctx.get_mut_response();
             if emit_tp {
                 let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
                 if let Some(tp_str) =
                     format_traceparent_stack(&trace_bytes, &span_bytes, sampled, &mut tp_buf)
                 {
-                    set_response_header_fast(headers, HEADER_TRACEPARENT, tp_str);
+                    response.set_header(HEADER_TRACEPARENT, tp_str);
                 }
             }
             if emit_req {
                 let req_str: &str = incoming_req_id
                     .as_deref()
                     .unwrap_or_else(|| from_utf8(&trace_bytes).unwrap_or_default());
-                set_response_header_fast(headers, X_REQUEST_ID, req_str);
+                response.set_header(X_REQUEST_ID, req_str);
             }
         }
         PreparedTraceStart {
@@ -35424,16 +39589,16 @@ impl TracingPlugin {
         }
         let trace_id: String = trace_str.to_owned();
         let request_id: String = incoming_req_id.unwrap_or_else(|| trace_id.clone());
-        ctx.get_mut_attributes().insert(
-            ATTR_TRACE_CONTEXT_MAP_KEY.to_owned(),
-            Arc::new(TraceContext {
+        ctx.set_attribute(
+            ATTR_TRACE_CONTEXT,
+            TraceContext {
                 trace_id,
                 span_id: span_str.to_owned(),
                 parent_span_id: parent_str.map(str::to_owned),
                 request_id,
                 sampled,
                 tracestate,
-            }),
+            },
         );
     }
     #[inline]
@@ -35458,7 +39623,7 @@ impl TracingPlugin {
             prepared.tracestate,
         );
         if config.get_emit_server_timing() || !exporters.is_empty() {
-            Self::put_preformatted_attr(ctx, ATTR_TRACE_STARTED_AT_MAP_KEY, Instant::now());
+            ctx.set_attribute(ATTR_TRACE_STARTED_AT, Instant::now());
         }
     }
     pub fn start_request(&self, ctx: &mut Context) -> TraceContext {
@@ -35504,6 +39669,16 @@ impl TracingPlugin {
         let Self {
             config, exporters, ..
         } = self;
+        let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
+        let need_tp: bool =
+            config.get_emit_traceparent() && !resp_headers.contains_key(HEADER_TRACEPARENT);
+        let need_req_id: bool =
+            config.get_emit_request_id() && !resp_headers.contains_key(X_REQUEST_ID);
+        let need_timing: bool = config.get_emit_server_timing();
+        let has_exporters: bool = !exporters.is_empty();
+        if !need_tp && !need_req_id && !need_timing && !has_exporters {
+            return;
+        }
         let has_trace_ctx: bool = ctx
             .get_attributes()
             .get(ATTR_TRACE_CONTEXT_MAP_KEY)
@@ -35512,13 +39687,6 @@ impl TracingPlugin {
         if !has_trace_ctx {
             return;
         }
-        let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
-        let need_tp: bool =
-            config.get_emit_traceparent() && !resp_headers.contains_key(HEADER_TRACEPARENT);
-        let need_req_id: bool =
-            config.get_emit_request_id() && !resp_headers.contains_key(X_REQUEST_ID);
-        let need_timing: bool = config.get_emit_server_timing();
-        let has_exporters: bool = !exporters.is_empty();
         let duration_us: u64 = if need_timing || has_exporters {
             ctx.get_attributes()
                 .get(ATTR_TRACE_STARTED_AT_MAP_KEY)
@@ -35556,34 +39724,34 @@ impl TracingPlugin {
                     req_id_copy = Some(trace_ctx.get_request_id().clone());
                 }
             }
-            let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            let response: &mut Response = ctx.get_mut_response();
             if need_tp {
                 if tp_stack_ok {
                     if let Ok(tp_str) = from_utf8(&tp_buf) {
-                        set_response_header_fast(headers, HEADER_TRACEPARENT, tp_str);
+                        response.set_header(HEADER_TRACEPARENT, tp_str);
                     }
                 } else if let Some(tp_str) = tp_fallback {
-                    set_response_header_fast(headers, HEADER_TRACEPARENT, &tp_str);
+                    response.set_header(HEADER_TRACEPARENT, &tp_str);
                 }
             }
             if let Some(req_id) = req_id_copy {
-                set_response_header_fast(headers, X_REQUEST_ID, &req_id);
+                response.set_header(X_REQUEST_ID, &req_id);
             }
         }
         if need_timing {
             let mut timing_buf: [u8; SERVER_TIMING_STACK_CAP] = [0u8; SERVER_TIMING_STACK_CAP];
-            let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+            let response: &mut Response = ctx.get_mut_response();
             if let Some(timing_str) = format_server_timing_stack(
                 config.get_server_timing_label(),
                 duration_us,
                 &mut timing_buf,
             ) {
-                set_response_header_fast(headers, SERVER_TIMING, timing_str);
+                response.set_header(SERVER_TIMING, timing_str);
             } else {
                 let dur_ms: f64 = (duration_us as f64) / 1_000.0;
                 let header_val: String =
                     format!("{};dur={dur_ms:.2}", config.get_server_timing_label());
-                set_response_header_fast(headers, SERVER_TIMING, &header_val);
+                response.set_header(SERVER_TIMING, &header_val);
             }
         }
         if has_exporters
@@ -35640,6 +39808,9 @@ use super::*;
 pub(crate) static TRACING_PLUGIN: OnceLock<TracingPlugin> = OnceLock::new();
 pub(crate) static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(crate) static TRACE_SEED: OnceLock<u64> = OnceLock::new();
+thread_local! {
+    pub(crate) static LOCAL_TRACE_SEQ: Cell<u64> = const { Cell::new(0) };
+}
 ```
 # Path: hyperlane/plugin/tracing/src/const.rs
 ```rust
@@ -35648,6 +39819,7 @@ pub const HEADER_TRACESTATE: &str = "tracestate";
 pub const ATTR_TRACE_CONTEXT: &str = "hyperlane_plugin_tracing_context";
 pub(crate) const ATTR_TRACE_CONTEXT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_context\")";
+pub(crate) const ATTR_TRACE_STARTED_AT: &str = "hyperlane_plugin_tracing_started_at";
 pub(crate) const ATTR_TRACE_STARTED_AT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_started_at\")";
 pub(crate) const TRACEPARENT_VERSION: &str = "00";
@@ -35701,20 +39873,6 @@ pub(crate) const HEX_DECODE_TABLE: [u8; 256] = {
 pub(crate) const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;
-pub(crate) const SWAR_LO_BITS: u64 = 0x0101_0101_0101_0101;
-pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
-pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
-pub(crate) const HTTP_HEADER_VALUE_VALID_LUT: [bool; 256] = {
-    let mut table: [bool; 256] = [false; 256];
-    let mut idx: usize = 0;
-    while idx < 256 {
-        let byte: u8 = idx as u8;
-        let is_invalid: bool = (byte < b' ' && byte != b'\t') || byte == 0x7F;
-        table[idx] = !is_invalid;
-        idx += 1;
-    }
-    table
-};
 ```
 # Path: hyperlane/plugin/tracing/src/struct.rs
 ```rust
@@ -35904,10 +40062,24 @@ pub(crate) fn write_hex_u64(word: u64, dst: &mut [u8]) {
     dst[14] = p7[0];
     dst[15] = p7[1];
 }
+#[inline(always)]
+pub(crate) fn next_trace_seq() -> u64 {
+    LOCAL_TRACE_SEQ.with(|cell: &Cell<u64>| {
+        let cur: u64 = cell.get();
+        if (cur & 0x00FF_FFFF) == 0 {
+            let base: u64 = TRACE_SEQ.fetch_add(1, Ordering::Relaxed) << 24;
+            let next: u64 = base | 1;
+            cell.set(next.wrapping_add(1));
+            return next;
+        }
+        cell.set(cur.wrapping_add(1));
+        cur
+    })
+}
 #[inline]
 pub(crate) fn generate_trace_id_bytes() -> [u8; 32] {
     let seed: u64 = process_trace_seed();
-    let seq: u64 = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq: u64 = next_trace_seq();
     let hi: u64 = mix64(seed.wrapping_add(seq.wrapping_mul(SPLITMIX_GAMMA)));
     let lo: u64 = mix64(hi.wrapping_add(SPLITMIX_GAMMA) ^ seq.rotate_left(17)) | 1;
     let mut buf: [u8; 32] = [0u8; 32];
@@ -35918,7 +40090,7 @@ pub(crate) fn generate_trace_id_bytes() -> [u8; 32] {
 #[inline]
 pub(crate) fn generate_span_id_bytes() -> [u8; 16] {
     let seed: u64 = process_trace_seed();
-    let seq: u64 = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq: u64 = next_trace_seq();
     let word: u64 = mix64(seed ^ seq.wrapping_mul(SPLITMIX_GAMMA)) | 1;
     let mut buf: [u8; 16] = [0u8; 16];
     write_hex_u64(word, &mut buf);
@@ -35927,7 +40099,7 @@ pub(crate) fn generate_span_id_bytes() -> [u8; 16] {
 #[inline]
 pub(crate) fn generate_trace_and_span_id_bytes() -> ([u8; 32], [u8; 16]) {
     let seed: u64 = process_trace_seed();
-    let seq: u64 = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq: u64 = next_trace_seq();
     let hi: u64 = mix64(seed.wrapping_add(seq.wrapping_mul(SPLITMIX_GAMMA)));
     let lo: u64 = mix64(hi.wrapping_add(SPLITMIX_GAMMA) ^ seq.rotate_left(17)) | 1;
     let span: u64 = mix64(lo.wrapping_add(SPLITMIX_GAMMA) ^ seed.rotate_left(11)) | 1;
@@ -36074,46 +40246,6 @@ pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) 
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
 }
-#[inline]
-pub(crate) fn is_valid_http_header_value(value: &str) -> bool {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = value.as_bytes().as_chunks::<8>();
-    for chunk in chunks {
-        let word: u64 = u64::from_ne_bytes(*chunk);
-        let mut mask: u64 = word & SWAR_HI_BITS;
-        mask |= word.wrapping_sub(SWAR_SPACES) & SWAR_HI_BITS;
-        mask |= word.wrapping_add(SWAR_LO_BITS) & SWAR_HI_BITS;
-        if mask != 0 {
-            for &byte in chunk {
-                if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
-                    return false;
-                }
-            }
-        }
-    }
-    for &byte in rem {
-        if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
-            return false;
-        }
-    }
-    true
-}
-#[inline]
-pub(crate) fn set_response_header_fast(headers: &mut ResponseHeaders, key: &str, value: &str) {
-    if !is_valid_http_header_value(value) {
-        return;
-    }
-    if let Some(slot) = headers.get_mut(key) {
-        if let Some(first) = slot.front_mut() {
-            first.clear();
-            first.push_str(value);
-            slot.truncate(1);
-            return;
-        }
-        slot.push_back(value.to_owned());
-        return;
-    }
-    headers.insert(key.to_owned(), VecDeque::from([value.to_owned()]));
-}
 #[inline(always)]
 pub(crate) fn reuse_string(dst: &mut String, src: &str) {
     dst.clear();
@@ -36157,6 +40289,7 @@ mod tests;
 pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*};
 pub(crate) use r#static::*;
 use std::{
+    cell::Cell,
     collections::VecDeque,
     process,
     str::from_utf8,
@@ -36168,8 +40301,8 @@ use std::{
 };
 use {
     hyperlane::{
-        ArcAnySendSync, Context, Request, ResponseHeaders, SERVER_TIMING, ServerHook, Status,
-        Stream, X_REQUEST_ID,
+        ArcAnySendSync, Context, Request, Response, ResponseHeaders, SERVER_TIMING, ServerHook,
+        Status, Stream, X_REQUEST_ID,
     },
     lombok_macros::*,
 };
@@ -36564,7 +40697,7 @@ impl ServerHook for ResponseLogger {
         if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
             return Status::Continue;
         }
-        let started_at: Option<Instant> = ctx.try_get_attribute(ATTRIBUTE_STARTED_AT);
+        let started_at: Option<&Instant> = ctx.try_get_attribute_ref(ATTRIBUTE_STARTED_AT);
         let elapsed: u128 = match started_at {
             Some(started_at) => started_at.elapsed().as_millis(),
             None => 0,
@@ -36988,6 +41121,441 @@ use {
         Stream, TRACE,
     },
     log::{Level, Metadata, Record, SetLoggerError, log_enabled, set_logger, set_max_level},
+};
+```
+# Path: hyperlane/plugin/body_limit/README.md
+# hyperlane-plugin-body-limit
+Zero-allocation granular request payload size guard for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Global default body cap plus longest-prefix segment-bounded path overrides (including `0` = unlimited).
+- Case-insensitive MIME media-type prefix overrides (for example `application/json` vs `multipart/`).
+- Checks both buffered body length and declared `Content-Length`.
+- Prebuilt `413 Payload Too Large` HTTP wire response buffer (zero allocations on reject).
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-106)]`).
+## Quick Start
+```rust
+use hyperlane_plugin_body_limit::{BodyLimitConfig, BodyLimitPlugin};
+BodyLimitPlugin::init(
+    BodyLimitConfig::default()
+        .with_default_max_bytes(1024 * 1024)
+        .with_prefix_limit("/upload", 32 * 1024 * 1024)
+        .with_mime_limit("application/json", 256 * 1024),
+);
+```
+# Path: hyperlane/plugin/body_limit/tests/mod.rs
+```rust
+mod body_limit;
+use super::*;
+use std::collections::VecDeque;
+```
+# Path: hyperlane/plugin/body_limit/tests/body_limit/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/body_limit/tests/body_limit/fn.rs
+```rust
+use super::*;
+fn put_req_header(req: &mut Request, key: &str, value: &str) {
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), dq);
+}
+#[test]
+fn test_body_limit_global_prefix_and_mime_caps() {
+    let config: BodyLimitConfig = BodyLimitConfig::default()
+        .with_default_max_bytes(16)
+        .with_prefix_limit("/upload", 64)
+        .with_prefix_limit("/upload/unlimited", 0)
+        .with_mime_limit("application/json", 8);
+    let plugin: BodyLimitPlugin = BodyLimitPlugin::new(config);
+    let mut small_req: Request = Request::default();
+    small_req
+        .set_path("/api/items".to_owned())
+        .set_body(vec![b'a'; 12]);
+    assert_eq!(
+        plugin.evaluate(&small_req),
+        BodyLimitDecision::Allow { limit_bytes: 16 }
+    );
+    let mut big_json: Request = Request::default();
+    big_json
+        .set_path("/api/items".to_owned())
+        .set_body(vec![b'x'; 10]);
+    put_req_header(
+        &mut big_json,
+        CONTENT_TYPE,
+        "application/json; charset=utf-8",
+    );
+    assert_eq!(
+        plugin.evaluate(&big_json),
+        BodyLimitDecision::Reject {
+            limit_bytes: 8,
+            observed_bytes: 10,
+        }
+    );
+    let mut upload_req: Request = Request::default();
+    upload_req
+        .set_path("/upload/avatar".to_owned())
+        .set_body(vec![b'z'; 50]);
+    assert_eq!(
+        plugin.evaluate(&upload_req),
+        BodyLimitDecision::Allow { limit_bytes: 64 }
+    );
+    let mut huge_unlimited: Request = Request::default();
+    huge_unlimited
+        .set_path("/upload/unlimited/video".to_owned())
+        .set_body(vec![b'v'; 200]);
+    assert_eq!(
+        plugin.evaluate(&huge_unlimited),
+        BodyLimitDecision::Allow { limit_bytes: 0 }
+    );
+    let mut spoofed_cl: Request = Request::default();
+    spoofed_cl.set_path("/api/items".to_owned());
+    put_req_header(&mut spoofed_cl, CONTENT_LENGTH, "1024");
+    assert_eq!(
+        plugin.evaluate(&spoofed_cl),
+        BodyLimitDecision::Reject {
+            limit_bytes: 16,
+            observed_bytes: 1024,
+        }
+    );
+    let wire: String = String::from_utf8(plugin.get_prebuilt_reject_wire().to_vec()).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 413"));
+}
+```
+# Path: hyperlane/plugin/body_limit/src/impl.rs
+```rust
+use super::*;
+impl PrefixBodyLimit {
+    pub fn new<P>(prefix: P, max_bytes: usize) -> Self
+    where
+        P: Into<String>,
+    {
+        Self {
+            prefix: prefix.into(),
+            max_bytes,
+        }
+    }
+}
+impl MimeBodyLimit {
+    pub fn new<M>(mime_prefix: M, max_bytes: usize) -> Self
+    where
+        M: Into<String>,
+    {
+        Self {
+            mime_prefix: mime_prefix.into(),
+            max_bytes,
+        }
+    }
+}
+impl Default for BodyLimitConfig {
+    fn default() -> Self {
+        Self {
+            default_max_bytes: DEFAULT_MAX_BODY_BYTES,
+            prefix_limits: Vec::new(),
+            mime_limits: Vec::new(),
+            check_content_length: true,
+            reject_status: HttpStatus::PayloadTooLarge,
+            reject_content_type: DEFAULT_REJECT_CONTENT_TYPE.to_owned(),
+            reject_body: DEFAULT_REJECT_BODY.to_vec(),
+        }
+    }
+}
+impl BodyLimitConfig {
+    pub fn with_default_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_default_max_bytes(max_bytes);
+        self
+    }
+    pub fn with_prefix_limit<P>(mut self, prefix: P, max_bytes: usize) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_prefix_limits()
+            .push(PrefixBodyLimit::new(prefix, max_bytes));
+        self
+    }
+    pub fn with_mime_limit<M>(mut self, mime_prefix: M, max_bytes: usize) -> Self
+    where
+        M: Into<String>,
+    {
+        self.get_mut_mime_limits()
+            .push(MimeBodyLimit::new(mime_prefix, max_bytes));
+        self
+    }
+    pub fn with_reject_response<C, B>(
+        mut self,
+        status: HttpStatus,
+        content_type: C,
+        body: B,
+    ) -> Self
+    where
+        C: Into<String>,
+        B: Into<Vec<u8>>,
+    {
+        self.set_reject_status(status)
+            .set_reject_content_type(content_type.into())
+            .set_reject_body(body.into());
+        self
+    }
+}
+impl BodyLimitPlugin {
+    pub fn new(config: BodyLimitConfig) -> Self {
+        let mut prefix_rules: Vec<(String, usize)> = config
+            .get_prefix_limits()
+            .iter()
+            .map(|r: &PrefixBodyLimit| (normalize_prefix(r.get_prefix()), r.get_max_bytes()))
+            .collect();
+        prefix_rules.sort_by_key(|a: &(String, usize)| Reverse(a.0.len()));
+        let mut mime_rules: Vec<(String, usize)> = config
+            .get_mime_limits()
+            .iter()
+            .filter(|r: &&MimeBodyLimit| !r.get_mime_prefix().trim().is_empty())
+            .map(|r: &MimeBodyLimit| {
+                (
+                    r.get_mime_prefix().trim().to_ascii_lowercase(),
+                    r.get_max_bytes(),
+                )
+            })
+            .collect();
+        mime_rules.sort_by_key(|a: &(String, usize)| Reverse(a.0.len()));
+        let mut resp: Response = Response::default();
+        resp.set_status_code(config.get_reject_status().code())
+            .set_header(CONTENT_TYPE, config.get_reject_content_type())
+            .set_body(config.get_reject_body().clone());
+        let prebuilt_reject_wire: Vec<u8> = resp.build();
+        Self {
+            config,
+            prefix_rules: prefix_rules.into_boxed_slice(),
+            mime_rules: mime_rules.into_boxed_slice(),
+            prebuilt_reject_wire,
+        }
+    }
+    pub fn init(config: BodyLimitConfig) -> &'static Self {
+        BODY_LIMIT_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        BODY_LIMIT_PLUGIN.get()
+    }
+    pub fn get_config(&self) -> &BodyLimitConfig {
+        let Self { config, .. } = self;
+        config
+    }
+    #[inline(always)]
+    pub fn get_prebuilt_reject_wire(&self) -> &[u8] {
+        let Self {
+            prebuilt_reject_wire,
+            ..
+        } = self;
+        prebuilt_reject_wire
+    }
+    #[inline]
+    pub fn effective_limit(&self, request: &Request) -> usize {
+        let Self {
+            config,
+            prefix_rules,
+            mime_rules,
+            ..
+        } = self;
+        if !prefix_rules.is_empty() {
+            let path: &str = request.get_path();
+            for (prefix, limit) in prefix_rules.iter() {
+                if path_matches_prefix(path, prefix) {
+                    return *limit;
+                }
+            }
+        }
+        if !mime_rules.is_empty()
+            && let Some(media) = extract_content_type_media(request)
+        {
+            for (mime_prefix, limit) in mime_rules.iter() {
+                if media.len() >= mime_prefix.len()
+                    && media.as_bytes()[..mime_prefix.len()]
+                        .eq_ignore_ascii_case(mime_prefix.as_bytes())
+                {
+                    return *limit;
+                }
+            }
+        }
+        config.get_default_max_bytes()
+    }
+    #[inline]
+    pub fn evaluate(&self, request: &Request) -> BodyLimitDecision {
+        let Self { config, .. } = self;
+        let limit: usize = self.effective_limit(request);
+        if limit == 0 {
+            return BodyLimitDecision::Allow { limit_bytes: 0 };
+        }
+        let body_len: usize = request.get_body().len();
+        if body_len > limit {
+            return BodyLimitDecision::Reject {
+                limit_bytes: limit,
+                observed_bytes: body_len,
+            };
+        }
+        if config.get_check_content_length()
+            && let Some(declared) = parse_content_length(request)
+            && declared > limit
+        {
+            return BodyLimitDecision::Reject {
+                limit_bytes: limit,
+                observed_bytes: declared,
+            };
+        }
+        BodyLimitDecision::Allow { limit_bytes: limit }
+    }
+}
+impl ServerHook for BodyLimitHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = BodyLimitPlugin::get() else {
+            return Status::Continue;
+        };
+        match plugin.evaluate(ctx.get_request()) {
+            BodyLimitDecision::Allow { .. } => Status::Continue,
+            BodyLimitDecision::Reject { .. } => {
+                let _: Result<(), ResponseError> =
+                    stream.try_send(plugin.get_prebuilt_reject_wire()).await;
+                Status::Reject
+            }
+        }
+    }
+}
+```
+# Path: hyperlane/plugin/body_limit/src/enum.rs
+```rust
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyLimitDecision {
+    Allow {
+        limit_bytes: usize,
+    },
+    Reject {
+        limit_bytes: usize,
+        observed_bytes: usize,
+    },
+}
+```
+# Path: hyperlane/plugin/body_limit/src/static.rs
+```rust
+use super::*;
+pub(crate) static BODY_LIMIT_PLUGIN: OnceLock<BodyLimitPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/body_limit/src/const.rs
+```rust
+pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_REJECT_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub const DEFAULT_REJECT_BODY: &[u8] =
+    br#"{"error":"payload_too_large","message":"request body exceeds configured limit"}"#;
+pub(crate) const ROOT_SLASH: &str = "/";
+```
+# Path: hyperlane/plugin/body_limit/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct PrefixBodyLimit {
+    pub(crate) prefix: String,
+    #[get(type(copy))]
+    pub(crate) max_bytes: usize,
+}
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct MimeBodyLimit {
+    pub(crate) mime_prefix: String,
+    #[get(type(copy))]
+    pub(crate) max_bytes: usize,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct BodyLimitConfig {
+    #[get(type(copy))]
+    pub(crate) default_max_bytes: usize,
+    pub(crate) prefix_limits: Vec<PrefixBodyLimit>,
+    pub(crate) mime_limits: Vec<MimeBodyLimit>,
+    #[get(type(copy))]
+    pub(crate) check_content_length: bool,
+    #[get(type(copy))]
+    pub(crate) reject_status: HttpStatus,
+    pub(crate) reject_content_type: String,
+    pub(crate) reject_body: Vec<u8>,
+}
+#[derive(Clone, Debug)]
+pub struct BodyLimitPlugin {
+    pub(crate) config: BodyLimitConfig,
+    pub(crate) prefix_rules: Box<[(String, usize)]>,
+    pub(crate) mime_rules: Box<[(String, usize)]>,
+    pub(crate) prebuilt_reject_wire: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-106)]
+pub struct BodyLimitHook;
+```
+# Path: hyperlane/plugin/body_limit/src/fn.rs
+```rust
+use super::*;
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+        return ROOT_SLASH.to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+#[inline]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_SLASH {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        rest.is_empty() || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+#[inline]
+pub(crate) fn parse_content_length(request: &Request) -> Option<usize> {
+    let values: &VecDeque<String> = request.get_headers().get(CONTENT_LENGTH)?;
+    let raw: &str = values.back()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<usize>().ok()
+}
+#[inline]
+pub(crate) fn extract_content_type_media(request: &Request) -> Option<&str> {
+    let values: &VecDeque<String> = request.get_headers().get(CONTENT_TYPE)?;
+    let raw: &str = values.back()?.trim();
+    let media: &str = match raw.split_once(';') {
+        Some((head, _)) => head.trim(),
+        None => raw,
+    };
+    if media.is_empty() { None } else { Some(media) }
+}
+```
+# Path: hyperlane/plugin/body_limit/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#struct::*};
+pub(crate) use {r#fn::*, r#static::*};
+use std::{cmp::Reverse, collections::VecDeque, sync::OnceLock};
+use {
+    hyperlane::{
+        CONTENT_LENGTH, CONTENT_TYPE, Context, HttpStatus, Request, Response, ResponseError,
+        ServerHook, Status, Stream,
+    },
+    lombok_macros::*,
 };
 ```
 # Path: hyperlane/plugin/shutdown/README.md
@@ -37463,6 +42031,895 @@ use {
         },
     },
     lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/compression/README.md
+# hyperlane-plugin-compression
+Full-duplex opt-in compression middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Bounded request body decompression (`gzip`, `deflate`, `br`) with configurable max decompressed size (`413`) and unsupported codec rejection (`415`).
+- Automatic `Accept-Encoding` response negotiation (`br`, `gzip`, `deflate`) respecting `min_body_bytes`, `Cache-Control: no-transform`, and incompressible MIME exclusions.
+- Deduplicated `Vary: Accept-Encoding` merging.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`-104` / `-55`).
+# Path: hyperlane/plugin/compression/tests/mod.rs
+```rust
+mod compression;
+use super::*;
+```
+# Path: hyperlane/plugin/compression/tests/compression/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/compression/tests/compression/fn.rs
+```rust
+use super::*;
+fn put_req_header(req: &mut Request, key: &str, value: &str) {
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), dq);
+}
+#[test]
+fn test_compression_request_decompress_and_response_negotiation() {
+    let config: CompressionConfig = CompressionConfig::default()
+        .with_min_body_bytes(64)
+        .with_max_decompressed_bytes(1024);
+    let plugin: CompressionPlugin = CompressionPlugin::new(config);
+    let raw_payload: Vec<u8> = b"{\"hello\":\"hyperlane-compression-payload\"}".repeat(4);
+    let compressed: Vec<u8> = Compress::Gzip.encode(&raw_payload, 4096).into_owned();
+    let mut req: Request = Request::default();
+    put_req_header(&mut req, CONTENT_ENCODING, "gzip");
+    req.set_body(compressed);
+    assert_eq!(plugin.decompress_request(&mut req), Ok(true));
+    assert_eq!(req.get_body().as_slice(), raw_payload.as_slice());
+    assert!(!req.get_headers().contains_key(CONTENT_ENCODING));
+    let mut bad_req: Request = Request::default();
+    put_req_header(&mut bad_req, CONTENT_ENCODING, "lzma");
+    bad_req.set_body(vec![1u8, 2, 3]);
+    assert_eq!(
+        plugin.decompress_request(&mut bad_req),
+        Err(HttpStatus::UnsupportedMediaType)
+    );
+    let mut ctx: Context = Context::default();
+    put_req_header(ctx.get_mut_request(), ACCEPT_ENCODING, "gzip, br");
+    ctx.get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "application/json")
+        .set_body(vec![b'a'; 128]);
+    assert!(plugin.apply_response_compression(&mut ctx));
+    assert_eq!(
+        ctx.get_response()
+            .get_headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some("br")
+    );
+    let mut img_ctx: Context = Context::default();
+    put_req_header(img_ctx.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    img_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "image/png")
+        .set_body(vec![b'x'; 256]);
+    assert!(!plugin.apply_response_compression(&mut img_ctx));
+}
+```
+# Path: hyperlane/plugin/compression/src/impl.rs
+```rust
+use super::*;
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            decompress_requests: true,
+            reject_unknown_encoding: true,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            compress_responses: true,
+            min_body_bytes: DEFAULT_MIN_COMPRESS_BYTES,
+            enable_brotli: true,
+            enable_gzip: true,
+            enable_deflate: true,
+            skip_mime_prefixes: DEFAULT_SKIP_MIME_PREFIXES
+                .iter()
+                .map(|s: &&str| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+impl CompressionConfig {
+    pub fn with_decompress_requests(mut self, enabled: bool) -> Self {
+        self.set_decompress_requests(enabled);
+        self
+    }
+    pub fn with_max_decompressed_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_max_decompressed_bytes(max_bytes);
+        self
+    }
+    pub fn with_min_body_bytes(mut self, min_bytes: usize) -> Self {
+        self.set_min_body_bytes(min_bytes);
+        self
+    }
+    pub fn with_codecs(mut self, brotli: bool, gzip: bool, deflate: bool) -> Self {
+        self.set_enable_brotli(brotli)
+            .set_enable_gzip(gzip)
+            .set_enable_deflate(deflate);
+        self
+    }
+}
+impl CompressionPlugin {
+    pub fn new(config: CompressionConfig) -> Self {
+        let skip_mime_lower: Box<[String]> = config
+            .get_skip_mime_prefixes()
+            .iter()
+            .map(|s: &String| s.trim().to_ascii_lowercase())
+            .filter(|s: &String| !s.is_empty())
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let mut r415: Response = Response::default();
+        r415.set_status_code(HttpStatus::UnsupportedMediaType.code())
+            .set_header(CONTENT_TYPE, DEFAULT_ERROR_CONTENT_TYPE)
+            .set_body(DEFAULT_UNSUPPORTED_ENCODING_BODY);
+        let unsupported_wire: Vec<u8> = r415.build();
+        let mut r413: Response = Response::default();
+        r413.set_status_code(HttpStatus::PayloadTooLarge.code())
+            .set_header(CONTENT_TYPE, DEFAULT_ERROR_CONTENT_TYPE)
+            .set_body(DEFAULT_DECOMPRESS_LIMIT_BODY);
+        let limit_wire: Vec<u8> = r413.build();
+        Self {
+            config,
+            skip_mime_lower,
+            unsupported_wire,
+            limit_wire,
+        }
+    }
+    pub fn init(config: CompressionConfig) -> &'static Self {
+        COMPRESSION_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        COMPRESSION_PLUGIN.get()
+    }
+    pub fn decompress_request(&self, request: &mut Request) -> Result<bool, HttpStatus> {
+        let Self { config, .. } = self;
+        if !config.get_decompress_requests() || request.get_body().is_empty() {
+            return Ok(false);
+        }
+        let encoding_raw: String = match request
+            .get_headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+        {
+            Some(v) => v.trim().to_owned(),
+            None => return Ok(false),
+        };
+        if encoding_raw.is_empty() || encoding_raw.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
+            return Ok(false);
+        }
+        let codec: Compress = encoding_raw.parse::<Compress>().unwrap_or_default();
+        if codec.is_unknown() {
+            if config.get_reject_unknown_encoding() {
+                return Err(HttpStatus::UnsupportedMediaType);
+            }
+            return Ok(false);
+        }
+        let decoded: Cow<'_, [u8]> = codec.decode(request.get_body(), DEFAULT_DECODE_BUFFER_SIZE);
+        let max_bytes: usize = config.get_max_decompressed_bytes();
+        if max_bytes > 0 && decoded.len() > max_bytes {
+            return Err(HttpStatus::PayloadTooLarge);
+        }
+        let owned: Vec<u8> = decoded.into_owned();
+        let new_len: usize = owned.len();
+        request.set_body(owned);
+        let _: Option<VecDeque<String>> = request.get_mut_headers().remove(CONTENT_ENCODING);
+        let mut cl_deque: VecDeque<String> = VecDeque::with_capacity(1);
+        cl_deque.push_back(new_len.to_string());
+        let _: Option<VecDeque<String>> = request
+            .get_mut_headers()
+            .insert(CONTENT_LENGTH.to_owned(), cl_deque);
+        Ok(true)
+    }
+    #[inline]
+    pub fn apply_response_compression(&self, ctx: &mut Context) -> bool {
+        let Self {
+            config,
+            skip_mime_lower,
+            ..
+        } = self;
+        if !config.get_compress_responses() {
+            return false;
+        }
+        let response: &Response = ctx.get_response();
+        if status_has_no_body(response.get_status_code())
+            || response.get_body().len() < config.get_min_body_bytes()
+        {
+            return false;
+        }
+        let resp_headers: &ResponseHeaders = response.get_headers();
+        if resp_headers.contains_key(CONTENT_ENCODING) {
+            return false;
+        }
+        if let Some(cc) = resp_headers
+            .get(CACHE_CONTROL)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            && has_no_transform(cc)
+        {
+            return false;
+        }
+        if let Some(ct) = resp_headers
+            .get(CONTENT_TYPE)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            && is_mime_excluded(ct, skip_mime_lower)
+        {
+            return false;
+        }
+        let Some(coding) = negotiate_response_coding(
+            ctx.get_request(),
+            config.get_enable_brotli(),
+            config.get_enable_gzip(),
+            config.get_enable_deflate(),
+        ) else {
+            return false;
+        };
+        let response_mut: &mut Response = ctx.get_mut_response();
+        if !response_mut.get_headers().contains_key(VARY) {
+            response_mut.set_headers_batch(&[
+                (CONTENT_ENCODING, coding.as_str()),
+                (VARY, VARY_ACCEPT_ENCODING),
+            ]);
+        } else {
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
+            ensure_vary_accept_encoding(response_mut);
+        }
+        true
+    }
+}
+impl ServerHook for CompressionRequestHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CompressionPlugin::get() else {
+            return Status::Continue;
+        };
+        match plugin.decompress_request(ctx.get_mut_request()) {
+            Ok(_) => Status::Continue,
+            Err(HttpStatus::UnsupportedMediaType) => {
+                let CompressionPlugin {
+                    unsupported_wire, ..
+                } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(unsupported_wire).await;
+                Status::Reject
+            }
+            Err(_) => {
+                let CompressionPlugin { limit_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(limit_wire).await;
+                Status::Reject
+            }
+        }
+    }
+}
+impl ServerHook for CompressionResponseHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CompressionPlugin::get() else {
+            return Status::Continue;
+        };
+        let _: bool = plugin.apply_response_compression(ctx);
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/compression/src/static.rs
+```rust
+use super::*;
+pub(crate) static COMPRESSION_PLUGIN: OnceLock<CompressionPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/compression/src/const.rs
+```rust
+pub const DEFAULT_MIN_COMPRESS_BYTES: usize = 1024;
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_DECODE_BUFFER_SIZE: usize = 8192;
+pub const DEFAULT_ERROR_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub const DEFAULT_UNSUPPORTED_ENCODING_BODY: &[u8] =
+    br#"{"error":"unsupported_media_type","message":"unsupported content-encoding"}"#;
+pub const DEFAULT_DECOMPRESS_LIMIT_BODY: &[u8] =
+    br#"{"error":"payload_too_large","message":"decompressed request body exceeds limit"}"#;
+pub(crate) const DEFAULT_SKIP_MIME_PREFIXES: &[&str] = &[
+    "image/",
+    "video/",
+    "audio/",
+    "font/",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/zstd",
+    "application/octet-stream",
+    "text/event-stream",
+];
+pub(crate) const CACHE_CONTROL_NO_TRANSFORM: &str = "no-transform";
+pub(crate) const CONTENT_ENCODING_IDENTITY: &str = "identity";
+pub(crate) const GZIP_TOKEN_BYTES: &[u8] = b"gzip";
+pub(crate) const DEFLATE_TOKEN_BYTES: &[u8] = b"deflate";
+pub(crate) const VARY_WILDCARD: &str = "*";
+```
+# Path: hyperlane/plugin/compression/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct CompressionConfig {
+    #[get(type(copy))]
+    pub(crate) decompress_requests: bool,
+    #[get(type(copy))]
+    pub(crate) reject_unknown_encoding: bool,
+    #[get(type(copy))]
+    pub(crate) max_decompressed_bytes: usize,
+    #[get(type(copy))]
+    pub(crate) compress_responses: bool,
+    #[get(type(copy))]
+    pub(crate) min_body_bytes: usize,
+    #[get(type(copy))]
+    pub(crate) enable_brotli: bool,
+    #[get(type(copy))]
+    pub(crate) enable_gzip: bool,
+    #[get(type(copy))]
+    pub(crate) enable_deflate: bool,
+    pub(crate) skip_mime_prefixes: Vec<String>,
+}
+#[derive(Clone, Debug)]
+pub struct CompressionPlugin {
+    pub(crate) config: CompressionConfig,
+    pub(crate) skip_mime_lower: Box<[String]>,
+    pub(crate) unsupported_wire: Vec<u8>,
+    pub(crate) limit_wire: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-104)]
+pub struct CompressionRequestHook;
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(-55)]
+pub struct CompressionResponseHook;
+```
+# Path: hyperlane/plugin/compression/src/fn.rs
+```rust
+use super::*;
+#[inline(always)]
+pub(crate) fn status_has_no_body(status: usize) -> bool {
+    (100..200).contains(&status) || status == 204 || status == 304
+}
+#[inline]
+pub(crate) fn is_mime_excluded(content_type: &str, excluded_prefixes: &[String]) -> bool {
+    let media: &str = match content_type.split_once(';') {
+        Some((head, _)) => head.trim(),
+        None => content_type.trim(),
+    };
+    for prefix in excluded_prefixes {
+        if media.len() >= prefix.len()
+            && media.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+#[inline]
+pub(crate) fn has_no_transform(cache_control: &str) -> bool {
+    cache_control
+        .split(',')
+        .any(|dir: &str| dir.trim().eq_ignore_ascii_case(CACHE_CONTROL_NO_TRANSFORM))
+}
+#[inline]
+pub(crate) fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    let n_len: usize = needle.len();
+    if n_len == 0 || haystack.len() < n_len {
+        return false;
+    }
+    haystack
+        .windows(n_len)
+        .any(|win: &[u8]| win.eq_ignore_ascii_case(needle))
+}
+#[inline]
+pub(crate) fn negotiate_response_coding(
+    request: &Request,
+    enable_br: bool,
+    enable_gzip: bool,
+    enable_deflate: bool,
+) -> Option<Compress> {
+    let values: &VecDeque<String> = request.get_headers().get(ACCEPT_ENCODING)?;
+    let raw: &str = values.back()?;
+    let negotiated: Compress = Compress::from_accept_encoding(raw)?;
+    match negotiated {
+        Compress::Br if enable_br => Some(Compress::Br),
+        Compress::Gzip if enable_gzip => Some(Compress::Gzip),
+        Compress::Deflate if enable_deflate => Some(Compress::Deflate),
+        _ => {
+            let raw_bytes: &[u8] = raw.as_bytes();
+            if enable_gzip && contains_ascii_icase(raw_bytes, GZIP_TOKEN_BYTES) {
+                Some(Compress::Gzip)
+            } else if enable_deflate && contains_ascii_icase(raw_bytes, DEFLATE_TOKEN_BYTES) {
+                Some(Compress::Deflate)
+            } else {
+                None
+            }
+        }
+    }
+}
+#[inline]
+pub(crate) fn ensure_vary_accept_encoding(response: &mut Response) {
+    if let Some(slot) = response.get_headers().get(VARY) {
+        let already: bool = slot.iter().any(|v: &String| {
+            v.split(',').any(|tok: &str| {
+                let t: &str = tok.trim();
+                t == VARY_WILDCARD || t.eq_ignore_ascii_case(VARY_ACCEPT_ENCODING)
+            })
+        });
+        if !already {
+            response.add_header(VARY, VARY_ACCEPT_ENCODING);
+        }
+    } else {
+        response.set_header(VARY, VARY_ACCEPT_ENCODING);
+    }
+}
+```
+# Path: hyperlane/plugin/compression/src/lib.rs
+```rust
+mod r#const;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#struct::*};
+pub(crate) use {r#fn::*, r#static::*};
+use std::{borrow::Cow, collections::VecDeque, sync::OnceLock};
+use {
+    http_compress::Compress,
+    hyperlane::{
+        ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Context,
+        HttpStatus, Request, Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream,
+        VARY, VARY_ACCEPT_ENCODING,
+    },
+    lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/openapi/README.md
+# hyperlane-plugin-openapi
+OpenAPI 3.1.0 specification builder and zero-allocation interactive docs plugin for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Fluent OpenAPI 3.1.0 builder (`OpenApiSpec`, `OpenApiOperation`, `OpenApiParameter`, `OpenApiResponse`).
+- Pre-serialized JSON wire response with strong `XxHash3_64` ETag and prebuilt `304 Not Modified` reply.
+- Self-contained zero-CDN interactive HTML explorer served at `/docs`.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-52)]`).
+# Path: hyperlane/plugin/openapi/tests/mod.rs
+```rust
+mod openapi;
+use super::*;
+```
+# Path: hyperlane/plugin/openapi/tests/openapi/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/openapi/tests/openapi/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_openapi_spec_serialization_etag_and_docs_wire() {
+    let spec: OpenApiSpec = OpenApiSpec::new("Orders API", "2.1.0")
+        .with_description("High-throughput order processing service")
+        .with_server("https://api.example.com")
+        .with_operation(
+            "/orders/{id}",
+            "GET",
+            OpenApiOperation::new("Fetch order by ID")
+                .with_tag("orders")
+                .with_parameter("id", "path", true)
+                .with_response(200, "Order found")
+                .with_response(404, "Order not found"),
+        );
+    let plugin: OpenApiPlugin = OpenApiPlugin::new(OpenApiConfig::from_spec(spec));
+    assert!(plugin.get_spec_etag().starts_with('"'));
+    let spec_wire: String = String::from_utf8(plugin.get_spec_wire().to_vec()).unwrap();
+    assert!(spec_wire.starts_with("HTTP/1.1 200 OK"));
+    assert!(spec_wire.contains("\"openapi\":\"3.1.0\""));
+    assert!(spec_wire.contains("Orders API"));
+    assert!(spec_wire.contains("/orders/{id}"));
+    let docs_wire: String = String::from_utf8(plugin.get_docs_wire().to_vec()).unwrap();
+    assert!(docs_wire.starts_with("HTTP/1.1 200 OK"));
+    assert!(docs_wire.contains("text/html"));
+    assert!(docs_wire.contains("/openapi.json"));
+}
+```
+# Path: hyperlane/plugin/openapi/src/impl.rs
+```rust
+use super::*;
+impl OpenApiOperation {
+    pub fn new<S>(summary: S) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            summary: summary.into(),
+            description: None,
+            operation_id: None,
+            tags: Vec::new(),
+            parameters: Vec::new(),
+            responses: BTreeMap::new(),
+        }
+    }
+    pub fn with_tag<S>(mut self, tag: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.get_mut_tags().push(tag.into());
+        self
+    }
+    pub fn with_parameter<N, L>(mut self, name: N, location: L, required: bool) -> Self
+    where
+        N: Into<String>,
+        L: Into<String>,
+    {
+        self.get_mut_parameters().push(OpenApiParameter {
+            name: name.into(),
+            location: location.into(),
+            required,
+            description: None,
+        });
+        self
+    }
+    pub fn with_response<D>(mut self, status: u16, description: D) -> Self
+    where
+        D: Into<String>,
+    {
+        let _: Option<OpenApiResponse> = self.get_mut_responses().insert(
+            status.to_string(),
+            OpenApiResponse {
+                description: description.into(),
+                content: BTreeMap::new(),
+            },
+        );
+        self
+    }
+}
+impl Default for OpenApiSpec {
+    fn default() -> Self {
+        Self::new(DEFAULT_API_TITLE, DEFAULT_API_VERSION)
+    }
+}
+impl OpenApiSpec {
+    pub fn new<T, V>(title: T, version: V) -> Self
+    where
+        T: Into<String>,
+        V: Into<String>,
+    {
+        Self {
+            openapi: OPENAPI_VERSION.to_owned(),
+            info: OpenApiInfo {
+                title: title.into(),
+                version: version.into(),
+                description: None,
+            },
+            servers: Vec::new(),
+            paths: BTreeMap::new(),
+        }
+    }
+    pub fn with_description<D>(mut self, description: D) -> Self
+    where
+        D: Into<String>,
+    {
+        self.get_mut_info()
+            .set_description(Some(description.into()));
+        self
+    }
+    pub fn with_server<U>(mut self, url: U) -> Self
+    where
+        U: Into<String>,
+    {
+        self.get_mut_servers().push(OpenApiServer {
+            url: url.into(),
+            description: None,
+        });
+        self
+    }
+    pub fn with_operation<P, M>(mut self, path: P, method: M, operation: OpenApiOperation) -> Self
+    where
+        P: Into<String>,
+        M: AsRef<str>,
+    {
+        let entry: &mut BTreeMap<String, OpenApiOperation> =
+            self.get_mut_paths().entry(path.into()).or_default();
+        let _: Option<OpenApiOperation> =
+            entry.insert(method.as_ref().trim().to_ascii_lowercase(), operation);
+        self
+    }
+}
+impl Default for OpenApiConfig {
+    fn default() -> Self {
+        Self {
+            spec: OpenApiSpec::default(),
+            spec_path: DEFAULT_SPEC_PATH.to_owned(),
+            docs_path: Some(DEFAULT_DOCS_PATH.to_owned()),
+            cache_control: DEFAULT_OPENAPI_CACHE_CONTROL.to_owned(),
+        }
+    }
+}
+impl OpenApiConfig {
+    pub fn from_spec(spec: OpenApiSpec) -> Self {
+        Self {
+            spec,
+            ..Self::default()
+        }
+    }
+    pub fn with_spec_path<S>(mut self, path: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_spec_path(path.into());
+        self
+    }
+    pub fn with_docs_path(mut self, path: Option<String>) -> Self {
+        self.set_docs_path(path);
+        self
+    }
+}
+impl OpenApiPlugin {
+    pub fn new(config: OpenApiConfig) -> Self {
+        let spec_json: Vec<u8> = to_vec(config.get_spec()).unwrap_or_default();
+        let spec_etag: String = compute_strong_etag(&spec_json);
+        let mut spec_resp: Response = Response::default();
+        spec_resp
+            .set_status_code(HttpStatus::Ok.code())
+            .set_header(CONTENT_TYPE, CONTENT_TYPE_JSON)
+            .set_header(ETAG, spec_etag.clone())
+            .set_header(CACHE_CONTROL, config.get_cache_control())
+            .set_body(spec_json);
+        let spec_wire: Vec<u8> = spec_resp.build();
+        let mut not_mod_resp: Response = Response::default();
+        not_mod_resp
+            .set_status_code(HttpStatus::NotModified.code())
+            .set_header(ETAG, spec_etag.clone())
+            .set_header(CACHE_CONTROL, config.get_cache_control());
+        let spec_not_modified_wire: Vec<u8> = not_mod_resp.build();
+        let docs_html: String = render_docs_html(
+            config.get_spec().get_info().get_title(),
+            config.get_spec().get_info().get_version(),
+            config.get_spec_path(),
+        );
+        let mut docs_resp: Response = Response::default();
+        docs_resp
+            .set_status_code(HttpStatus::Ok.code())
+            .set_header(CONTENT_TYPE, CONTENT_TYPE_HTML)
+            .set_header(CACHE_CONTROL, config.get_cache_control())
+            .set_body(docs_html.into_bytes());
+        let docs_wire: Vec<u8> = docs_resp.build();
+        Self {
+            config,
+            spec_etag,
+            spec_wire,
+            spec_not_modified_wire,
+            docs_wire,
+        }
+    }
+    pub fn init(config: OpenApiConfig) -> &'static Self {
+        OPENAPI_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        OPENAPI_PLUGIN.get()
+    }
+    #[inline(always)]
+    pub fn get_spec_etag(&self) -> &str {
+        let Self { spec_etag, .. } = self;
+        spec_etag.as_str()
+    }
+    #[inline(always)]
+    pub fn get_spec_wire(&self) -> &[u8] {
+        let Self { spec_wire, .. } = self;
+        spec_wire
+    }
+    #[inline(always)]
+    pub fn get_docs_wire(&self) -> &[u8] {
+        let Self { docs_wire, .. } = self;
+        docs_wire
+    }
+}
+impl ServerHook for OpenapiHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = OpenApiPlugin::get() else {
+            return Status::Continue;
+        };
+        let OpenApiPlugin {
+            config,
+            spec_etag,
+            spec_wire,
+            spec_not_modified_wire,
+            docs_wire,
+            ..
+        } = plugin;
+        let method: &Method = ctx.get_request().get_method();
+        if !method.is_get() && !method.is_head() {
+            return Status::Continue;
+        }
+        let path: &str = ctx.get_request().get_path();
+        if path == config.get_spec_path().as_str() {
+            let wire: &[u8] = if ctx.get_request().matches_if_none_match(spec_etag) {
+                spec_not_modified_wire
+            } else {
+                spec_wire
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return Status::Reject;
+        }
+        if let Some(docs_path) = config.try_get_docs_path()
+            && path == docs_path.as_str()
+        {
+            let _: Result<(), ResponseError> = stream.try_send(docs_wire).await;
+            return Status::Reject;
+        }
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/openapi/src/static.rs
+```rust
+use super::*;
+pub(crate) static OPENAPI_PLUGIN: OnceLock<OpenApiPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/openapi/src/const.rs
+```rust
+pub const OPENAPI_VERSION: &str = "3.1.0";
+pub const DEFAULT_SPEC_PATH: &str = "/openapi.json";
+pub const DEFAULT_DOCS_PATH: &str = "/docs";
+pub const DEFAULT_OPENAPI_CACHE_CONTROL: &str = "public, max-age=300";
+pub(crate) const CONTENT_TYPE_JSON: &str = "application/json; charset=utf-8";
+pub(crate) const CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
+pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const DEFAULT_API_TITLE: &str = "Hyperlane API";
+pub(crate) const DEFAULT_API_VERSION: &str = "1.0.0";
+```
+# Path: hyperlane/plugin/openapi/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Data, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OpenApiInfo {
+    pub(crate) title: String,
+    pub(crate) version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Eq, Getter, PartialEq, Serialize)]
+pub struct OpenApiServer {
+    pub(crate) url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Eq, Getter, PartialEq, Serialize)]
+pub struct OpenApiParameter {
+    pub(crate) name: String,
+    #[serde(rename = "in")]
+    pub(crate) location: String,
+    #[get(type(copy))]
+    pub(crate) required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Eq, Getter, PartialEq, Serialize)]
+pub struct OpenApiResponse {
+    pub(crate) description: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) content: BTreeMap<String, Value>,
+}
+#[derive(Clone, Data, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OpenApiOperation {
+    pub(crate) summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(rename = "operationId", skip_serializing_if = "Option::is_none")]
+    pub(crate) operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parameters: Vec<OpenApiParameter>,
+    pub(crate) responses: BTreeMap<String, OpenApiResponse>,
+}
+#[derive(Clone, Data, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OpenApiSpec {
+    pub(crate) openapi: String,
+    pub(crate) info: OpenApiInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) servers: Vec<OpenApiServer>,
+    pub(crate) paths: BTreeMap<String, BTreeMap<String, OpenApiOperation>>,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct OpenApiConfig {
+    pub(crate) spec: OpenApiSpec,
+    pub(crate) spec_path: String,
+    pub(crate) docs_path: Option<String>,
+    pub(crate) cache_control: String,
+}
+#[derive(Clone, Debug)]
+pub struct OpenApiPlugin {
+    pub(crate) config: OpenApiConfig,
+    pub(crate) spec_etag: String,
+    pub(crate) spec_wire: Vec<u8>,
+    pub(crate) spec_not_modified_wire: Vec<u8>,
+    pub(crate) docs_wire: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-52)]
+pub struct OpenapiHook;
+```
+# Path: hyperlane/plugin/openapi/src/fn.rs
+```rust
+use super::*;
+pub(crate) fn compute_strong_etag(bytes: &[u8]) -> String {
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(bytes);
+    let digest: u64 = hasher.finish();
+    let mut out: [u8; 18] = [b'"'; 18];
+    let raw: [u8; 8] = digest.to_be_bytes();
+    for i in 0..8usize {
+        out[1 + i * 2] = HEX_LOWER[(raw[i] >> 4) as usize];
+        out[2 + i * 2] = HEX_LOWER[(raw[i] & 0x0f) as usize];
+    }
+    from_utf8(&out).unwrap_or_default().to_owned()
+}
+pub(crate) fn html_escape(input: &str) -> String {
+    let mut out: String = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+pub(crate) fn render_docs_html(title: &str, version: &str, spec_path: &str) -> String {
+    let safe_title: String = html_escape(title);
+    let safe_version: String = html_escape(version);
+    let safe_spec: String = html_escape(spec_path);
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{safe_title} ({safe_version})</title><style>body{{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111}}code,pre{{background:#f4f4f6;padding:.2rem .4rem;border-radius:4px}}pre{{padding:1rem;overflow:auto}}.op{{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:.75rem 0}}.m{{font-weight:700;text-transform:uppercase;margin-right:.5rem;color:#0b5fff}}</style></head><body><h1>{safe_title} <small>{safe_version}</small></h1><p>Spec: <a href=\"{safe_spec}\">{safe_spec}</a></p><div id=\"ops\">Loading specification...</div><script>fetch('{safe_spec}').then(r=>r.json()).then(spec=>{{const root=document.getElementById('ops');root.innerHTML='';for(const [path,methods] of Object.entries(spec.paths||{{}})){{for(const [m,op] of Object.entries(methods)){{const el=document.createElement('div');el.className='op';el.innerHTML='<span class=\"m\">'+m+'</span><code>'+path+'</code> — '+(op.summary||'');root.appendChild(el);}}}}}});</script></body></html>"
+    )
+}
+```
+# Path: hyperlane/plugin/openapi/src/lib.rs
+```rust
+mod r#const;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#struct::*};
+pub(crate) use {r#fn::*, r#static::*};
+use std::{collections::BTreeMap, hash::Hasher, str::from_utf8, sync::OnceLock};
+use {
+    hyperlane::{
+        CACHE_CONTROL, CONTENT_TYPE, Context, ETAG, HttpStatus, Method, Response, ResponseError,
+        ServerHook, Status, Stream, XxHash3_64,
+    },
+    lombok_macros::*,
+    serde::{Deserialize, Serialize},
+    serde_json::{Value, to_vec},
 };
 ```
 # Path: hyperlane/plugin/sse/README.md
@@ -39323,6 +44780,968 @@ use {
     lombok_macros::*,
 };
 ```
+# Path: hyperlane/plugin/env/README.md
+# hyperlane-plugin-env
+Zero-dependency `.env` parser, layered environment loader, redacting `SecretValue`, and `HYPERLANE_*` `ServerConfig` builder for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Parses `.env` files with single/double quotes, escapes, `export`, comments, and `${VAR}` interpolation.
+- Builds Hyperlane `ServerConfig` directly from `HYPERLANE_ADDRESS`/`HOST`/`PORT`, `NODELAY`, `TTL`, `PROTOCOL`, and `TLS_CERT`/`TLS_KEY`.
+- Typed extraction (`get_parse`, `get_bool`, `get_duration`, `require_string`) and redacting `SecretValue`.
+- Zero per-request middleware overhead.
+# Path: hyperlane/plugin/env/tests/mod.rs
+```rust
+mod env;
+use super::*;
+```
+# Path: hyperlane/plugin/env/tests/env/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/env/tests/env/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_env_dotenv_interpolation_secret_and_server_config() {
+    let raw: &str = "\
+# Hyperlane settings\n\
+export HYPERLANE_HOST=0.0.0.0\n\
+HYPERLANE_PORT=8088\n\
+HYPERLANE_ADDRESS=\"${HYPERLANE_HOST}:${HYPERLANE_PORT}\"\n\
+HYPERLANE_NODELAY=true\n\
+HYPERLANE_TTL=64\n\
+HYPERLANE_PROTOCOL=http2\n\
+HYPERLANE_TLS_CERT=/etc/ssl/cert.pem\n\
+HYPERLANE_TLS_KEY=/etc/ssl/key.pem\n\
+HYPERLANE_TIMEOUT=15s\n\
+HYPERLANE_API_SECRET='top-secret-value'\n";
+    let plugin: EnvPlugin = EnvPlugin::from_dotenv_str(raw)
+        .unwrap()
+        .with_prefix(DEFAULT_ENV_PREFIX);
+    let server_cfg: ServerConfig = plugin.load_server_config().unwrap();
+    assert_eq!(server_cfg.get_address(), "0.0.0.0:8088");
+    assert_eq!(server_cfg.get_nodelay(), Some(true));
+    assert_eq!(server_cfg.get_ttl(), Some(64));
+    assert_eq!(server_cfg.get_protocol(), ServerProtocol::Http2);
+    assert_eq!(
+        server_cfg.try_get_tls().unwrap().get_certificate_path(),
+        "/etc/ssl/cert.pem"
+    );
+    assert_eq!(
+        plugin.get_duration("TIMEOUT").unwrap(),
+        Some(Duration::from_secs(15))
+    );
+    let secret: SecretValue = plugin.require_secret("API_SECRET").unwrap();
+    assert_eq!(secret.expose(), "top-secret-value");
+    assert_eq!(format!("{secret:?}"), REDACTED_MARKER);
+    assert_eq!(format!("{secret}"), REDACTED_MARKER);
+}
+```
+# Path: hyperlane/plugin/env/src/impl.rs
+```rust
+use super::*;
+impl Display for EnvError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(k) => write!(f, "{ERR_MISSING}: {k}"),
+            Self::Parse { key, reason } => write!(f, "{ERR_PARSE} '{key}': {reason}"),
+            Self::Syntax { line, reason } => write!(f, "{ERR_SYNTAX} at line {line}: {reason}"),
+            Self::Io(msg) => write!(f, "{ERR_IO}: {msg}"),
+        }
+    }
+}
+impl Error for EnvError {}
+impl SecretValue {
+    pub fn new<S>(value: S) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            inner: value.into(),
+        }
+    }
+    #[inline(always)]
+    pub fn expose(&self) -> &str {
+        let Self { inner } = self;
+        inner.as_str()
+    }
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        let Self { inner } = self;
+        inner.is_empty()
+    }
+}
+impl Debug for SecretValue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_MARKER)
+    }
+}
+impl Display for SecretValue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_MARKER)
+    }
+}
+impl EnvPlugin {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn from_process_env() -> Self {
+        let mut loader: Self = Self::new();
+        let _: &mut Self = loader.merge_process_env();
+        loader
+    }
+    pub fn from_dotenv_str(content: &str) -> Result<Self, EnvError> {
+        let values: BTreeMap<String, String> = parse_dotenv(content)?;
+        Ok(Self {
+            prefix: String::new(),
+            values,
+        })
+    }
+    pub fn with_prefix<S>(self, prefix: S) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
+    }
+    pub fn init(plugin: Self) -> &'static Self {
+        ENV_PLUGIN.get_or_init(|| plugin)
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        ENV_PLUGIN.get()
+    }
+    pub fn merge_dotenv_file(&mut self, path: &Path) -> Result<&mut Self, EnvError> {
+        let content: String =
+            fs::read_to_string(path).map_err(|e: io::Error| EnvError::Io(e.to_string()))?;
+        let parsed: BTreeMap<String, String> = parse_dotenv(&content)?;
+        let Self { values, .. } = self;
+        values.extend(parsed);
+        Ok(self)
+    }
+    pub fn merge_process_env(&mut self) -> &mut Self {
+        let Self { values, .. } = self;
+        for (k, v) in env::vars() {
+            let _: Option<String> = values.insert(k, v);
+        }
+        self
+    }
+    pub fn set<K, V>(&mut self, key: K, value: V) -> &mut Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let Self { values, .. } = self;
+        let _: Option<String> = values.insert(key.into(), value.into());
+        self
+    }
+    fn full_key(&self, key: &str) -> String {
+        let Self { prefix, .. } = self;
+        if prefix.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{prefix}{key}")
+        }
+    }
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        let Self { values, .. } = self;
+        let resolved: String = self.full_key(key);
+        values.get(&resolved).map(String::as_str)
+    }
+    pub fn require_string(&self, key: &str) -> Result<String, EnvError> {
+        self.get_str(key)
+            .map(str::to_owned)
+            .ok_or_else(|| EnvError::Missing(self.full_key(key)))
+    }
+    pub fn require_secret(&self, key: &str) -> Result<SecretValue, EnvError> {
+        self.require_string(key).map(SecretValue::new)
+    }
+    pub fn get_parse<T>(&self, key: &str) -> Result<Option<T>, EnvError>
+    where
+        T: FromStr,
+        T::Err: Display,
+    {
+        let Some(raw) = self.get_str(key) else {
+            return Ok(None);
+        };
+        let parsed: T = raw
+            .trim()
+            .parse::<T>()
+            .map_err(|e: T::Err| EnvError::Parse {
+                key: self.full_key(key),
+                reason: e.to_string(),
+            })?;
+        Ok(Some(parsed))
+    }
+    pub fn get_bool(&self, key: &str) -> Result<Option<bool>, EnvError> {
+        let Some(raw) = self.get_str(key) else {
+            return Ok(None);
+        };
+        let lower: String = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            BOOL_TRUE | "1" | "yes" | "on" => Ok(Some(true)),
+            BOOL_FALSE | "0" | "no" | "off" => Ok(Some(false)),
+            _ => Err(EnvError::Parse {
+                key: self.full_key(key),
+                reason: ERR_INVALID_BOOL.to_owned(),
+            }),
+        }
+    }
+    pub fn get_duration(&self, key: &str) -> Result<Option<Duration>, EnvError> {
+        let Some(raw) = self.get_str(key) else {
+            return Ok(None);
+        };
+        let t: &str = raw.trim();
+        let dur: Option<Duration> = if let Some(s) = t.strip_suffix("ms") {
+            s.trim().parse::<u64>().ok().map(Duration::from_millis)
+        } else if let Some(s) = t.strip_suffix('s') {
+            s.trim().parse::<u64>().ok().map(Duration::from_secs)
+        } else if let Some(s) = t.strip_suffix('m') {
+            s.trim()
+                .parse::<u64>()
+                .ok()
+                .map(|v: u64| Duration::from_secs(v.saturating_mul(60)))
+        } else if let Some(s) = t.strip_suffix('h') {
+            s.trim()
+                .parse::<u64>()
+                .ok()
+                .map(|v: u64| Duration::from_secs(v.saturating_mul(3600)))
+        } else {
+            t.parse::<u64>().ok().map(Duration::from_secs)
+        };
+        match dur {
+            Some(d) => Ok(Some(d)),
+            None => Err(EnvError::Parse {
+                key: self.full_key(key),
+                reason: ERR_INVALID_DURATION.to_owned(),
+            }),
+        }
+    }
+    pub fn load_server_config(&self) -> Result<ServerConfig, EnvError> {
+        let mut cfg: ServerConfig = ServerConfig::default();
+        if let Some(addr) = self.get_str(KEY_ADDRESS) {
+            cfg.set_address(addr.trim());
+        } else if let (Some(host), Some(port)) = (self.get_str(KEY_HOST), self.get_str(KEY_PORT)) {
+            cfg.set_address(format!("{}:{}", host.trim(), port.trim()));
+        }
+        if let Some(nodelay) = self.get_bool(KEY_NODELAY)? {
+            cfg.set_nodelay(Some(nodelay));
+        }
+        let ttl: Option<u32> = self.get_parse(KEY_TTL)?;
+        if let Some(ttl_val) = ttl {
+            cfg.set_ttl(Some(ttl_val));
+        }
+        if let Some(proto_raw) = self.get_str(KEY_PROTOCOL) {
+            let proto: ServerProtocol = match proto_raw.trim().to_ascii_lowercase().as_str() {
+                PROTO_HTTP1 => ServerProtocol::Http1,
+                PROTO_HTTP2 => ServerProtocol::Http2,
+                PROTO_HTTP3 => ServerProtocol::Http3,
+                _ => {
+                    return Err(EnvError::Parse {
+                        key: self.full_key(KEY_PROTOCOL),
+                        reason: ERR_INVALID_PROTOCOL.to_owned(),
+                    });
+                }
+            };
+            cfg.set_protocol(proto);
+        }
+        if let (Some(cert), Some(key)) = (self.get_str(KEY_TLS_CERT), self.get_str(KEY_TLS_KEY)) {
+            cfg.set_tls(Some(TlsConfig::new(
+                cert.trim().to_owned(),
+                key.trim().to_owned(),
+            )));
+        }
+        Ok(cfg)
+    }
+}
+```
+# Path: hyperlane/plugin/env/src/enum.rs
+```rust
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EnvError {
+    Missing(String),
+    Parse {
+        key: String,
+        reason: String,
+    },
+    Syntax {
+        line: usize,
+        reason: String,
+    },
+    Io(String),
+}
+```
+# Path: hyperlane/plugin/env/src/static.rs
+```rust
+use super::*;
+pub(crate) static ENV_PLUGIN: OnceLock<EnvPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/env/src/const.rs
+```rust
+pub const DEFAULT_ENV_PREFIX: &str = "HYPERLANE_";
+pub const KEY_ADDRESS: &str = "ADDRESS";
+pub const KEY_HOST: &str = "HOST";
+pub const KEY_PORT: &str = "PORT";
+pub const KEY_NODELAY: &str = "NODELAY";
+pub const KEY_TTL: &str = "TTL";
+pub const KEY_PROTOCOL: &str = "PROTOCOL";
+pub const KEY_TLS_CERT: &str = "TLS_CERT";
+pub const KEY_TLS_KEY: &str = "TLS_KEY";
+pub const REDACTED_MARKER: &str = "[REDACTED]";
+pub(crate) const EXPORT_PREFIX: &str = "export ";
+pub(crate) const BOOL_TRUE: &str = "true";
+pub(crate) const BOOL_FALSE: &str = "false";
+pub(crate) const PROTO_HTTP1: &str = "http1";
+pub(crate) const PROTO_HTTP2: &str = "http2";
+pub(crate) const PROTO_HTTP3: &str = "http3";
+pub(crate) const ERR_MISSING: &str = "missing required env key";
+pub(crate) const ERR_PARSE: &str = "failed to parse env key";
+pub(crate) const ERR_SYNTAX: &str = "invalid .env syntax";
+pub(crate) const ERR_IO: &str = "failed to read .env file";
+pub(crate) const ERR_INVALID_BOOL: &str = "invalid boolean";
+pub(crate) const ERR_INVALID_DURATION: &str = "invalid duration";
+pub(crate) const ERR_INVALID_PROTOCOL: &str = "expected http1, http2, or http3";
+pub(crate) const ERR_MISSING_EQ: &str = "missing '=' separator";
+pub(crate) const ERR_INVALID_KEY: &str = "invalid variable name";
+pub(crate) const ERR_UNCLOSED_QUOTE: &str = "unterminated quoted value";
+```
+# Path: hyperlane/plugin/env/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Eq, PartialEq)]
+pub struct SecretValue {
+    pub(crate) inner: String,
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EnvPlugin {
+    pub(crate) prefix: String,
+    pub(crate) values: BTreeMap<String, String>,
+}
+```
+# Path: hyperlane/plugin/env/src/fn.rs
+```rust
+use super::*;
+pub(crate) fn is_valid_key(key: &str) -> bool {
+    let bytes: &[u8] = key.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b: &u8| b.is_ascii_alphanumeric() || *b == b'_')
+}
+pub(crate) fn interpolate(raw: &str, parsed: &BTreeMap<String, String>) -> String {
+    if !raw.as_bytes().contains(&b'$') || !raw.contains("${") {
+        return raw.to_owned();
+    }
+    let mut out: String = String::with_capacity(raw.len());
+    let mut rest: &str = raw;
+    while let Some(idx) = rest.find("${") {
+        out.push_str(&rest[..idx]);
+        let after: &str = &rest[idx + 2..];
+        if let Some(close) = after.find('}') {
+            let key: &str = after[..close].trim();
+            if let Some(val) = parsed.get(key) {
+                out.push_str(val);
+            } else if let Ok(val) = env::var(key) {
+                out.push_str(&val);
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push_str("${");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+pub(crate) fn parse_double_quoted(raw: &str, line: usize) -> Result<String, EnvError> {
+    let mut out: String = String::with_capacity(raw.len());
+    let mut chars: Chars<'_> = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            return Ok(out);
+        }
+        if ch == '\\' {
+            let Some(esc) = chars.next() else {
+                return Err(EnvError::Syntax {
+                    line,
+                    reason: ERR_UNCLOSED_QUOTE.to_owned(),
+                });
+            };
+            match esc {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err(EnvError::Syntax {
+        line,
+        reason: ERR_UNCLOSED_QUOTE.to_owned(),
+    })
+}
+pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, EnvError> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no: usize = idx + 1;
+        let trimmed: &str = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body: &str = trimmed
+            .strip_prefix(EXPORT_PREFIX)
+            .unwrap_or(trimmed)
+            .trim_start();
+        let Some((key_raw, val_raw)) = body.split_once('=') else {
+            return Err(EnvError::Syntax {
+                line: line_no,
+                reason: ERR_MISSING_EQ.to_owned(),
+            });
+        };
+        let key: &str = key_raw.trim();
+        if !is_valid_key(key) {
+            return Err(EnvError::Syntax {
+                line: line_no,
+                reason: ERR_INVALID_KEY.to_owned(),
+            });
+        }
+        let val_trim: &str = val_raw.trim();
+        let value: String = if let Some(after_sq) = val_trim.strip_prefix('\'') {
+            let Some(end) = after_sq.find('\'') else {
+                return Err(EnvError::Syntax {
+                    line: line_no,
+                    reason: ERR_UNCLOSED_QUOTE.to_owned(),
+                });
+            };
+            after_sq[..end].to_owned()
+        } else if let Some(after_dq) = val_trim.strip_prefix('"') {
+            let unescaped: String = parse_double_quoted(after_dq, line_no)?;
+            interpolate(&unescaped, &out)
+        } else {
+            let no_comment: &str = match val_trim.find(" #") {
+                Some(pos) => val_trim[..pos].trim_end(),
+                None => val_trim,
+            };
+            interpolate(no_comment, &out)
+        };
+        let _: Option<String> = out.insert(key.to_owned(), value);
+    }
+    Ok(out)
+}
+```
+# Path: hyperlane/plugin/env/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
+pub(crate) use r#static::*;
+use std::{
+    collections::BTreeMap,
+    env,
+    error::Error,
+    fmt::{self, Debug, Display, Formatter},
+    fs, io,
+    path::Path,
+    str::{Chars, FromStr},
+    sync::OnceLock,
+    time::Duration,
+};
+use hyperlane::{ServerConfig, ServerProtocol, TlsConfig};
+```
+# Path: hyperlane/plugin/canary/README.md
+# hyperlane-plugin-canary
+Deterministic feature-flag, A/B testing, and progressive canary rollout middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Deterministic `XxHash3_64` `0..10_000` basis-point sticky bucketing by header, cookie, or path.
+- Forced QA/ops override header (`X-Canary-Override`).
+- Longest-prefix route scoping with weighted multi-arm experiments.
+- Injects `CanaryDecision` into `Context` and emits `X-Variant` + `Vary` response headers.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`-88` / `-68`).
+# Path: hyperlane/plugin/canary/tests/mod.rs
+```rust
+mod canary;
+use super::*;
+```
+# Path: hyperlane/plugin/canary/tests/canary/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/canary/tests/canary/fn.rs
+```rust
+use super::*;
+fn put_req_header(req: &mut Request, key: &str, value: &str) {
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), dq);
+}
+#[test]
+fn test_canary_deterministic_bucketing_distribution_and_override() {
+    let rule: ExperimentRule = ExperimentRule::new("checkout-v2", "/checkout", "control")
+        .with_variant("canary", 2_000)
+        .with_variant("control", 8_000);
+    let config: CanaryConfig = CanaryConfig::default()
+        .with_experiment(rule)
+        .with_sticky_cookie("uid");
+    let plugin: CanaryPlugin = CanaryPlugin::new(config);
+    let mut canary_hits: usize = 0;
+    for i in 0..2000usize {
+        let mut req: Request = Request::default();
+        req.set_path("/checkout/pay".to_owned());
+        put_req_header(&mut req, "x-user-id", &format!("user-{i}"));
+        let d1: CanaryDecision = plugin.evaluate(&req).unwrap();
+        let d2: CanaryDecision = plugin.evaluate(&req).unwrap();
+        assert_eq!(d1, d2);
+        if d1.is_variant("canary") {
+            canary_hits += 1;
+        }
+    }
+    assert!(canary_hits > 300 && canary_hits < 520);
+    let mut ov_req: Request = Request::default();
+    ov_req.set_path("/checkout/pay".to_owned());
+    put_req_header(&mut ov_req, "x-canary-override", "canary");
+    let ov: CanaryDecision = plugin.evaluate(&ov_req).unwrap();
+    assert!(ov.get_overridden());
+    assert!(ov.is_variant("canary"));
+    let mut ctx: Context = Context::default();
+    ctx.set_attribute(ATTR_CANARY_DECISION, ov);
+    plugin.apply_response_headers(&mut ctx);
+    assert_eq!(
+        ctx.get_response()
+            .get_headers()
+            .get("x-variant")
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some("canary")
+    );
+}
+```
+# Path: hyperlane/plugin/canary/src/impl.rs
+```rust
+use super::*;
+impl VariantWeight {
+    pub fn new<S>(name: S, weight_bps: u16) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            name: name.into(),
+            weight_bps: weight_bps.min(BASIS_POINTS_MAX),
+        }
+    }
+}
+impl ExperimentRule {
+    pub fn new<N, P, D>(name: N, path_prefix: P, default_variant: D) -> Self
+    where
+        N: Into<String>,
+        P: Into<String>,
+        D: Into<String>,
+    {
+        Self {
+            name: name.into(),
+            path_prefix: path_prefix.into(),
+            variants: Vec::new(),
+            default_variant: default_variant.into(),
+        }
+    }
+    pub fn with_variant<S>(mut self, name: S, weight_bps: u16) -> Self
+    where
+        S: Into<String>,
+    {
+        self.get_mut_variants()
+            .push(VariantWeight::new(name, weight_bps));
+        self
+    }
+}
+impl CanaryDecision {
+    #[inline]
+    pub fn from_context(ctx: &Context) -> Option<Self> {
+        ctx.try_get_attribute::<Self, _>(ATTR_CANARY_DECISION)
+    }
+    #[inline]
+    pub fn is_variant(&self, expected: &str) -> bool {
+        self.get_variant().as_str() == expected
+    }
+}
+impl Default for CanaryConfig {
+    fn default() -> Self {
+        Self {
+            experiments: Vec::new(),
+            sticky_header: DEFAULT_STICKY_HEADER.to_owned(),
+            sticky_cookie: None,
+            override_header: Some(DEFAULT_OVERRIDE_HEADER.to_owned()),
+            variant_response_header: DEFAULT_VARIANT_HEADER.to_owned(),
+            emit_vary: true,
+        }
+    }
+}
+impl CanaryConfig {
+    pub fn with_experiment(mut self, rule: ExperimentRule) -> Self {
+        self.get_mut_experiments().push(rule);
+        self
+    }
+    pub fn with_sticky_header<S>(mut self, header: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_sticky_header(header.into());
+        self
+    }
+    pub fn with_sticky_cookie<S>(mut self, cookie: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_sticky_cookie(Some(cookie.into()));
+        self
+    }
+}
+impl CanaryPlugin {
+    pub fn new(config: CanaryConfig) -> Self {
+        let mut rules: Vec<CompiledExperiment> = config
+            .get_experiments()
+            .iter()
+            .map(|exp: &ExperimentRule| {
+                let mut acc: u16 = 0;
+                let mut cumulative: Vec<(u16, String)> =
+                    Vec::with_capacity(exp.get_variants().len());
+                for arm in exp.get_variants() {
+                    if arm.get_weight_bps() == 0 {
+                        continue;
+                    }
+                    acc = acc
+                        .saturating_add(arm.get_weight_bps())
+                        .min(BASIS_POINTS_MAX);
+                    cumulative.push((acc, arm.get_name().clone()));
+                }
+                CompiledExperiment {
+                    name: exp.get_name().clone(),
+                    prefix: normalize_prefix(exp.get_path_prefix()),
+                    cumulative: cumulative.into_boxed_slice(),
+                    default_variant: exp.get_default_variant().clone(),
+                }
+            })
+            .collect();
+        rules.sort_by(|a: &CompiledExperiment, b: &CompiledExperiment| {
+            b.prefix.len().cmp(&a.prefix.len())
+        });
+        let sticky_header_lower: String = config.get_sticky_header().trim().to_ascii_lowercase();
+        let override_header_lower: Option<String> = config
+            .try_get_override_header()
+            .as_ref()
+            .map(|h: &String| h.trim().to_ascii_lowercase())
+            .filter(|h: &String| !h.is_empty());
+        let variant_header_lower: String = config
+            .get_variant_response_header()
+            .trim()
+            .to_ascii_lowercase();
+        Self {
+            config,
+            rules: rules.into_boxed_slice(),
+            sticky_header_lower,
+            override_header_lower,
+            variant_header_lower,
+        }
+    }
+    pub fn init(config: CanaryConfig) -> &'static Self {
+        CANARY_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        CANARY_PLUGIN.get()
+    }
+    #[inline]
+    pub fn evaluate(&self, request: &Request) -> Option<CanaryDecision> {
+        let Self {
+            config,
+            rules,
+            sticky_header_lower,
+            override_header_lower,
+            ..
+        } = self;
+        let path: &str = request.get_path();
+        let rule: &CompiledExperiment = rules
+            .iter()
+            .find(|r: &&CompiledExperiment| path_matches_prefix(path, &r.prefix))?;
+        if let Some(ov_header) = override_header_lower
+            && let Some(ov_val) = request
+                .get_headers()
+                .get(ov_header.as_str())
+                .and_then(|vals: &VecDeque<String>| vals.back())
+        {
+            let trimmed: &str = ov_val.trim();
+            if !trimmed.is_empty() {
+                return Some(CanaryDecision {
+                    experiment: rule.name.clone(),
+                    variant: trimmed.to_owned(),
+                    bucket: 0,
+                    overridden: true,
+                });
+            }
+        }
+        let subject: &str = if !sticky_header_lower.is_empty()
+            && let Some(val) = request
+                .get_headers()
+                .get(sticky_header_lower.as_str())
+                .and_then(|vals: &VecDeque<String>| vals.back())
+        {
+            val.trim()
+        } else if let Some(cookie_name) = config.try_get_sticky_cookie()
+            && let Some(raw_cookie) = request
+                .get_headers()
+                .get(COOKIE)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+            && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
+        {
+            found
+        } else {
+            path
+        };
+        let bucket: u16 = bucket_basis_points(&rule.name, subject);
+        for (upper, variant_name) in rule.cumulative.iter() {
+            if bucket < *upper {
+                return Some(CanaryDecision {
+                    experiment: rule.name.clone(),
+                    variant: variant_name.clone(),
+                    bucket,
+                    overridden: false,
+                });
+            }
+        }
+        Some(CanaryDecision {
+            experiment: rule.name.clone(),
+            variant: rule.default_variant.clone(),
+            bucket,
+            overridden: false,
+        })
+    }
+    #[inline]
+    pub fn apply_response_headers(&self, ctx: &mut Context) {
+        let Self {
+            config,
+            sticky_header_lower,
+            variant_header_lower,
+            ..
+        } = self;
+        if variant_header_lower.is_empty() {
+            return;
+        }
+        let Some(variant_copy): Option<String> = ctx
+            .try_get_attribute_ref::<CanaryDecision, _>(ATTR_CANARY_DECISION)
+            .map(|d: &CanaryDecision| d.get_variant().clone())
+        else {
+            return;
+        };
+        let response: &mut Response = ctx.get_mut_response();
+        response.set_header(variant_header_lower.as_str(), variant_copy.as_str());
+        if config.get_emit_vary() && !sticky_header_lower.is_empty() {
+            merge_vary_header(response, sticky_header_lower);
+        }
+    }
+}
+impl ServerHook for CanaryRequestHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CanaryPlugin::get() else {
+            return Status::Continue;
+        };
+        if let Some(decision) = plugin.evaluate(ctx.get_request()) {
+            ctx.set_attribute(ATTR_CANARY_DECISION, decision);
+        }
+        Status::Continue
+    }
+}
+impl ServerHook for CanaryResponseHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CanaryPlugin::get() else {
+            return Status::Continue;
+        };
+        plugin.apply_response_headers(ctx);
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/canary/src/static.rs
+```rust
+use super::*;
+pub(crate) static CANARY_PLUGIN: OnceLock<CanaryPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/canary/src/const.rs
+```rust
+pub const ATTR_CANARY_DECISION: &str = "hyperlane_plugin_canary.decision";
+pub const BASIS_POINTS_MAX: u16 = 10_000;
+pub const DEFAULT_STICKY_HEADER: &str = "x-user-id";
+pub const DEFAULT_OVERRIDE_HEADER: &str = "x-canary-override";
+pub const DEFAULT_VARIANT_HEADER: &str = "x-variant";
+pub(crate) const ROOT_SLASH: &str = "/";
+```
+# Path: hyperlane/plugin/canary/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct VariantWeight {
+    pub(crate) name: String,
+    #[get(type(copy))]
+    pub(crate) weight_bps: u16,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct ExperimentRule {
+    pub(crate) name: String,
+    pub(crate) path_prefix: String,
+    pub(crate) variants: Vec<VariantWeight>,
+    pub(crate) default_variant: String,
+}
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct CanaryDecision {
+    pub(crate) experiment: String,
+    pub(crate) variant: String,
+    #[get(type(copy))]
+    pub(crate) bucket: u16,
+    #[get(type(copy))]
+    pub(crate) overridden: bool,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct CanaryConfig {
+    pub(crate) experiments: Vec<ExperimentRule>,
+    pub(crate) sticky_header: String,
+    pub(crate) sticky_cookie: Option<String>,
+    pub(crate) override_header: Option<String>,
+    pub(crate) variant_response_header: String,
+    #[get(type(copy))]
+    pub(crate) emit_vary: bool,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledExperiment {
+    pub(crate) name: String,
+    pub(crate) prefix: String,
+    pub(crate) cumulative: Box<[(u16, String)]>,
+    pub(crate) default_variant: String,
+}
+#[derive(Clone, Debug)]
+pub struct CanaryPlugin {
+    pub(crate) config: CanaryConfig,
+    pub(crate) rules: Box<[CompiledExperiment]>,
+    pub(crate) sticky_header_lower: String,
+    pub(crate) override_header_lower: Option<String>,
+    pub(crate) variant_header_lower: String,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-88)]
+pub struct CanaryRequestHook;
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(-68)]
+pub struct CanaryResponseHook;
+```
+# Path: hyperlane/plugin/canary/src/fn.rs
+```rust
+use super::*;
+#[inline]
+pub fn bucket_basis_points(experiment: &str, subject: &str) -> u16 {
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(experiment.as_bytes());
+    hasher.write(&[0xffu8]);
+    hasher.write(subject.as_bytes());
+    let digest: u64 = hasher.finish();
+    (digest % u64::from(BASIS_POINTS_MAX)) as u16
+}
+#[inline]
+pub(crate) fn find_cookie_slice<'a>(raw_cookie: &'a str, cookie_name: &str) -> Option<&'a str> {
+    for pair in raw_cookie.split(';') {
+        let trimmed: &'a str = pair.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == cookie_name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+        return ROOT_SLASH.to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+#[inline]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_SLASH {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        rest.is_empty() || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+#[inline]
+pub(crate) fn merge_vary_header(response: &mut Response, header_name: &str) {
+    if header_name.is_empty() {
+        return;
+    }
+    if let Some(slot) = response.get_headers().get(VARY) {
+        let present: bool = slot.iter().any(|v: &String| {
+            v.split(',').any(|tok: &str| {
+                let t: &str = tok.trim();
+                t == "*" || t.eq_ignore_ascii_case(header_name)
+            })
+        });
+        if !present {
+            response.add_header(VARY, header_name);
+        }
+    } else {
+        response.set_header(VARY, header_name);
+    }
+}
+```
+# Path: hyperlane/plugin/canary/src/lib.rs
+```rust
+mod r#const;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#fn::*, r#struct::*};
+pub(crate) use r#static::*;
+use std::{collections::VecDeque, hash::Hasher, sync::OnceLock};
+use {
+    hyperlane::{COOKIE, Context, Request, Response, ServerHook, Status, Stream, VARY, XxHash3_64},
+    lombok_macros::*,
+};
+```
 # Path: hyperlane/plugin/gateway/README.md
 <div align="center">
 # hyperlane-plugin-gateway
@@ -40128,8 +46547,7 @@ impl ServerHook for GatewayHook {
         runtime
             .forward_matched(compiled, ctx, peer_ip.as_deref())
             .await;
-        let wire: Vec<u8> = ctx.get_mut_response().build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 }
@@ -40828,25 +47246,27 @@ impl SecurityPlugin {
             ..
         } = self;
         let headers_slice: &[(&'static str, String)] = compiled_headers.as_slice();
-        let headers: &mut ResponseHeaders = response.get_mut_headers();
-        if headers.is_empty() {
-            headers.reserve(headers_slice.len());
-            for (name, value) in headers_slice {
-                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
-                deque.push_back(value.clone());
-                headers.insert((*name).to_owned(), deque);
-            }
+        if response.get_headers().is_empty() {
+            response.set_headers_batch(headers_slice);
             return;
         }
+        let mut missing: [(&str, &str); 16] = [("", ""); 16];
+        let mut missing_len: usize = 0;
         for (name, value) in headers_slice {
-            if !headers.contains_key(*name) {
-                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
-                deque.push_back(value.clone());
-                headers.insert((*name).to_owned(), deque);
+            if !response.get_headers().contains_key(*name) {
+                if missing_len < missing.len() {
+                    missing[missing_len] = (*name, value.as_str());
+                    missing_len += 1;
+                } else {
+                    response.set_header(*name, value.as_str());
+                }
             }
         }
+        if missing_len > 0 {
+            response.set_headers_batch(&missing[..missing_len]);
+        }
         if config.get_headers().get_remove_powered_by() {
-            let _: Option<VecDeque<String>> = headers.remove(X_POWERED_BY);
+            let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);
         }
     }
 }
@@ -40863,8 +47283,7 @@ impl ServerHook for SecurityRequestHook {
             ctx.get_mut_response()
                 .set_status_code(violation.status_code())
                 .set_body(Vec::new());
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         Status::Continue
@@ -41575,9 +47994,533 @@ use {
     hyperlane::{
         CONTENT_SECURITY_POLICY, COOKIE, CROSS_ORIGIN_EMBEDDER_POLICY, CROSS_ORIGIN_OPENER_POLICY,
         CROSS_ORIGIN_RESOURCE_POLICY, Context, HOST, HttpStatus, Method, PERMISSIONS_POLICY,
-        REFERRER_POLICY, Request, Response, ResponseError, ResponseHeaders,
-        STRICT_TRANSPORT_SECURITY, ServerHook, Status, Stream, X_CONTENT_TYPE_OPTIONS,
-        X_FRAME_OPTIONS, X_POWERED_BY,
+        REFERRER_POLICY, Request, Response, ResponseError, STRICT_TRANSPORT_SECURITY, ServerHook,
+        Status, Stream, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, X_POWERED_BY,
+    },
+    lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/maintenance/README.md
+# hyperlane-plugin-maintenance
+Lock-free atomic maintenance and read-only mode middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Single atomic load on the `Active` fast path (zero allocations, zero locks).
+- Instant zero-restart live transitions between `Active`, `ReadOnly` (blocks non-safe HTTP methods), and `Maintenance`.
+- Exact path exemptions, segment-bounded prefix exemptions, and constant-time secret header token bypasses.
+- Prebuilt `503 Service Unavailable` wire buffers with configurable `Retry-After` and JSON/text payloads.
+- Transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-109)]`).
+## Quick Start
+```rust
+use hyperlane_plugin_maintenance::{MaintenanceConfig, MaintenanceMode, MaintenancePlugin};
+let plugin = MaintenancePlugin::init(
+    MaintenanceConfig::default()
+        .with_exempt_paths(["/healthz", "/readyz"])
+        .with_bypass_tokens("X-Maintenance-Bypass", ["ops-secret"]),
+);
+plugin.set_mode(MaintenanceMode::ReadOnly);
+```
+# Path: hyperlane/plugin/maintenance/tests/mod.rs
+```rust
+mod maintenance;
+use super::*;
+use std::collections::VecDeque;
+use hyperlane::Method;
+```
+# Path: hyperlane/plugin/maintenance/tests/maintenance/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/maintenance/tests/maintenance/fn.rs
+```rust
+use super::*;
+fn put_req_header(req: &mut Request, key: &str, value: &str) {
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), dq);
+}
+#[test]
+fn test_maintenance_live_mode_switching_and_bypasses() {
+    let config: MaintenanceConfig = MaintenanceConfig::default()
+        .with_initial_mode(MaintenanceMode::Active)
+        .with_exempt_paths(["/healthz"])
+        .with_exempt_prefixes(["/ops"])
+        .with_bypass_tokens("X-Maintenance-Bypass", ["secret-ops-key"]);
+    let plugin: MaintenancePlugin = MaintenancePlugin::new(config);
+    let mut get_req: Request = Request::default();
+    get_req
+        .set_method(Method::Get)
+        .set_path("/api/orders".to_owned());
+    let mut post_req: Request = Request::default();
+    post_req
+        .set_method(Method::Post)
+        .set_path("/api/orders".to_owned());
+    assert_eq!(plugin.evaluate(&get_req), MaintenanceDecision::Allow);
+    assert_eq!(plugin.evaluate(&post_req), MaintenanceDecision::Allow);
+    plugin.set_mode(MaintenanceMode::ReadOnly);
+    assert_eq!(plugin.evaluate(&get_req), MaintenanceDecision::Allow);
+    assert_eq!(
+        plugin.evaluate(&post_req),
+        MaintenanceDecision::RejectReadOnly
+    );
+    let mut bypass_post: Request = Request::default();
+    bypass_post
+        .set_method(Method::Post)
+        .set_path("/api/orders".to_owned());
+    put_req_header(&mut bypass_post, "x-maintenance-bypass", "secret-ops-key");
+    assert_eq!(plugin.evaluate(&bypass_post), MaintenanceDecision::Bypassed);
+    plugin.set_mode(MaintenanceMode::Maintenance);
+    assert_eq!(
+        plugin.evaluate(&get_req),
+        MaintenanceDecision::RejectMaintenance
+    );
+    let mut health_req: Request = Request::default();
+    health_req
+        .set_method(Method::Get)
+        .set_path("/healthz".to_owned());
+    assert_eq!(plugin.evaluate(&health_req), MaintenanceDecision::Bypassed);
+    let mut ops_req: Request = Request::default();
+    ops_req
+        .set_method(Method::Post)
+        .set_path("/ops/status".to_owned());
+    assert_eq!(plugin.evaluate(&ops_req), MaintenanceDecision::Bypassed);
+    let wire: String = String::from_utf8(
+        plugin
+            .reject_wire(MaintenanceDecision::RejectMaintenance)
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(wire.starts_with("HTTP/1.1 503"));
+    let lower: String = wire.to_ascii_lowercase();
+    assert!(lower.contains("retry-after:120") || lower.contains("retry-after: 120"));
+}
+```
+# Path: hyperlane/plugin/maintenance/src/impl.rs
+```rust
+use super::*;
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            initial_mode: MaintenanceMode::Active,
+            exempt_paths: Vec::new(),
+            exempt_prefixes: Vec::new(),
+            bypass_header: DEFAULT_BYPASS_HEADER.to_owned(),
+            bypass_tokens: Vec::new(),
+            status: HttpStatus::ServiceUnavailable,
+            retry_after_secs: Some(DEFAULT_RETRY_AFTER_SECS),
+            content_type: DEFAULT_MAINTENANCE_CONTENT_TYPE.to_owned(),
+            maintenance_body: DEFAULT_MAINTENANCE_BODY.to_vec(),
+            read_only_body: DEFAULT_READ_ONLY_BODY.to_vec(),
+        }
+    }
+}
+impl MaintenanceConfig {
+    pub fn with_initial_mode(mut self, mode: MaintenanceMode) -> Self {
+        self.set_initial_mode(mode);
+        self
+    }
+    pub fn with_exempt_paths<I, S>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_paths(paths.into_iter().map(Into::into).collect());
+        self
+    }
+    pub fn with_exempt_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+    pub fn with_bypass_tokens<H, I, S>(mut self, header_name: H, tokens: I) -> Self
+    where
+        H: Into<String>,
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_bypass_header(header_name.into())
+            .set_bypass_tokens(tokens.into_iter().map(Into::into).collect());
+        self
+    }
+    pub fn with_retry_after_secs(mut self, secs: Option<u64>) -> Self {
+        self.set_retry_after_secs(secs);
+        self
+    }
+    pub fn with_bodies<C, B1, B2>(
+        mut self,
+        content_type: C,
+        maintenance_body: B1,
+        read_only_body: B2,
+    ) -> Self
+    where
+        C: Into<String>,
+        B1: Into<Vec<u8>>,
+        B2: Into<Vec<u8>>,
+    {
+        self.set_content_type(content_type.into())
+            .set_maintenance_body(maintenance_body.into())
+            .set_read_only_body(read_only_body.into());
+        self
+    }
+}
+impl MaintenancePlugin {
+    pub fn new(config: MaintenanceConfig) -> Self {
+        let initial: u8 = mode_to_u8(config.get_initial_mode());
+        let bypass_header_lower: String = config.get_bypass_header().trim().to_ascii_lowercase();
+        let bypass_tokens: Box<[Box<[u8]>]> = config
+            .get_bypass_tokens()
+            .iter()
+            .filter(|t: &&String| !t.is_empty())
+            .map(|t: &String| t.as_bytes().to_vec().into_boxed_slice())
+            .collect::<Vec<Box<[u8]>>>()
+            .into_boxed_slice();
+        let mut unique_exempt: Vec<String> = config
+            .get_exempt_paths()
+            .iter()
+            .filter(|p: &&String| !p.is_empty())
+            .cloned()
+            .collect();
+        unique_exempt.sort_unstable();
+        unique_exempt.dedup();
+        let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
+            if unique_exempt.len() <= EXEMPT_SET_THRESHOLD {
+                (unique_exempt.into_boxed_slice(), None)
+            } else {
+                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                for path in unique_exempt {
+                    set.insert(path);
+                }
+                (Box::new([]), Some(set))
+            };
+        let exempt_prefixes: Box<[String]> = config
+            .get_exempt_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let maintenance_wire: Vec<u8> = build_reject_wire(
+            config.get_status(),
+            config.get_content_type(),
+            config.try_get_retry_after_secs(),
+            config.get_maintenance_body(),
+        );
+        let read_only_wire: Vec<u8> = build_reject_wire(
+            config.get_status(),
+            config.get_content_type(),
+            config.try_get_retry_after_secs(),
+            config.get_read_only_body(),
+        );
+        Self {
+            config,
+            mode: AtomicU8::new(initial),
+            bypass_header_lower,
+            bypass_tokens,
+            exempt_small,
+            exempt_set,
+            exempt_prefixes,
+            maintenance_wire,
+            read_only_wire,
+        }
+    }
+    pub fn init(config: MaintenanceConfig) -> &'static Self {
+        MAINTENANCE_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        MAINTENANCE_PLUGIN.get()
+    }
+    pub fn get_config(&self) -> &MaintenanceConfig {
+        let Self { config, .. } = self;
+        config
+    }
+    #[inline(always)]
+    pub fn current_mode(&self) -> MaintenanceMode {
+        let Self { mode, .. } = self;
+        mode_from_u8(mode.load(Ordering::Acquire))
+    }
+    #[inline(always)]
+    pub fn set_mode(&self, next: MaintenanceMode) {
+        let Self { mode, .. } = self;
+        mode.store(mode_to_u8(next), Ordering::Release);
+    }
+    pub fn switch_global_mode(next: MaintenanceMode) -> bool {
+        if let Some(plugin) = Self::get() {
+            plugin.set_mode(next);
+            true
+        } else {
+            false
+        }
+    }
+    #[inline]
+    pub fn is_path_exempt(&self, path: &str) -> bool {
+        let Self {
+            exempt_small,
+            exempt_set,
+            exempt_prefixes,
+            ..
+        } = self;
+        for exact in exempt_small.iter() {
+            if exact.as_str() == path {
+                return true;
+            }
+        }
+        if let Some(set) = exempt_set
+            && set.contains(path)
+        {
+            return true;
+        }
+        exempt_prefixes
+            .iter()
+            .any(|prefix: &String| path_matches_prefix(path, prefix))
+    }
+    #[inline]
+    pub fn has_valid_bypass_token(&self, request: &Request) -> bool {
+        let Self {
+            bypass_header_lower,
+            bypass_tokens,
+            ..
+        } = self;
+        if bypass_tokens.is_empty() || bypass_header_lower.is_empty() {
+            return false;
+        }
+        let Some(values) = request.get_headers().get(bypass_header_lower.as_str()) else {
+            return false;
+        };
+        let Some(candidate) = values.back() else {
+            return false;
+        };
+        let cand_bytes: &[u8] = candidate.trim().as_bytes();
+        let mut matched: bool = false;
+        for secret in bypass_tokens.iter() {
+            matched |= constant_time_eq(cand_bytes, secret);
+        }
+        matched
+    }
+    #[inline]
+    pub fn evaluate(&self, request: &Request) -> MaintenanceDecision {
+        let current: MaintenanceMode = self.current_mode();
+        if current == MaintenanceMode::Active {
+            return MaintenanceDecision::Allow;
+        }
+        if current == MaintenanceMode::ReadOnly && is_read_only_method(request.get_method()) {
+            return MaintenanceDecision::Allow;
+        }
+        if self.is_path_exempt(request.get_path()) || self.has_valid_bypass_token(request) {
+            return MaintenanceDecision::Bypassed;
+        }
+        match current {
+            MaintenanceMode::ReadOnly => MaintenanceDecision::RejectReadOnly,
+            MaintenanceMode::Maintenance => MaintenanceDecision::RejectMaintenance,
+            MaintenanceMode::Active => MaintenanceDecision::Allow,
+        }
+    }
+    #[inline]
+    pub fn reject_wire(&self, decision: MaintenanceDecision) -> &[u8] {
+        let Self {
+            maintenance_wire,
+            read_only_wire,
+            ..
+        } = self;
+        match decision {
+            MaintenanceDecision::RejectReadOnly => read_only_wire,
+            _ => maintenance_wire,
+        }
+    }
+}
+impl ServerHook for MaintenanceHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = MaintenancePlugin::get() else {
+            return Status::Continue;
+        };
+        let decision: MaintenanceDecision = plugin.evaluate(ctx.get_request());
+        match decision {
+            MaintenanceDecision::Allow | MaintenanceDecision::Bypassed => Status::Continue,
+            MaintenanceDecision::RejectReadOnly | MaintenanceDecision::RejectMaintenance => {
+                let wire: &[u8] = plugin.reject_wire(decision);
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                Status::Reject
+            }
+        }
+    }
+}
+```
+# Path: hyperlane/plugin/maintenance/src/enum.rs
+```rust
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MaintenanceMode {
+    #[default]
+    Active,
+    ReadOnly,
+    Maintenance,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaintenanceDecision {
+    Allow,
+    Bypassed,
+    RejectReadOnly,
+    RejectMaintenance,
+}
+```
+# Path: hyperlane/plugin/maintenance/src/static.rs
+```rust
+use super::*;
+pub(crate) static MAINTENANCE_PLUGIN: OnceLock<MaintenancePlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/maintenance/src/const.rs
+```rust
+pub const DEFAULT_BYPASS_HEADER: &str = "x-maintenance-bypass";
+pub const DEFAULT_MAINTENANCE_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub const DEFAULT_RETRY_AFTER_SECS: u64 = 120;
+pub const DEFAULT_MAINTENANCE_BODY: &[u8] =
+    br#"{"error":"service_unavailable","message":"service is under scheduled maintenance"}"#;
+pub const DEFAULT_READ_ONLY_BODY: &[u8] =
+    br#"{"error":"read_only_mode","message":"service is temporarily in read-only mode"}"#;
+pub(crate) const EXEMPT_SET_THRESHOLD: usize = 8;
+pub(crate) const MODE_TAG_ACTIVE: u8 = 0;
+pub(crate) const MODE_TAG_READ_ONLY: u8 = 1;
+pub(crate) const MODE_TAG_MAINTENANCE: u8 = 2;
+pub(crate) const ROOT_SLASH: &str = "/";
+```
+# Path: hyperlane/plugin/maintenance/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct MaintenanceConfig {
+    #[get(type(copy))]
+    pub(crate) initial_mode: MaintenanceMode,
+    pub(crate) exempt_paths: Vec<String>,
+    pub(crate) exempt_prefixes: Vec<String>,
+    pub(crate) bypass_header: String,
+    pub(crate) bypass_tokens: Vec<String>,
+    #[get(type(copy))]
+    pub(crate) status: HttpStatus,
+    #[get(type(copy))]
+    pub(crate) retry_after_secs: Option<u64>,
+    pub(crate) content_type: String,
+    pub(crate) maintenance_body: Vec<u8>,
+    pub(crate) read_only_body: Vec<u8>,
+}
+#[derive(Debug)]
+pub struct MaintenancePlugin {
+    pub(crate) config: MaintenanceConfig,
+    pub(crate) mode: AtomicU8,
+    pub(crate) bypass_header_lower: String,
+    pub(crate) bypass_tokens: Box<[Box<[u8]>]>,
+    pub(crate) exempt_small: Box<[String]>,
+    pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    pub(crate) exempt_prefixes: Box<[String]>,
+    pub(crate) maintenance_wire: Vec<u8>,
+    pub(crate) read_only_wire: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-109)]
+pub struct MaintenanceHook;
+```
+# Path: hyperlane/plugin/maintenance/src/fn.rs
+```rust
+use super::*;
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+        return ROOT_SLASH.to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+#[inline]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_SLASH {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        rest.is_empty() || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+#[inline(never)]
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    black_box(diff) == 0
+}
+#[inline(always)]
+pub(crate) fn is_read_only_method(method: &Method) -> bool {
+    method.is_get() || method.is_head() || method.is_options()
+}
+#[inline(always)]
+pub(crate) fn mode_to_u8(mode: MaintenanceMode) -> u8 {
+    match mode {
+        MaintenanceMode::Active => MODE_TAG_ACTIVE,
+        MaintenanceMode::ReadOnly => MODE_TAG_READ_ONLY,
+        MaintenanceMode::Maintenance => MODE_TAG_MAINTENANCE,
+    }
+}
+#[inline(always)]
+pub(crate) fn mode_from_u8(tag: u8) -> MaintenanceMode {
+    match tag {
+        MODE_TAG_READ_ONLY => MaintenanceMode::ReadOnly,
+        MODE_TAG_MAINTENANCE => MaintenanceMode::Maintenance,
+        _ => MaintenanceMode::Active,
+    }
+}
+pub(crate) fn build_reject_wire(
+    status: HttpStatus,
+    content_type: &str,
+    retry_after_secs: Option<u64>,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut resp: Response = Response::default();
+    resp.set_status_code(status.code())
+        .set_header(CONTENT_TYPE, content_type)
+        .set_body(body);
+    if let Some(secs) = retry_after_secs {
+        resp.set_header(RETRY_AFTER, secs.to_string());
+    }
+    resp.build()
+}
+```
+# Path: hyperlane/plugin/maintenance/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#struct::*};
+pub(crate) use {r#fn::*, r#static::*};
+use std::{
+    hint::black_box,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
+};
+use {
+    hyperlane::{
+        CONTENT_TYPE, Context, HashSetXxHash3_64, HttpStatus, Method, RETRY_AFTER, Request,
+        Response, ResponseError, ServerHook, Status, Stream, hash_set_xx_hash3_64,
     },
     lombok_macros::*,
 };
@@ -44073,8 +51016,7 @@ impl ServerHook for GrpcHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(&[] as &[u8]);
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         let req_encoding: Compress =
@@ -44092,15 +51034,21 @@ impl ServerHook for GrpcHook {
                 config,
             )
             .await;
-        let can_fast_wire: bool = ctx.get_request().get_version().is_http1_1()
+        let is_h2: bool = ctx.get_request().get_version().is_http2();
+        let can_fast_wire: bool = (is_h2 || ctx.get_request().get_version().is_http1_1())
             && ctx.get_response().get_headers().is_empty()
             && encoded_msg.is_empty()
             && matches!(config.get_compression(), Compress::Unknown);
         if can_fast_wire {
+            let wire_prefix: &[u8] = if is_h2 {
+                GRPC_WIRE_H2_PREFIX
+            } else {
+                GRPC_WIRE_PREFIX
+            };
             let status_bytes: &[u8] = status.code_str().as_bytes();
             let mut len_buf: [u8; GRPC_LEN_STACK_BUF] = [0u8; GRPC_LEN_STACK_BUF];
             let len_bytes: &[u8] = format_usize_stack(wire_body.len(), &mut len_buf);
-            let total_len: usize = GRPC_WIRE_PREFIX.len()
+            let total_len: usize = wire_prefix.len()
                 + status_bytes.len()
                 + GRPC_WIRE_CL.len()
                 + len_bytes.len()
@@ -44109,8 +51057,8 @@ impl ServerHook for GrpcHook {
             if total_len <= GRPC_WIRE_FAST_STACK_CAP {
                 let mut stack: [u8; GRPC_WIRE_FAST_STACK_CAP] = [0u8; GRPC_WIRE_FAST_STACK_CAP];
                 let mut off: usize = 0;
-                stack[off..off + GRPC_WIRE_PREFIX.len()].copy_from_slice(GRPC_WIRE_PREFIX);
-                off += GRPC_WIRE_PREFIX.len();
+                stack[off..off + wire_prefix.len()].copy_from_slice(wire_prefix);
+                off += wire_prefix.len();
                 stack[off..off + status_bytes.len()].copy_from_slice(status_bytes);
                 off += status_bytes.len();
                 stack[off..off + GRPC_WIRE_CL.len()].copy_from_slice(GRPC_WIRE_CL);
@@ -44126,8 +51074,8 @@ impl ServerHook for GrpcHook {
             if total_len <= GRPC_WIRE_STACK_CAP {
                 let mut stack: [u8; GRPC_WIRE_STACK_CAP] = [0u8; GRPC_WIRE_STACK_CAP];
                 let mut off: usize = 0;
-                stack[off..off + GRPC_WIRE_PREFIX.len()].copy_from_slice(GRPC_WIRE_PREFIX);
-                off += GRPC_WIRE_PREFIX.len();
+                stack[off..off + wire_prefix.len()].copy_from_slice(wire_prefix);
+                off += wire_prefix.len();
                 stack[off..off + status_bytes.len()].copy_from_slice(status_bytes);
                 off += status_bytes.len();
                 stack[off..off + GRPC_WIRE_CL.len()].copy_from_slice(GRPC_WIRE_CL);
@@ -44153,8 +51101,7 @@ impl ServerHook for GrpcHook {
         if !matches!(config.get_compression(), Compress::Unknown) && status == GrpcStatus::Ok {
             response.set_header(GRPC_ENCODING_HEADER, config.get_compression().as_str());
         }
-        let wire: Vec<u8> = response.build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 }
@@ -44209,6 +51156,8 @@ pub(crate) const SWAR_PERCENT_BROADCAST: u64 = 0x2525_2525_2525_2525;
 pub(crate) const GRPC_LEN_STACK_BUF: usize = 20;
 pub(crate) const GRPC_WIRE_PREFIX: &[u8] =
     b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-type: application/grpc\r\ngrpc-status: ";
+pub(crate) const GRPC_WIRE_H2_PREFIX: &[u8] =
+    b"HTTP/2 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: ";
 pub(crate) const GRPC_WIRE_CL: &[u8] = b"\r\ncontent-length: ";
 pub(crate) const GRPC_WIRE_END: &[u8] = b"\r\n\r\n";
 pub(crate) const GRPC_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -47946,8 +54895,7 @@ impl ServerHook for RateLimitHook {
         if decision.get_allowed() {
             return Status::Continue;
         }
-        let wire: Vec<u8> = ctx.get_mut_response().build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 }
@@ -51739,6 +58687,1342 @@ use {
     serde_json::to_vec,
 };
 ```
+# Path: hyperlane/plugin/etag/README.md
+# hyperlane-plugin-etag
+Opt-in automatic ETag and HTTP conditional request middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Fast stack-formatted strong (`"<hex>"`) and weak (`W/"<hex>"`) `XxHash3_64` ETags.
+- Zero-allocation `If-None-Match` -> `304 Not Modified` on `GET`/`HEAD` responses.
+- RFC 9110 §13.1.1 `If-Match` optimistic concurrency enforcement (`412 Precondition Failed`) via pluggable `EtagValidator`.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`-72` / `-58`).
+# Path: hyperlane/plugin/etag/tests/mod.rs
+```rust
+mod etag;
+use super::*;
+use hyperlane::IF_NONE_MATCH;
+```
+# Path: hyperlane/plugin/etag/tests/etag/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/etag/tests/etag/fn.rs
+```rust
+use super::*;
+struct FixedValidator {
+    tag: String,
+}
+impl EtagValidator for FixedValidator {
+    fn current_etag(&self, _: &Request) -> Option<String> {
+        let Self { tag } = self;
+        Some(tag.clone())
+    }
+}
+fn put_req_header(req: &mut Request, key: &str, value: &str) {
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), dq);
+}
+#[test]
+fn test_etag_generation_304_and_if_match_412() {
+    let body: &[u8] = b"{\"version\":1,\"items\":[1,2,3]}";
+    let expected: String = compute_etag(body, EtagStrength::Strong);
+    let validator: Arc<dyn EtagValidator> = Arc::new(FixedValidator {
+        tag: expected.clone(),
+    });
+    let plugin: EtagPlugin = EtagPlugin::new(EtagConfig::default(), Some(validator));
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    put_req_header(ctx.get_mut_request(), IF_NONE_MATCH, &expected);
+    ctx.get_mut_response().set_status_code(200).set_body(body);
+    assert!(plugin.apply_response(&mut ctx));
+    assert_eq!(ctx.get_response().get_status_code(), 304);
+    assert!(ctx.get_response().get_body().is_empty());
+    let mut put_ok: Request = Request::default();
+    put_ok.set_method(Method::Put).set_path("/items".to_owned());
+    put_req_header(&mut put_ok, IF_MATCH, &expected);
+    assert!(plugin.check_if_match(&put_ok));
+    let mut put_stale: Request = Request::default();
+    put_stale
+        .set_method(Method::Put)
+        .set_path("/items".to_owned());
+    put_req_header(&mut put_stale, IF_MATCH, "\"0000000000000000\"");
+    assert!(!plugin.check_if_match(&put_stale));
+}
+```
+# Path: hyperlane/plugin/etag/src/impl.rs
+```rust
+use super::*;
+impl Default for EtagConfig {
+    fn default() -> Self {
+        Self {
+            strength: EtagStrength::Strong,
+            min_body_bytes: DEFAULT_MIN_ETAG_BYTES,
+            exempt_prefixes: Vec::new(),
+            enforce_if_match: true,
+        }
+    }
+}
+impl EtagConfig {
+    pub fn with_strength(mut self, strength: EtagStrength) -> Self {
+        self.set_strength(strength);
+        self
+    }
+    pub fn with_min_body_bytes(mut self, min_bytes: usize) -> Self {
+        self.set_min_body_bytes(min_bytes);
+        self
+    }
+    pub fn with_exempt_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+}
+impl EtagPlugin {
+    pub fn new(config: EtagConfig, validator: Option<Arc<dyn EtagValidator>>) -> Self {
+        let exempt_prefixes: Box<[String]> = config
+            .get_exempt_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let mut r412: Response = Response::default();
+        r412.set_status_code(HttpStatus::PreconditionFailed.code())
+            .set_header(CONTENT_TYPE, DEFAULT_PRECONDITION_CONTENT_TYPE)
+            .set_body(DEFAULT_PRECONDITION_BODY);
+        let precondition_failed_wire: Vec<u8> = r412.build();
+        Self {
+            config,
+            exempt_prefixes,
+            validator,
+            precondition_failed_wire,
+        }
+    }
+    pub fn init(config: EtagConfig) -> &'static Self {
+        ETAG_PLUGIN.get_or_init(|| Self::new(config, None))
+    }
+    pub fn init_with_validator(
+        config: EtagConfig,
+        validator: Arc<dyn EtagValidator>,
+    ) -> &'static Self {
+        ETAG_PLUGIN.get_or_init(|| Self::new(config, Some(validator)))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        ETAG_PLUGIN.get()
+    }
+    #[inline]
+    pub fn check_if_match(&self, request: &Request) -> bool {
+        let Self {
+            config,
+            exempt_prefixes,
+            validator,
+            ..
+        } = self;
+        if !config.get_enforce_if_match() {
+            return true;
+        }
+        let Some(val_impl) = validator else {
+            return true;
+        };
+        let method: &Method = request.get_method();
+        if method.is_get() || method.is_head() || method.is_options() {
+            return true;
+        }
+        if exempt_prefixes
+            .iter()
+            .any(|p: &String| path_matches_prefix(request.get_path(), p))
+        {
+            return true;
+        }
+        let Some(if_match_val) = request
+            .get_headers()
+            .get(IF_MATCH)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+        else {
+            return true;
+        };
+        let current: Option<String> = val_impl.current_etag(request);
+        matches_if_match_strong(if_match_val, current.as_deref())
+    }
+    #[inline]
+    pub fn apply_response(&self, ctx: &mut Context) -> bool {
+        let Self {
+            config,
+            exempt_prefixes,
+            ..
+        } = self;
+        let request: &Request = ctx.get_request();
+        let method: &Method = request.get_method();
+        if !method.is_get() && !method.is_head() {
+            return false;
+        }
+        if exempt_prefixes
+            .iter()
+            .any(|p: &String| path_matches_prefix(request.get_path(), p))
+        {
+            return false;
+        }
+        let response: &Response = ctx.get_response();
+        let status: usize = response.get_status_code();
+        if !(200..300).contains(&status) || status_has_no_body(status) {
+            return false;
+        }
+        let existing_tag: Option<&str> = response
+            .get_headers()
+            .get(ETAG)
+            .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str));
+        let matched: bool = if let Some(tag) = existing_tag {
+            request.matches_if_none_match(tag)
+        } else {
+            let body: &[u8] = response.get_body();
+            if body.len() < config.get_min_body_bytes() {
+                return false;
+            }
+            let digest: u64 = hash_entity_bytes(body);
+            match config.get_strength() {
+                EtagStrength::Strong => {
+                    let buf: [u8; 18] = format_strong_etag_stack(digest);
+                    let tag: &str = from_utf8(&buf).unwrap_or_default();
+                    let is_match: bool = request.matches_if_none_match(tag);
+                    ctx.get_mut_response().set_header(ETAG, tag);
+                    is_match
+                }
+                EtagStrength::Weak => {
+                    let buf: [u8; 20] = format_weak_etag_stack(digest);
+                    let tag: &str = from_utf8(&buf).unwrap_or_default();
+                    let is_match: bool = request.matches_if_none_match(tag);
+                    ctx.get_mut_response().set_header(ETAG, tag);
+                    is_match
+                }
+            }
+        };
+        if matched {
+            let resp: &mut Response = ctx.get_mut_response();
+            resp.set_status_code(HttpStatus::NotModified.code());
+            resp.get_mut_body().clear();
+            return true;
+        }
+        false
+    }
+}
+impl ServerHook for EtagRequestHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = EtagPlugin::get() else {
+            return Status::Continue;
+        };
+        if !plugin.check_if_match(ctx.get_request()) {
+            let EtagPlugin {
+                precondition_failed_wire,
+                ..
+            } = plugin;
+            let _: Result<(), ResponseError> = stream.try_send(precondition_failed_wire).await;
+            return Status::Reject;
+        }
+        Status::Continue
+    }
+}
+impl ServerHook for EtagResponseHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = EtagPlugin::get() else {
+            return Status::Continue;
+        };
+        let _: bool = plugin.apply_response(ctx);
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/etag/src/enum.rs
+```rust
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EtagStrength {
+    #[default]
+    Strong,
+    Weak,
+}
+```
+# Path: hyperlane/plugin/etag/src/static.rs
+```rust
+use super::*;
+pub(crate) static ETAG_PLUGIN: OnceLock<EtagPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/etag/src/const.rs
+```rust
+pub const DEFAULT_MIN_ETAG_BYTES: usize = 0;
+pub const DEFAULT_PRECONDITION_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub const DEFAULT_PRECONDITION_BODY: &[u8] =
+    br#"{"error":"precondition_failed","message":"entity tag precondition failed"}"#;
+pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const WEAK_PREFIX: &str = "W/";
+pub(crate) const ROOT_SLASH: &str = "/";
+```
+# Path: hyperlane/plugin/etag/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct EtagConfig {
+    #[get(type(copy))]
+    pub(crate) strength: EtagStrength,
+    #[get(type(copy))]
+    pub(crate) min_body_bytes: usize,
+    pub(crate) exempt_prefixes: Vec<String>,
+    #[get(type(copy))]
+    pub(crate) enforce_if_match: bool,
+}
+pub struct EtagPlugin {
+    pub(crate) config: EtagConfig,
+    pub(crate) exempt_prefixes: Box<[String]>,
+    pub(crate) validator: Option<Arc<dyn EtagValidator>>,
+    pub(crate) precondition_failed_wire: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-72)]
+pub struct EtagRequestHook;
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(-58)]
+pub struct EtagResponseHook;
+```
+# Path: hyperlane/plugin/etag/src/fn.rs
+```rust
+use super::*;
+#[inline(always)]
+pub fn hash_entity_bytes(body: &[u8]) -> u64 {
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(body);
+    hasher.finish()
+}
+#[inline(always)]
+pub(crate) fn format_strong_etag_stack(digest: u64) -> [u8; 18] {
+    let mut out: [u8; 18] = [b'"'; 18];
+    let bytes: [u8; 8] = digest.to_be_bytes();
+    for i in 0..8usize {
+        out[1 + i * 2] = HEX_LOWER[(bytes[i] >> 4) as usize];
+        out[2 + i * 2] = HEX_LOWER[(bytes[i] & 0x0f) as usize];
+    }
+    out
+}
+#[inline(always)]
+pub(crate) fn format_weak_etag_stack(digest: u64) -> [u8; 20] {
+    let mut out: [u8; 20] = [b'"'; 20];
+    out[0] = b'W';
+    out[1] = b'/';
+    let bytes: [u8; 8] = digest.to_be_bytes();
+    for i in 0..8usize {
+        out[3 + i * 2] = HEX_LOWER[(bytes[i] >> 4) as usize];
+        out[4 + i * 2] = HEX_LOWER[(bytes[i] & 0x0f) as usize];
+    }
+    out
+}
+pub fn compute_etag(body: &[u8], strength: EtagStrength) -> String {
+    let digest: u64 = hash_entity_bytes(body);
+    match strength {
+        EtagStrength::Strong => {
+            let buf: [u8; 18] = format_strong_etag_stack(digest);
+            from_utf8(&buf).unwrap_or_default().to_owned()
+        }
+        EtagStrength::Weak => {
+            let buf: [u8; 20] = format_weak_etag_stack(digest);
+            from_utf8(&buf).unwrap_or_default().to_owned()
+        }
+    }
+}
+pub fn matches_if_match_strong(header_value: &str, current_etag: Option<&str>) -> bool {
+    let trimmed: &str = header_value.trim();
+    if trimmed == "*" {
+        return current_etag.is_some();
+    }
+    let Some(current) = current_etag else {
+        return false;
+    };
+    if current.starts_with(WEAK_PREFIX) {
+        return false;
+    }
+    for token in trimmed.split(',') {
+        let cand: &str = token.trim();
+        if !cand.starts_with(WEAK_PREFIX) && cand == current {
+            return true;
+        }
+    }
+    false
+}
+#[inline(always)]
+pub(crate) fn status_has_no_body(status: usize) -> bool {
+    (100..200).contains(&status) || status == 204 || status == 304
+}
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+        return ROOT_SLASH.to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+#[inline]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_SLASH {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        rest.is_empty() || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+```
+# Path: hyperlane/plugin/etag/src/trait.rs
+```rust
+use super::*;
+pub trait EtagValidator: Send + Sync + 'static {
+    fn current_etag(&self, request: &Request) -> Option<String>;
+}
+```
+# Path: hyperlane/plugin/etag/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+mod r#trait;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
+pub(crate) use r#static::*;
+use std::{
+    collections::VecDeque,
+    hash::Hasher,
+    str::from_utf8,
+    sync::{Arc, OnceLock},
+};
+use {
+    hyperlane::{
+        CONTENT_TYPE, Context, ETAG, HttpStatus, IF_MATCH, Method, Request, Response,
+        ResponseError, ServerHook, Status, Stream, XxHash3_64,
+    },
+    lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/tenant/README.md
+# hyperlane-plugin-tenant
+Multi-tenant resolution and isolation middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Extracts tenant identifiers from `X-Tenant-Id` header, Host subdomains (`<tenant>.example.com`), or path prefixes (`/t/<tenant>/...`).
+- Static `XxHash3_64` tenant directory plus pluggable `TenantResolver` trait.
+- Prebuilt `400`, `403`, and `404` wire responses for missing, suspended, and unknown tenants.
+- Attaches `TenantContext` to Hyperlane `Context`.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-98)]`).
+# Path: hyperlane/plugin/tenant/tests/mod.rs
+```rust
+mod tenant;
+use super::*;
+```
+# Path: hyperlane/plugin/tenant/tests/tenant/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/tenant/tests/tenant/fn.rs
+```rust
+use super::*;
+fn put_req_header(req: &mut Request, key: &str, value: &str) {
+    let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+    dq.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), dq);
+}
+#[test]
+fn test_tenant_extraction_registry_and_isolation() {
+    let config: TenantConfig = TenantConfig::default()
+        .with_base_domain("saas.example.com")
+        .with_path_prefix("/t")
+        .with_require_known(true)
+        .with_exempt_prefixes(["/healthz"])
+        .with_tenant(TenantRecord::active("acme", "enterprise"))
+        .with_tenant(TenantRecord::suspended("banned"));
+    let plugin: TenantPlugin = TenantPlugin::new(config, None);
+    let mut header_req: Request = Request::default();
+    header_req.set_path("/api/data".to_owned());
+    put_req_header(&mut header_req, "x-tenant-id", "acme");
+    assert_eq!(
+        plugin.resolve(&header_req),
+        TenantResolution::Resolved(TenantContext {
+            tenant_id: "acme".to_owned(),
+            plan: "enterprise".to_owned(),
+            source: TenantSource::Header,
+        })
+    );
+    let mut sub_req: Request = Request::default();
+    sub_req.set_path("/api/data".to_owned());
+    put_req_header(&mut sub_req, HOST, "acme.saas.example.com:8443");
+    assert_eq!(
+        plugin.resolve(&sub_req),
+        TenantResolution::Resolved(TenantContext {
+            tenant_id: "acme".to_owned(),
+            plan: "enterprise".to_owned(),
+            source: TenantSource::Subdomain,
+        })
+    );
+    let mut path_req: Request = Request::default();
+    path_req.set_path("/t/banned/profile".to_owned());
+    assert_eq!(plugin.resolve(&path_req), TenantResolution::Suspended);
+    let mut unknown_req: Request = Request::default();
+    unknown_req.set_path("/api/data".to_owned());
+    put_req_header(&mut unknown_req, "x-tenant-id", "ghost");
+    assert_eq!(plugin.resolve(&unknown_req), TenantResolution::Unknown);
+    let mut health_req: Request = Request::default();
+    health_req.set_path("/healthz".to_owned());
+    assert_eq!(plugin.resolve(&health_req), TenantResolution::Exempt);
+}
+```
+# Path: hyperlane/plugin/tenant/src/impl.rs
+```rust
+use super::*;
+impl TenantRecord {
+    pub fn active<I, P>(id: I, plan: P) -> Self
+    where
+        I: Into<String>,
+        P: Into<String>,
+    {
+        Self {
+            id: id.into(),
+            status: TenantStatus::Active,
+            plan: plan.into(),
+        }
+    }
+    pub fn suspended<I>(id: I) -> Self
+    where
+        I: Into<String>,
+    {
+        Self {
+            id: id.into(),
+            status: TenantStatus::Suspended,
+            plan: String::new(),
+        }
+    }
+}
+impl TenantContext {
+    #[inline]
+    pub fn from_context(ctx: &Context) -> Option<Self> {
+        ctx.try_get_attribute::<Self, _>(ATTR_TENANT_CONTEXT)
+    }
+}
+impl Default for TenantConfig {
+    fn default() -> Self {
+        Self {
+            header_name: DEFAULT_TENANT_HEADER.to_owned(),
+            base_domain: None,
+            path_prefix: None,
+            default_tenant: None,
+            require_known: false,
+            tenants: Vec::new(),
+            exempt_prefixes: Vec::new(),
+        }
+    }
+}
+impl TenantConfig {
+    pub fn with_base_domain<D>(mut self, base_domain: D) -> Self
+    where
+        D: Into<String>,
+    {
+        self.set_base_domain(Some(base_domain.into()));
+        self
+    }
+    pub fn with_path_prefix<P>(mut self, prefix: P) -> Self
+    where
+        P: Into<String>,
+    {
+        self.set_path_prefix(Some(prefix.into()));
+        self
+    }
+    pub fn with_require_known(mut self, require: bool) -> Self {
+        self.set_require_known(require);
+        self
+    }
+    pub fn with_tenant(mut self, record: TenantRecord) -> Self {
+        self.get_mut_tenants().push(record);
+        self
+    }
+    pub fn with_exempt_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+}
+impl TenantPlugin {
+    pub fn new(config: TenantConfig, resolver: Option<Arc<dyn TenantResolver>>) -> Self {
+        let header_lower: String = config.get_header_name().trim().to_ascii_lowercase();
+        let dot_base_domain: Option<String> =
+            config
+                .try_get_base_domain()
+                .as_ref()
+                .and_then(|d: &String| {
+                    let clean: &str = d.trim().trim_start_matches('.');
+                    if clean.is_empty() {
+                        None
+                    } else {
+                        Some(format!(".{}", clean.to_ascii_lowercase()))
+                    }
+                });
+        let normalized_path_prefix: Option<String> = config
+            .try_get_path_prefix()
+            .as_ref()
+            .map(|p: &String| normalize_prefix(p));
+        let exempt_prefixes: Box<[String]> = config
+            .get_exempt_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let mut registry: HashMapXxHash3_64<String, TenantRecord> = hash_map_xx_hash3_64();
+        for rec in config.get_tenants() {
+            registry.insert(rec.get_id().clone(), rec.clone());
+        }
+        let missing_wire: Vec<u8> =
+            build_error_wire(HttpStatus::BadRequest, DEFAULT_MISSING_TENANT_BODY);
+        let unknown_wire: Vec<u8> =
+            build_error_wire(HttpStatus::NotFound, DEFAULT_UNKNOWN_TENANT_BODY);
+        let suspended_wire: Vec<u8> =
+            build_error_wire(HttpStatus::Forbidden, DEFAULT_SUSPENDED_TENANT_BODY);
+        Self {
+            config,
+            header_lower,
+            dot_base_domain,
+            normalized_path_prefix,
+            exempt_prefixes,
+            registry,
+            resolver,
+            missing_wire,
+            unknown_wire,
+            suspended_wire,
+        }
+    }
+    pub fn init(config: TenantConfig) -> &'static Self {
+        TENANT_PLUGIN.get_or_init(|| Self::new(config, None))
+    }
+    pub fn init_with_resolver(
+        config: TenantConfig,
+        resolver: Arc<dyn TenantResolver>,
+    ) -> &'static Self {
+        TENANT_PLUGIN.get_or_init(|| Self::new(config, Some(resolver)))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        TENANT_PLUGIN.get()
+    }
+    #[inline]
+    pub fn resolve(&self, request: &Request) -> TenantResolution {
+        let Self {
+            config,
+            header_lower,
+            dot_base_domain,
+            normalized_path_prefix,
+            exempt_prefixes,
+            registry,
+            resolver,
+            ..
+        } = self;
+        let path: &str = request.get_path();
+        if exempt_prefixes
+            .iter()
+            .any(|p: &String| path_matches_prefix(path, p))
+        {
+            return TenantResolution::Exempt;
+        }
+        let extracted: Option<(&str, TenantSource)> = if !header_lower.is_empty()
+            && let Some(val) = request
+                .get_headers()
+                .get(header_lower.as_str())
+                .and_then(|vals: &VecDeque<String>| vals.back())
+            && is_valid_tenant_id(val.trim())
+        {
+            Some((val.trim(), TenantSource::Header))
+        } else if let Some(dot_base) = dot_base_domain
+            && let Some(host_val) = request
+                .get_headers()
+                .get(HOST)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+            && let Some(sub) = extract_subdomain(host_val, dot_base)
+        {
+            Some((sub, TenantSource::Subdomain))
+        } else if let Some(prefix) = normalized_path_prefix
+            && let Some(seg) = extract_path_tenant(path, prefix)
+        {
+            Some((seg, TenantSource::PathPrefix))
+        } else if let Some(default_id) = config.try_get_default_tenant() {
+            Some((default_id.as_str(), TenantSource::Default))
+        } else {
+            None
+        };
+        let Some((tenant_id, source)) = extracted else {
+            return TenantResolution::Missing;
+        };
+        if let Some(rec) = registry.get(tenant_id) {
+            return match rec.get_status() {
+                TenantStatus::Active => TenantResolution::Resolved(TenantContext {
+                    tenant_id: rec.get_id().clone(),
+                    plan: rec.get_plan().clone(),
+                    source,
+                }),
+                TenantStatus::Suspended => TenantResolution::Suspended,
+            };
+        }
+        if let Some(custom) = resolver
+            && let Some(rec) = custom.resolve(tenant_id)
+        {
+            return match rec.get_status() {
+                TenantStatus::Active => TenantResolution::Resolved(TenantContext {
+                    tenant_id: rec.get_id().clone(),
+                    plan: rec.get_plan().clone(),
+                    source,
+                }),
+                TenantStatus::Suspended => TenantResolution::Suspended,
+            };
+        }
+        if config.get_require_known() {
+            TenantResolution::Unknown
+        } else {
+            TenantResolution::Resolved(TenantContext {
+                tenant_id: tenant_id.to_owned(),
+                plan: String::new(),
+                source,
+            })
+        }
+    }
+}
+impl ServerHook for TenantHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = TenantPlugin::get() else {
+            return Status::Continue;
+        };
+        match plugin.resolve(ctx.get_request()) {
+            TenantResolution::Exempt => Status::Continue,
+            TenantResolution::Resolved(tenant_ctx) => {
+                ctx.set_attribute(ATTR_TENANT_CONTEXT, tenant_ctx);
+                Status::Continue
+            }
+            TenantResolution::Missing => {
+                let TenantPlugin { missing_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(missing_wire).await;
+                Status::Reject
+            }
+            TenantResolution::Unknown => {
+                let TenantPlugin { unknown_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(unknown_wire).await;
+                Status::Reject
+            }
+            TenantResolution::Suspended => {
+                let TenantPlugin { suspended_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(suspended_wire).await;
+                Status::Reject
+            }
+        }
+    }
+}
+```
+# Path: hyperlane/plugin/tenant/src/enum.rs
+```rust
+use super::*;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TenantStatus {
+    #[default]
+    Active,
+    Suspended,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TenantSource {
+    Header,
+    Subdomain,
+    PathPrefix,
+    Default,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TenantResolution {
+    Exempt,
+    Resolved(TenantContext),
+    Missing,
+    Unknown,
+    Suspended,
+}
+```
+# Path: hyperlane/plugin/tenant/src/static.rs
+```rust
+use super::*;
+pub(crate) static TENANT_PLUGIN: OnceLock<TenantPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/tenant/src/const.rs
+```rust
+pub const ATTR_TENANT_CONTEXT: &str = "hyperlane_plugin_tenant.context";
+pub const DEFAULT_TENANT_HEADER: &str = "x-tenant-id";
+pub const MAX_TENANT_ID_LEN: usize = 64;
+pub const DEFAULT_TENANT_ERROR_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub const DEFAULT_MISSING_TENANT_BODY: &[u8] =
+    br#"{"error":"missing_tenant","message":"tenant identifier is required"}"#;
+pub const DEFAULT_UNKNOWN_TENANT_BODY: &[u8] =
+    br#"{"error":"unknown_tenant","message":"tenant does not exist"}"#;
+pub const DEFAULT_SUSPENDED_TENANT_BODY: &[u8] =
+    br#"{"error":"tenant_suspended","message":"tenant account is suspended"}"#;
+pub(crate) const ROOT_SLASH: &str = "/";
+```
+# Path: hyperlane/plugin/tenant/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct TenantRecord {
+    pub(crate) id: String,
+    #[get(type(copy))]
+    pub(crate) status: TenantStatus,
+    pub(crate) plan: String,
+}
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct TenantContext {
+    pub(crate) tenant_id: String,
+    pub(crate) plan: String,
+    #[get(type(copy))]
+    pub(crate) source: TenantSource,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct TenantConfig {
+    pub(crate) header_name: String,
+    pub(crate) base_domain: Option<String>,
+    pub(crate) path_prefix: Option<String>,
+    pub(crate) default_tenant: Option<String>,
+    #[get(type(copy))]
+    pub(crate) require_known: bool,
+    pub(crate) tenants: Vec<TenantRecord>,
+    pub(crate) exempt_prefixes: Vec<String>,
+}
+pub struct TenantPlugin {
+    pub(crate) config: TenantConfig,
+    pub(crate) header_lower: String,
+    pub(crate) dot_base_domain: Option<String>,
+    pub(crate) normalized_path_prefix: Option<String>,
+    pub(crate) exempt_prefixes: Box<[String]>,
+    pub(crate) registry: HashMapXxHash3_64<String, TenantRecord>,
+    pub(crate) resolver: Option<Arc<dyn TenantResolver>>,
+    pub(crate) missing_wire: Vec<u8>,
+    pub(crate) unknown_wire: Vec<u8>,
+    pub(crate) suspended_wire: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-98)]
+pub struct TenantHook;
+```
+# Path: hyperlane/plugin/tenant/src/fn.rs
+```rust
+use super::*;
+#[inline]
+pub fn is_valid_tenant_id(id: &str) -> bool {
+    let bytes: &[u8] = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_TENANT_ID_LEN {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b: &u8| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+        return ROOT_SLASH.to_owned();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+#[inline]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_SLASH {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        rest.is_empty() || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+#[inline]
+pub(crate) fn extract_subdomain<'a>(host: &'a str, dot_base_domain: &str) -> Option<&'a str> {
+    let host_no_port: &'a str = match host.trim().split_once(':') {
+        Some((h, _)) => h,
+        None => host.trim(),
+    };
+    if host_no_port.len() <= dot_base_domain.len() {
+        return None;
+    }
+    let split_idx: usize = host_no_port.len() - dot_base_domain.len();
+    if !host_no_port.as_bytes()[split_idx..].eq_ignore_ascii_case(dot_base_domain.as_bytes()) {
+        return None;
+    }
+    let sub: &'a str = &host_no_port[..split_idx];
+    if sub.contains('.') || !is_valid_tenant_id(sub) {
+        None
+    } else {
+        Some(sub)
+    }
+}
+#[inline]
+pub(crate) fn extract_path_tenant<'a>(path: &'a str, path_prefix: &str) -> Option<&'a str> {
+    let rest: &'a str = path.strip_prefix(path_prefix)?;
+    let after_slash: &'a str = rest.strip_prefix('/')?;
+    let segment: &'a str = match after_slash.split_once('/') {
+        Some((seg, _)) => seg,
+        None => after_slash,
+    };
+    if is_valid_tenant_id(segment) {
+        Some(segment)
+    } else {
+        None
+    }
+}
+pub(crate) fn build_error_wire(status: HttpStatus, body: &[u8]) -> Vec<u8> {
+    let mut resp: Response = Response::default();
+    resp.set_status_code(status.code())
+        .set_header(CONTENT_TYPE, DEFAULT_TENANT_ERROR_CONTENT_TYPE)
+        .set_body(body);
+    resp.build()
+}
+```
+# Path: hyperlane/plugin/tenant/src/trait.rs
+```rust
+use super::*;
+pub trait TenantResolver: Send + Sync + 'static {
+    fn resolve(&self, tenant_id: &str) -> Option<TenantRecord>;
+}
+```
+# Path: hyperlane/plugin/tenant/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+mod r#trait;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
+pub(crate) use r#static::*;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, OnceLock},
+};
+use {
+    hyperlane::{
+        CONTENT_TYPE, Context, HOST, HashMapXxHash3_64, HttpStatus, Request, Response,
+        ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+    },
+    lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/problem_details/README.md
+# hyperlane-plugin-problem-details
+RFC 9457 (`application/problem+json`) error response builder and automatic normalizer for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Zero-overhead single-comparison fast path on `2xx`/`3xx` responses.
+- Automatically converts empty or plain-text `4xx`/`5xx` responses into RFC 9457 JSON with `type`, `title`, `status`, `detail`, and `instance`.
+- Masks internal `5xx` error text by default to prevent sensitive error leakage.
+- Fluent `ProblemDetails` builder with custom JSON extension fields.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::response_middleware(-62)]`).
+# Path: hyperlane/plugin/problem_details/tests/mod.rs
+```rust
+mod problem_details;
+use super::*;
+use serde_json::{from_slice, json};
+```
+# Path: hyperlane/plugin/problem_details/tests/problem_details/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/problem_details/tests/problem_details/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_problem_details_normalization_and_builder() {
+    let plugin: ProblemDetailsPlugin = ProblemDetailsPlugin::new(
+        ProblemDetailsConfig::default().with_type_base_uri("https://api.example.com/errors"),
+    );
+    let mut ok_ctx: Context = Context::default();
+    ok_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body("ok");
+    assert!(!plugin.normalize_context(&mut ok_ctx));
+    let mut err_ctx: Context = Context::default();
+    err_ctx.get_mut_request().set_path("/orders/99".to_owned());
+    err_ctx
+        .get_mut_response()
+        .set_status_code(404)
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_body("order not found");
+    assert!(plugin.normalize_context(&mut err_ctx));
+    let parsed: ProblemDetails = from_slice(err_ctx.get_response().get_body()).unwrap();
+    assert_eq!(parsed.get_status(), 404);
+    assert_eq!(parsed.get_title(), "Not Found");
+    assert_eq!(
+        parsed.get_problem_type(),
+        "https://api.example.com/errors/404"
+    );
+    assert_eq!(parsed.try_get_detail().as_deref(), Some("order not found"));
+    assert_eq!(parsed.try_get_instance().as_deref(), Some("/orders/99"));
+    let mut s500_ctx: Context = Context::default();
+    s500_ctx.get_mut_request().set_path("/pay".to_owned());
+    s500_ctx
+        .get_mut_response()
+        .set_status_code(500)
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_body("postgres password leak");
+    assert!(plugin.normalize_context(&mut s500_ctx));
+    let parsed500: ProblemDetails = from_slice(s500_ctx.get_response().get_body()).unwrap();
+    assert!(parsed500.try_get_detail().is_none());
+    let custom: ProblemDetails = ProblemDetails::from_status(HttpStatus::UnprocessableEntity)
+        .with_detail("validation failed")
+        .with_extension("field", json!("email"));
+    let mut custom_ctx: Context = Context::default();
+    custom_ctx.get_mut_request().set_path("/signup".to_owned());
+    custom.apply(&mut custom_ctx);
+    assert_eq!(custom_ctx.get_response().get_status_code(), 422);
+}
+```
+# Path: hyperlane/plugin/problem_details/src/impl.rs
+```rust
+use super::*;
+impl ProblemDetails {
+    pub fn from_status(status: HttpStatus) -> Self {
+        let code: usize = status.code();
+        Self {
+            problem_type: ABOUT_BLANK_TYPE.to_owned(),
+            title: default_title_for_status(code).to_owned(),
+            status: code,
+            detail: None,
+            instance: None,
+            extensions: BTreeMap::new(),
+        }
+    }
+    pub fn new<T>(status: usize, title: T) -> Self
+    where
+        T: Into<String>,
+    {
+        Self {
+            problem_type: ABOUT_BLANK_TYPE.to_owned(),
+            title: title.into(),
+            status,
+            detail: None,
+            instance: None,
+            extensions: BTreeMap::new(),
+        }
+    }
+    pub fn with_type<S>(mut self, problem_type: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_problem_type(problem_type.into());
+        self
+    }
+    pub fn with_detail<S>(mut self, detail: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_detail(Some(detail.into()));
+        self
+    }
+    pub fn with_instance<S>(mut self, instance: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_instance(Some(instance.into()));
+        self
+    }
+    pub fn with_extension<K>(mut self, key: K, value: Value) -> Self
+    where
+        K: Into<String>,
+    {
+        let _: Option<Value> = self.get_mut_extensions().insert(key.into(), value);
+        self
+    }
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        to_vec(self).unwrap_or_default()
+    }
+    pub fn write_to_response(&self, response: &mut Response) {
+        response
+            .set_status_code(self.get_status())
+            .set_header(CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE)
+            .set_body(self.to_json_bytes());
+    }
+    pub fn apply(&self, ctx: &mut Context) {
+        let mut owned: Self = self.clone();
+        if owned.try_get_instance().is_none() {
+            owned.set_instance(Some(ctx.get_request().get_path().to_owned()));
+        }
+        owned.write_to_response(ctx.get_mut_response());
+    }
+}
+impl Default for ProblemDetailsConfig {
+    fn default() -> Self {
+        Self {
+            auto_normalize: true,
+            include_instance: true,
+            type_base_uri: None,
+            mask_server_error_details: true,
+        }
+    }
+}
+impl ProblemDetailsConfig {
+    pub fn with_type_base_uri<S>(mut self, base_uri: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_type_base_uri(Some(base_uri.into()));
+        self
+    }
+    pub fn with_mask_server_error_details(mut self, mask: bool) -> Self {
+        self.set_mask_server_error_details(mask);
+        self
+    }
+}
+impl ProblemDetailsPlugin {
+    pub fn new(config: ProblemDetailsConfig) -> Self {
+        let type_base_clean: Option<String> = config
+            .try_get_type_base_uri()
+            .as_ref()
+            .map(|u: &String| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u: &String| !u.is_empty());
+        Self {
+            config,
+            type_base_clean,
+        }
+    }
+    pub fn init(config: ProblemDetailsConfig) -> &'static Self {
+        PROBLEM_DETAILS_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        PROBLEM_DETAILS_PLUGIN.get()
+    }
+    #[inline]
+    pub fn normalize_context(&self, ctx: &mut Context) -> bool {
+        let Self {
+            config,
+            type_base_clean,
+            ..
+        } = self;
+        if !config.get_auto_normalize() {
+            return false;
+        }
+        let status: usize = ctx.get_response().get_status_code();
+        if status < 400 {
+            return false;
+        }
+        let existing_ct: Option<&str> = ctx
+            .get_response()
+            .get_headers()
+            .get(CONTENT_TYPE)
+            .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str));
+        if let Some(ct) = existing_ct {
+            let trimmed: &str = ct.trim();
+            if trimmed.len() >= PROBLEM_JSON_PREFIX.len()
+                && trimmed.as_bytes()[..PROBLEM_JSON_PREFIX.len()]
+                    .eq_ignore_ascii_case(PROBLEM_JSON_PREFIX.as_bytes())
+            {
+                return false;
+            }
+            let is_plain: bool = trimmed.len() >= TEXT_PLAIN_PREFIX.len()
+                && trimmed.as_bytes()[..TEXT_PLAIN_PREFIX.len()]
+                    .eq_ignore_ascii_case(TEXT_PLAIN_PREFIX.as_bytes());
+            if !is_plain && !ctx.get_response().get_body().is_empty() {
+                return false;
+            }
+        }
+        let problem_type: String = match type_base_clean {
+            Some(base) => format!("{base}/{status}"),
+            None => ABOUT_BLANK_TYPE.to_owned(),
+        };
+        let detail: Option<String> = if status >= 500 && config.get_mask_server_error_details() {
+            None
+        } else {
+            let body: &[u8] = ctx.get_response().get_body();
+            if body.is_empty() {
+                None
+            } else {
+                from_utf8(body)
+                    .ok()
+                    .map(|s: &str| s.trim().to_owned())
+                    .filter(|s: &String| !s.is_empty())
+            }
+        };
+        let instance: Option<String> = if config.get_include_instance() {
+            Some(ctx.get_request().get_path().to_owned())
+        } else {
+            None
+        };
+        let problem: ProblemDetails = ProblemDetails {
+            problem_type,
+            title: default_title_for_status(status).to_owned(),
+            status,
+            detail,
+            instance,
+            extensions: BTreeMap::new(),
+        };
+        problem.write_to_response(ctx.get_mut_response());
+        true
+    }
+}
+impl ServerHook for ProblemDetailsHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = ProblemDetailsPlugin::get() else {
+            return Status::Continue;
+        };
+        let _: bool = plugin.normalize_context(ctx);
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/problem_details/src/static.rs
+```rust
+use super::*;
+pub(crate) static PROBLEM_DETAILS_PLUGIN: OnceLock<ProblemDetailsPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/problem_details/src/const.rs
+```rust
+pub const PROBLEM_JSON_MEDIA_TYPE: &str = "application/problem+json; charset=utf-8";
+pub const PROBLEM_JSON_PREFIX: &str = "application/problem+json";
+pub const ABOUT_BLANK_TYPE: &str = "about:blank";
+pub(crate) const DEFAULT_ERROR_TITLE: &str = "HTTP Error";
+pub(crate) const TITLE_BAD_REQUEST: &str = "Bad Request";
+pub(crate) const TITLE_UNAUTHORIZED: &str = "Unauthorized";
+pub(crate) const TITLE_FORBIDDEN: &str = "Forbidden";
+pub(crate) const TITLE_NOT_FOUND: &str = "Not Found";
+pub(crate) const TITLE_METHOD_NOT_ALLOWED: &str = "Method Not Allowed";
+pub(crate) const TITLE_CONFLICT: &str = "Conflict";
+pub(crate) const TITLE_PAYLOAD_TOO_LARGE: &str = "Payload Too Large";
+pub(crate) const TITLE_UNPROCESSABLE_ENTITY: &str = "Unprocessable Entity";
+pub(crate) const TITLE_TOO_MANY_REQUESTS: &str = "Too Many Requests";
+pub(crate) const TITLE_INTERNAL_SERVER_ERROR: &str = "Internal Server Error";
+pub(crate) const TITLE_BAD_GATEWAY: &str = "Bad Gateway";
+pub(crate) const TITLE_SERVICE_UNAVAILABLE: &str = "Service Unavailable";
+pub(crate) const TITLE_GATEWAY_TIMEOUT: &str = "Gateway Timeout";
+pub(crate) const TEXT_PLAIN_PREFIX: &str = "text/plain";
+```
+# Path: hyperlane/plugin/problem_details/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Data, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProblemDetails {
+    #[serde(rename = "type")]
+    pub(crate) problem_type: String,
+    pub(crate) title: String,
+    #[get(type(copy))]
+    pub(crate) status: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) instance: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) extensions: BTreeMap<String, Value>,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct ProblemDetailsConfig {
+    #[get(type(copy))]
+    pub(crate) auto_normalize: bool,
+    #[get(type(copy))]
+    pub(crate) include_instance: bool,
+    pub(crate) type_base_uri: Option<String>,
+    #[get(type(copy))]
+    pub(crate) mask_server_error_details: bool,
+}
+#[derive(Clone, Debug)]
+pub struct ProblemDetailsPlugin {
+    pub(crate) config: ProblemDetailsConfig,
+    pub(crate) type_base_clean: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(-62)]
+pub struct ProblemDetailsHook;
+```
+# Path: hyperlane/plugin/problem_details/src/fn.rs
+```rust
+use super::*;
+#[inline]
+pub fn default_title_for_status(status: usize) -> &'static str {
+    match status {
+        400 => TITLE_BAD_REQUEST,
+        401 => TITLE_UNAUTHORIZED,
+        403 => TITLE_FORBIDDEN,
+        404 => TITLE_NOT_FOUND,
+        405 => TITLE_METHOD_NOT_ALLOWED,
+        409 => TITLE_CONFLICT,
+        413 => TITLE_PAYLOAD_TOO_LARGE,
+        422 => TITLE_UNPROCESSABLE_ENTITY,
+        429 => TITLE_TOO_MANY_REQUESTS,
+        500 => TITLE_INTERNAL_SERVER_ERROR,
+        502 => TITLE_BAD_GATEWAY,
+        503 => TITLE_SERVICE_UNAVAILABLE,
+        504 => TITLE_GATEWAY_TIMEOUT,
+        _ => DEFAULT_ERROR_TITLE,
+    }
+}
+```
+# Path: hyperlane/plugin/problem_details/src/lib.rs
+```rust
+mod r#const;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#fn::*, r#struct::*};
+pub(crate) use r#static::*;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    str::from_utf8,
+    sync::OnceLock,
+};
+use {
+    hyperlane::{CONTENT_TYPE, Context, HttpStatus, Response, ServerHook, Status, Stream},
+    lombok_macros::*,
+    serde::{Deserialize, Serialize},
+    serde_json::{Value, to_vec},
+};
+```
 # Path: hyperlane/plugin/cors/README.md
 <div align="center">
 # hyperlane-plugin-cors
@@ -52297,92 +60581,59 @@ impl CompiledCors {
         };
         let response: &mut Response = ctx.get_mut_response();
         if response.get_headers().is_empty() {
-            let headers: &mut ResponseHeaders = response.get_mut_headers();
             if is_preflight {
-                let mut cap: usize = 2;
-                if allow_credentials {
-                    cap += 1;
-                }
-                if !methods_header.is_empty() {
-                    cap += 1;
-                }
-                if headers_header.is_some() || req_headers.is_some() {
-                    cap += 1;
-                }
-                if max_age_header.is_some() {
-                    cap += 1;
-                }
-                if wants_private_net {
-                    cap += 1;
-                }
-                headers.reserve(cap);
                 if is_wildcard || is_valid_cors_header_value(allow_origin_str) {
-                    insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                    response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
                 }
                 if allow_credentials {
-                    insert_fresh_header(
-                        headers,
-                        ACCESS_CONTROL_ALLOW_CREDENTIALS,
-                        HEADER_VALUE_TRUE,
-                    );
+                    response.set_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
                 }
                 if !methods_header.is_empty() {
-                    insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_METHODS, methods_header);
+                    response.set_header(ACCESS_CONTROL_ALLOW_METHODS, methods_header.as_str());
                 }
                 if let Some(fixed_headers) = headers_header {
-                    insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_HEADERS, fixed_headers);
+                    response.set_header(ACCESS_CONTROL_ALLOW_HEADERS, fixed_headers.as_str());
                 } else if let Some(requested) = req_headers
                     && is_valid_cors_header_value(&requested)
                 {
-                    headers.insert(
-                        ACCESS_CONTROL_ALLOW_HEADERS.to_owned(),
-                        VecDeque::from([requested]),
-                    );
+                    response.set_header(ACCESS_CONTROL_ALLOW_HEADERS, requested.as_str());
                 }
                 if let Some(max_age) = max_age_header {
-                    insert_fresh_header(headers, ACCESS_CONTROL_MAX_AGE, max_age);
+                    response.set_header(ACCESS_CONTROL_MAX_AGE, max_age.as_str());
                 }
                 if wants_private_net {
-                    insert_fresh_header(
-                        headers,
-                        ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK,
-                        HEADER_VALUE_TRUE,
-                    );
+                    response.set_header(ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK, HEADER_VALUE_TRUE);
                 }
                 let preflight_vary: &str = if *vary_origin {
                     VARY_PREFLIGHT_WITH_ORIGIN
                 } else {
                     VARY_PREFLIGHT_WITHOUT_ORIGIN
                 };
-                insert_fresh_header(headers, VARY, preflight_vary);
+                response.set_header(VARY, preflight_vary);
                 response
                     .set_status_code(HttpStatus::NoContent.code())
                     .set_body(&[] as &[u8]);
                 return true;
             }
-            let mut cap: usize = 1;
-            if allow_credentials {
-                cap += 1;
-            }
-            if *vary_origin {
-                cap += 1;
-            }
-            if expose_header.is_some() {
-                cap += 1;
-            }
-            headers.reserve(cap);
+            let mut batch: [(&str, &str); 4] = [("", ""); 4];
+            let mut batch_len: usize = 0;
             if is_wildcard || is_valid_cors_header_value(allow_origin_str) {
-                insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch_len += 1;
             }
             if allow_credentials {
-                insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch_len += 1;
             }
             if *vary_origin {
-                insert_fresh_header(headers, VARY, VARY_ORIGIN);
+                batch[batch_len] = (VARY, VARY_ORIGIN);
+                batch_len += 1;
             }
             if let Some(expose) = expose_header {
-                insert_fresh_header(headers, ACCESS_CONTROL_EXPOSE_HEADERS, expose);
+                batch[batch_len] = (ACCESS_CONTROL_EXPOSE_HEADERS, expose.as_str());
+                batch_len += 1;
             }
+            response.set_headers_batch(&batch[..batch_len]);
             return false;
         }
         response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
@@ -52471,30 +60722,25 @@ impl CompiledCors {
         };
         let response: &mut Response = ctx.get_mut_response();
         if response.get_headers().is_empty() {
-            let headers: &mut ResponseHeaders = response.get_mut_headers();
-            let mut cap: usize = 1;
-            if *vary_origin {
-                cap += 1;
-            }
-            if allow_credentials {
-                cap += 1;
-            }
-            if expose_header.is_some() {
-                cap += 1;
-            }
-            headers.reserve(cap);
+            let mut batch: [(&str, &str); 4] = [("", ""); 4];
+            let mut batch_len: usize = 0;
             if is_wildcard || is_valid_cors_header_value(allow_origin_str) {
-                insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch_len += 1;
             }
             if *vary_origin {
-                insert_fresh_header(headers, VARY, VARY_ORIGIN);
+                batch[batch_len] = (VARY, VARY_ORIGIN);
+                batch_len += 1;
             }
             if allow_credentials {
-                insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch_len += 1;
             }
             if let Some(expose) = expose_header {
-                insert_fresh_header(headers, ACCESS_CONTROL_EXPOSE_HEADERS, expose);
+                batch[batch_len] = (ACCESS_CONTROL_EXPOSE_HEADERS, expose.as_str());
+                batch_len += 1;
             }
+            response.set_headers_batch(&batch[..batch_len]);
             return;
         }
         response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
@@ -52634,8 +60880,7 @@ impl ServerHook for CorsRequestHook {
             return Status::Reject;
         }
         if compiled.apply_request(ctx) {
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         Status::Continue
@@ -52812,10 +61057,6 @@ pub(crate) fn is_valid_cors_header_value(value: &str) -> bool {
         .bytes()
         .all(|b: u8| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
-#[inline(always)]
-pub(crate) fn insert_fresh_header(headers: &mut ResponseHeaders, name: &str, value: &str) {
-    headers.insert(name.to_owned(), VecDeque::from([value.to_owned()]));
-}
 ```
 # Path: hyperlane/plugin/cors/src/lib.rs
 ```rust
@@ -52843,7 +61084,7 @@ use {
         ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
         ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
         Context, HashSetXxHash3_64, HttpStatus, ORIGIN, Request, Response, ResponseError,
-        ResponseHeaders, ServerHook, Status, Stream, VARY, hash_set_xx_hash3_64,
+        ServerHook, Status, Stream, VARY, hash_set_xx_hash3_64,
     },
     lombok_macros::*,
 };
@@ -55740,21 +63981,30 @@ impl JwtAuthenticator {
 }
 impl Authenticator for JwtAuthenticator {
     fn authenticate<'a>(&'a self, ctx: &'a Context) -> AuthFuture<'a> {
+        let result: Result<AuthPrincipal, AuthError> = self.eval_sync(ctx);
+        Box::pin(async move { result })
+    }
+    #[inline]
+    fn authenticate_sync(&self, ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        Some(self.eval_sync(ctx))
+    }
+}
+impl JwtAuthenticator {
+    #[inline]
+    fn eval_sync(&self, ctx: &Context) -> Result<AuthPrincipal, AuthError> {
         let Self { codec } = self;
-        Box::pin(async move {
-            match request_header_back(ctx.get_request(), AUTHORIZATION) {
+        match request_header_back(ctx.get_request(), AUTHORIZATION) {
+            None => Err(AuthError::MissingCredentials),
+            Some(header) => match strip_auth_scheme(header, PREFIX_BEARER) {
                 None => Err(AuthError::MissingCredentials),
-                Some(header) => match strip_auth_scheme(header, PREFIX_BEARER) {
-                    None => Err(AuthError::MissingCredentials),
-                    Some(token) => codec.decode(token).map(|claims: JwtClaims| AuthPrincipal {
-                        subject: claims.get_sub().clone(),
-                        roles: claims.get_roles().clone(),
-                        scheme: AuthScheme::BearerJwt,
-                        claims: Some(claims),
-                    }),
-                },
-            }
-        })
+                Some(token) => codec.decode(token).map(|claims: JwtClaims| AuthPrincipal {
+                    subject: claims.get_sub().clone(),
+                    roles: claims.get_roles().clone(),
+                    scheme: AuthScheme::BearerJwt,
+                    claims: Some(claims),
+                }),
+            },
+        }
     }
 }
 impl Default for ApiKeyAuthenticator {
@@ -55790,37 +64040,45 @@ impl ApiKeyAuthenticator {
 }
 impl Authenticator for ApiKeyAuthenticator {
     fn authenticate<'a>(&'a self, ctx: &'a Context) -> AuthFuture<'a> {
+        let result: Result<AuthPrincipal, AuthError> = self.eval_sync(ctx);
+        Box::pin(async move { result })
+    }
+    #[inline]
+    fn authenticate_sync(&self, ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        Some(self.eval_sync(ctx))
+    }
+}
+impl ApiKeyAuthenticator {
+    #[inline]
+    fn eval_sync(&self, ctx: &Context) -> Result<AuthPrincipal, AuthError> {
         let Self {
             header_name,
             entries,
         } = self;
-        Box::pin(async move {
-            match request_header_back(ctx.get_request(), header_name) {
-                None => Err(AuthError::MissingCredentials),
-                Some(candidate) => {
-                    let candidate_bytes: &[u8] = candidate.trim().as_bytes();
-                    let mut matched_idx: Option<usize> = None;
-                    for (idx, (secret, _, _)) in entries.iter().enumerate() {
-                        if constant_time_eq(candidate_bytes, secret) {
-                            matched_idx = Some(idx);
-                        }
-                    }
-                    match matched_idx {
-                        Some(idx) => {
-                            let (_, subject, roles): &(Vec<u8>, String, Vec<String>) =
-                                &entries[idx];
-                            Ok(AuthPrincipal {
-                                subject: subject.clone(),
-                                roles: roles.clone(),
-                                scheme: AuthScheme::ApiKey,
-                                claims: None,
-                            })
-                        }
-                        None => Err(AuthError::InvalidCredentials),
+        match request_header_back(ctx.get_request(), header_name) {
+            None => Err(AuthError::MissingCredentials),
+            Some(candidate) => {
+                let candidate_bytes: &[u8] = candidate.trim().as_bytes();
+                let mut matched_idx: Option<usize> = None;
+                for (idx, (secret, _, _)) in entries.iter().enumerate() {
+                    if constant_time_eq(candidate_bytes, secret) {
+                        matched_idx = Some(idx);
                     }
                 }
+                match matched_idx {
+                    Some(idx) => {
+                        let (_, subject, roles): &(Vec<u8>, String, Vec<String>) = &entries[idx];
+                        Ok(AuthPrincipal {
+                            subject: subject.clone(),
+                            roles: roles.clone(),
+                            scheme: AuthScheme::ApiKey,
+                            claims: None,
+                        })
+                    }
+                    None => Err(AuthError::InvalidCredentials),
+                }
             }
-        })
+        }
     }
 }
 impl Default for BasicAuthenticator {
@@ -55854,53 +64112,58 @@ impl BasicAuthenticator {
 }
 impl Authenticator for BasicAuthenticator {
     fn authenticate<'a>(&'a self, ctx: &'a Context) -> AuthFuture<'a> {
+        let result: Result<AuthPrincipal, AuthError> = self.eval_sync(ctx);
+        Box::pin(async move { result })
+    }
+    #[inline]
+    fn authenticate_sync(&self, ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        Some(self.eval_sync(ctx))
+    }
+}
+impl BasicAuthenticator {
+    #[inline]
+    fn eval_sync(&self, ctx: &Context) -> Result<AuthPrincipal, AuthError> {
         let Self { users } = self;
-        Box::pin(async move {
-            match request_header_back(ctx.get_request(), AUTHORIZATION) {
+        match request_header_back(ctx.get_request(), AUTHORIZATION) {
+            None => Err(AuthError::MissingCredentials),
+            Some(header) => match strip_auth_scheme(header, PREFIX_BASIC) {
                 None => Err(AuthError::MissingCredentials),
-                Some(header) => match strip_auth_scheme(header, PREFIX_BASIC) {
-                    None => Err(AuthError::MissingCredentials),
-                    Some(encoded) => {
-                        let trimmed_b64: &[u8] = encoded.trim_end_matches('=').as_bytes();
-                        let decoded_len: usize = (trimmed_b64.len() * 3) / 4;
-                        let mut stack_buf: [u8; BASIC_STACK_CAP] = [0u8; BASIC_STACK_CAP];
-                        let heap_buf: Vec<u8>;
-                        let raw_opt: Option<&[u8]> = if decoded_len <= BASIC_STACK_CAP {
-                            decode_base64_into(
-                                trimmed_b64,
-                                &BASE64_STD_DECODE_TABLE,
-                                &mut stack_buf,
-                            )
+                Some(encoded) => {
+                    let trimmed_b64: &[u8] = encoded.trim_end_matches('=').as_bytes();
+                    let decoded_len: usize = (trimmed_b64.len() * 3) / 4;
+                    let mut stack_buf: [u8; BASIC_STACK_CAP] = [0u8; BASIC_STACK_CAP];
+                    let heap_buf: Vec<u8>;
+                    let raw_opt: Option<&[u8]> = if decoded_len <= BASIC_STACK_CAP {
+                        decode_base64_into(trimmed_b64, &BASE64_STD_DECODE_TABLE, &mut stack_buf)
                             .map(|written: usize| &stack_buf[..written])
-                        } else if let Some(buf) = base64_decode(encoded) {
-                            heap_buf = buf;
-                            Some(heap_buf.as_slice())
-                        } else {
-                            None
-                        };
-                        match raw_opt.and_then(|raw: &[u8]| from_utf8(raw).ok()) {
+                    } else if let Some(buf) = base64_decode(encoded) {
+                        heap_buf = buf;
+                        Some(heap_buf.as_slice())
+                    } else {
+                        None
+                    };
+                    match raw_opt.and_then(|raw: &[u8]| from_utf8(raw).ok()) {
+                        None => Err(AuthError::InvalidCredentials),
+                        Some(decoded) => match decoded.split_once(':') {
                             None => Err(AuthError::InvalidCredentials),
-                            Some(decoded) => match decoded.split_once(':') {
-                                None => Err(AuthError::InvalidCredentials),
-                                Some((user, pass)) => match users.get(user) {
-                                    Some((expected_pass, roles))
-                                        if constant_time_eq(pass.as_bytes(), expected_pass) =>
-                                    {
-                                        Ok(AuthPrincipal {
-                                            subject: user.to_owned(),
-                                            roles: roles.clone(),
-                                            scheme: AuthScheme::Basic,
-                                            claims: None,
-                                        })
-                                    }
-                                    _ => Err(AuthError::InvalidCredentials),
-                                },
+                            Some((user, pass)) => match users.get(user) {
+                                Some((expected_pass, roles))
+                                    if constant_time_eq(pass.as_bytes(), expected_pass) =>
+                                {
+                                    Ok(AuthPrincipal {
+                                        subject: user.to_owned(),
+                                        roles: roles.clone(),
+                                        scheme: AuthScheme::Basic,
+                                        claims: None,
+                                    })
+                                }
+                                _ => Err(AuthError::InvalidCredentials),
                             },
-                        }
+                        },
                     }
-                },
-            }
-        })
+                }
+            },
+        }
     }
 }
 impl CompositeAuthenticator {
@@ -56043,7 +64306,13 @@ impl ServerHook for AuthHook {
         if plugin.is_exempt_path(path) {
             return Status::Continue;
         }
-        match plugin.get_authenticator().authenticate(ctx).await {
+        let auth_result: Result<AuthPrincipal, AuthError> =
+            if let Some(sync_res) = plugin.get_authenticator().authenticate_sync(ctx) {
+                sync_res
+            } else {
+                plugin.get_authenticator().authenticate(ctx).await
+            };
+        match auth_result {
             Ok(principal) => {
                 if !plugin.is_authorized(&principal) {
                     let _: Result<(), ResponseError> =
@@ -56996,6 +65265,10 @@ pub(crate) fn write_jwt_claims_json(
 use super::*;
 pub trait Authenticator: Send + Sync + 'static {
     fn authenticate<'a>(&'a self, ctx: &'a Context) -> AuthFuture<'a>;
+    #[inline(always)]
+    fn authenticate_sync(&self, _ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        None
+    }
 }
 ```
 # Path: hyperlane/plugin/auth/src/lib.rs
@@ -61723,7 +69996,7 @@ pub(crate) fn build_ws_server_frames(data: &[u8]) -> Arc<[u8]> {
     }
     let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
     if total_len <= MAX_FRAME_SIZE && hdr_len + total_len <= WS_FRAME_STACK_CAP {
-        let opcode: u8 = if from_utf8(data).is_ok() {
+        let opcode: u8 = if data.is_ascii() || from_utf8(data).is_ok() {
             WS_OPCODE_TEXT
         } else {
             WS_OPCODE_BINARY
@@ -61885,6 +70158,786 @@ use {
     },
     lombok_macros::*,
     tokio_broadcast::*,
+};
+```
+# Path: hyperlane/plugin/graphql/README.md
+# hyperlane-plugin-graphql
+Zero-external-parser GraphQL over HTTP plugin for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Zero-dependency recursive-descent GraphQL query/mutation parser supporting aliases, arguments, variables, and sub-field projection.
+- Configurable query byte cap, nesting depth cap, and field complexity cap against DoS queries.
+- `XxHash3_64` query and mutation resolver registries (`with_query` / `with_mutation`).
+- Supports `POST` JSON and read-only `GET ?query=...` per GraphQL-over-HTTP.
+- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-62)]`).
+# Path: hyperlane/plugin/graphql/tests/mod.rs
+```rust
+mod graphql;
+use super::*;
+use serde_json::json;
+```
+# Path: hyperlane/plugin/graphql/tests/graphql/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/graphql/tests/graphql/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_graphql_query_mutation_alias_variables_and_dos_caps() {
+    let plugin: GraphqlPlugin = GraphqlPlugin::new(
+        GraphqlConfig::default()
+            .with_max_depth(3)
+            .with_max_fields(10),
+    )
+    .with_query("user", |args: &GraphqlFieldArgs| {
+        let id: i64 = args.arg_i64("id").unwrap_or(0);
+        Ok(json!({ "id": id, "name": "Alice", "secret": "hidden" }))
+    })
+    .with_mutation("ping", |args: &GraphqlFieldArgs| {
+        let msg: &str = args.arg_str("msg").unwrap_or("pong");
+        Ok(json!(msg))
+    });
+    let mut vars: Map<String, Value> = Map::new();
+    let _: Option<Value> = vars.insert("uid".to_owned(), json!(7));
+    let req: GraphqlRequest = GraphqlRequest {
+        query: "query GetUser($uid: Int) { profile: user(id: $uid) { id name } }".to_owned(),
+        operation_name: Some("GetUser".to_owned()),
+        variables: vars,
+    };
+    let res: GraphqlResponse = plugin.execute(&req, true);
+    assert!(res.get_errors().is_empty());
+    assert_eq!(
+        res.try_get_data().as_ref().unwrap(),
+        &json!({ "profile": { "id": 7, "name": "Alice" } })
+    );
+    let get_mut: GraphqlRequest = GraphqlRequest {
+        query: "mutation { ping(msg: \"hi\") }".to_owned(),
+        operation_name: None,
+        variables: Map::new(),
+    };
+    assert!(!plugin.execute(&get_mut, false).get_errors().is_empty());
+    assert_eq!(
+        plugin
+            .execute(&get_mut, true)
+            .try_get_data()
+            .as_ref()
+            .unwrap(),
+        &json!({ "ping": "hi" })
+    );
+    let deep: GraphqlRequest = GraphqlRequest {
+        query: "{ a { b { c { d } } } }".to_owned(),
+        operation_name: None,
+        variables: Map::new(),
+    };
+    assert!(!plugin.execute(&deep, true).get_errors().is_empty());
+}
+```
+# Path: hyperlane/plugin/graphql/src/impl.rs
+```rust
+use super::*;
+impl FieldSelection {
+    #[inline]
+    pub fn response_key(&self) -> &str {
+        let Self { alias, name, .. } = self;
+        match alias {
+            Some(a) => a.as_str(),
+            None => name.as_str(),
+        }
+    }
+}
+impl GraphqlFieldArgs {
+    #[inline]
+    pub fn arg(&self, name: &str) -> Option<&Value> {
+        self.get_arguments().get(name)
+    }
+    #[inline]
+    pub fn arg_str(&self, name: &str) -> Option<&str> {
+        self.arg(name).and_then(Value::as_str)
+    }
+    #[inline]
+    pub fn arg_i64(&self, name: &str) -> Option<i64> {
+        self.arg(name).and_then(Value::as_i64)
+    }
+}
+impl<F> GraphqlResolver for FnGraphqlResolver<F>
+where
+    F: Fn(&GraphqlFieldArgs) -> Result<Value, String> + Send + Sync + 'static,
+{
+    fn resolve(&self, args: &GraphqlFieldArgs) -> Result<Value, String> {
+        let Self { func } = self;
+        func(args)
+    }
+}
+impl GraphqlResponse {
+    pub fn from_error<S>(message: S) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            data: None,
+            errors: vec![GraphqlError {
+                message: message.into(),
+            }],
+        }
+    }
+}
+impl Default for GraphqlConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: DEFAULT_GRAPHQL_ENDPOINT.to_owned(),
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_fields: DEFAULT_MAX_FIELDS,
+            max_query_bytes: DEFAULT_MAX_QUERY_BYTES,
+            allow_get: true,
+        }
+    }
+}
+impl GraphqlConfig {
+    pub fn with_endpoint<S>(mut self, endpoint: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_endpoint(endpoint.into());
+        self
+    }
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.set_max_depth(max_depth.max(1));
+        self
+    }
+    pub fn with_max_fields(mut self, max_fields: usize) -> Self {
+        self.set_max_fields(max_fields.max(1));
+        self
+    }
+}
+impl GraphqlPlugin {
+    pub fn new(config: GraphqlConfig) -> Self {
+        Self {
+            config,
+            queries: hash_map_xx_hash3_64(),
+            mutations: hash_map_xx_hash3_64(),
+        }
+    }
+    pub fn with_query<N, F>(mut self, field_name: N, resolver: F) -> Self
+    where
+        N: Into<String>,
+        F: Fn(&GraphqlFieldArgs) -> Result<Value, String> + Send + Sync + 'static,
+    {
+        let Self { queries, .. } = &mut self;
+        let _: Option<Arc<dyn GraphqlResolver>> = queries.insert(
+            field_name.into(),
+            Arc::new(FnGraphqlResolver { func: resolver }),
+        );
+        self
+    }
+    pub fn with_mutation<N, F>(mut self, field_name: N, resolver: F) -> Self
+    where
+        N: Into<String>,
+        F: Fn(&GraphqlFieldArgs) -> Result<Value, String> + Send + Sync + 'static,
+    {
+        let Self { mutations, .. } = &mut self;
+        let _: Option<Arc<dyn GraphqlResolver>> = mutations.insert(
+            field_name.into(),
+            Arc::new(FnGraphqlResolver { func: resolver }),
+        );
+        self
+    }
+    pub fn init(plugin: Self) -> &'static Self {
+        GRAPHQL_PLUGIN.get_or_init(|| plugin)
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        GRAPHQL_PLUGIN.get()
+    }
+    #[inline(always)]
+    pub fn endpoint(&self) -> &str {
+        let Self { config, .. } = self;
+        config.get_endpoint().as_str()
+    }
+    pub fn execute(&self, req: &GraphqlRequest, allow_mutation: bool) -> GraphqlResponse {
+        let Self {
+            config,
+            queries,
+            mutations,
+            ..
+        } = self;
+        if req.get_query().len() > config.get_max_query_bytes() {
+            return GraphqlResponse::from_error(ERR_QUERY_TOO_LARGE);
+        }
+        let op: ParsedOperation = match parse_graphql_document(
+            req.get_query(),
+            req.get_variables(),
+            config.get_max_depth(),
+            config.get_max_fields(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) => return GraphqlResponse::from_error(err),
+        };
+        if op.get_kind() == OperationKind::Mutation && !allow_mutation {
+            return GraphqlResponse::from_error(ERR_GET_MUTATION);
+        }
+        let registry: &HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>> = match op.get_kind() {
+            OperationKind::Query => queries,
+            OperationKind::Mutation => mutations,
+        };
+        let mut data_map: Map<String, Value> = Map::with_capacity(op.get_selections().len());
+        let mut errors: Vec<GraphqlError> = Vec::new();
+        for sel in op.get_selections() {
+            let out_key: String = sel.response_key().to_owned();
+            if let Some(resolver) = registry.get(sel.get_name()) {
+                let args: GraphqlFieldArgs = GraphqlFieldArgs {
+                    arguments: sel.get_arguments().clone(),
+                    variables: req.get_variables().clone(),
+                };
+                match resolver.resolve(&args) {
+                    Ok(val) => {
+                        let projected: Value = project_selection(val, sel.get_sub_fields());
+                        let _: Option<Value> = data_map.insert(out_key, projected);
+                    }
+                    Err(msg) => {
+                        let _: Option<Value> = data_map.insert(out_key, Value::Null);
+                        errors.push(GraphqlError { message: msg });
+                    }
+                }
+            } else {
+                let _: Option<Value> = data_map.insert(out_key, Value::Null);
+                errors.push(GraphqlError {
+                    message: format!("unknown GraphQL field: {}", sel.get_name()),
+                });
+            }
+        }
+        GraphqlResponse {
+            data: Some(Value::Object(data_map)),
+            errors,
+        }
+    }
+    pub fn handle_http_request(&self, request: &Request) -> (HttpStatus, Vec<u8>) {
+        let Self { config, .. } = self;
+        let method: &Method = request.get_method();
+        if method.is_post() {
+            let gql_req: GraphqlRequest = match from_slice(request.get_body()) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let err: GraphqlResponse = GraphqlResponse::from_error(ERR_INVALID_JSON);
+                    return (HttpStatus::BadRequest, to_vec(&err).unwrap_or_default());
+                }
+            };
+            let resp: GraphqlResponse = self.execute(&gql_req, true);
+            (HttpStatus::Ok, to_vec(&resp).unwrap_or_default())
+        } else if method.is_get() && config.get_allow_get() {
+            let Some(query_val) = request
+                .try_get_query(QUERY_PARAM_KEY)
+                .and_then(|vals: VecDeque<String>| vals.into_iter().next())
+            else {
+                let err: GraphqlResponse = GraphqlResponse::from_error(ERR_MISSING_QUERY);
+                return (HttpStatus::BadRequest, to_vec(&err).unwrap_or_default());
+            };
+            let gql_req: GraphqlRequest = GraphqlRequest {
+                query: query_val,
+                operation_name: None,
+                variables: Map::new(),
+            };
+            let resp: GraphqlResponse = self.execute(&gql_req, false);
+            (HttpStatus::Ok, to_vec(&resp).unwrap_or_default())
+        } else {
+            let err: GraphqlResponse = GraphqlResponse::from_error(ERR_METHOD_NOT_ALLOWED);
+            (
+                HttpStatus::MethodNotAllowed,
+                to_vec(&err).unwrap_or_default(),
+            )
+        }
+    }
+}
+impl ServerHook for GraphqlHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = GraphqlPlugin::get() else {
+            return Status::Continue;
+        };
+        if ctx.get_request().get_path() != plugin.endpoint() {
+            return Status::Continue;
+        }
+        let (status, body): (HttpStatus, Vec<u8>) = plugin.handle_http_request(ctx.get_request());
+        ctx.get_mut_response()
+            .set_status_code(status.code())
+            .set_header(CONTENT_TYPE, GRAPHQL_JSON_CONTENT_TYPE)
+            .set_body(body);
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+        Status::Reject
+    }
+}
+```
+# Path: hyperlane/plugin/graphql/src/enum.rs
+```rust
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OperationKind {
+    #[default]
+    Query,
+    Mutation,
+}
+```
+# Path: hyperlane/plugin/graphql/src/static.rs
+```rust
+use super::*;
+pub(crate) static GRAPHQL_PLUGIN: OnceLock<GraphqlPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/graphql/src/const.rs
+```rust
+pub const DEFAULT_GRAPHQL_ENDPOINT: &str = "/graphql";
+pub const DEFAULT_MAX_DEPTH: usize = 16;
+pub const DEFAULT_MAX_FIELDS: usize = 64;
+pub const DEFAULT_MAX_QUERY_BYTES: usize = 64 * 1024;
+pub const GRAPHQL_JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub(crate) const QUERY_PARAM_KEY: &str = "query";
+pub(crate) const KW_QUERY: &str = "query";
+pub(crate) const KW_MUTATION: &str = "mutation";
+pub(crate) const KW_TRUE: &str = "true";
+pub(crate) const KW_FALSE: &str = "false";
+pub(crate) const KW_NULL: &str = "null";
+pub(crate) const ERR_INVALID_JSON: &str = "invalid GraphQL JSON payload";
+pub(crate) const ERR_MISSING_QUERY: &str = "missing GraphQL query string";
+pub(crate) const ERR_GET_MUTATION: &str = "mutations are not allowed over HTTP GET";
+pub(crate) const ERR_QUERY_TOO_LARGE: &str = "GraphQL query exceeds maximum byte size";
+pub(crate) const ERR_DEPTH_EXCEEDED: &str = "GraphQL query exceeds maximum nesting depth";
+pub(crate) const ERR_COMPLEXITY_EXCEEDED: &str = "GraphQL query exceeds maximum field count";
+pub(crate) const ERR_METHOD_NOT_ALLOWED: &str =
+    "only GET and POST are supported on GraphQL endpoint";
+pub(crate) const ERR_UNEXPECTED_EOF_VALUE: &str = "unexpected end of GraphQL value";
+pub(crate) const ERR_EXPECTED_VAR_NAME: &str = "expected variable name after '$'";
+pub(crate) const ERR_UNTERMINATED_STRING: &str = "unterminated string literal in GraphQL query";
+pub(crate) const ERR_EXPECTED_OBJ_KEY: &str = "expected input object key";
+pub(crate) const ERR_EXPECTED_OBJ_COLON: &str = "expected ':' in input object";
+pub(crate) const ERR_INVALID_NUMBER: &str = "invalid number literal";
+pub(crate) const ERR_INVALID_FLOAT: &str = "invalid float literal";
+pub(crate) const ERR_NON_FINITE_FLOAT: &str = "non-finite float literal";
+pub(crate) const ERR_INVALID_INT: &str = "invalid integer literal";
+pub(crate) const ERR_UNEXPECTED_TOKEN: &str = "unexpected GraphQL token";
+pub(crate) const ERR_EXPECTED_LBRACE: &str = "expected '{' to start selection set";
+pub(crate) const ERR_UNCLOSED_SELECTION: &str = "unclosed selection set";
+pub(crate) const ERR_EXPECTED_FIELD_NAME: &str = "expected field name in selection set";
+pub(crate) const ERR_EXPECTED_ALIAS_TARGET: &str = "expected field name after alias ':'";
+pub(crate) const ERR_EXPECTED_ARG_NAME: &str = "expected argument name";
+pub(crate) const ERR_EXPECTED_ARG_COLON: &str = "expected ':' after argument name";
+pub(crate) const ERR_EXPECTED_OPERATION: &str = "expected operation keyword or '{'";
+```
+# Path: hyperlane/plugin/graphql/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct FieldSelection {
+    pub(crate) alias: Option<String>,
+    pub(crate) name: String,
+    pub(crate) arguments: BTreeMap<String, Value>,
+    pub(crate) sub_fields: Vec<FieldSelection>,
+}
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct ParsedOperation {
+    #[get(type(copy))]
+    pub(crate) kind: OperationKind,
+    pub(crate) name: Option<String>,
+    pub(crate) selections: Vec<FieldSelection>,
+}
+#[derive(Clone, Debug, Getter)]
+pub struct GraphqlFieldArgs {
+    pub(crate) arguments: BTreeMap<String, Value>,
+    pub(crate) variables: Map<String, Value>,
+}
+#[derive(Clone, Debug, Deserialize, Getter, Serialize)]
+pub struct GraphqlRequest {
+    pub(crate) query: String,
+    #[serde(rename = "operationName", default)]
+    pub(crate) operation_name: Option<String>,
+    #[serde(default)]
+    pub(crate) variables: Map<String, Value>,
+}
+#[derive(Clone, Debug, Deserialize, Eq, Getter, PartialEq, Serialize)]
+pub struct GraphqlError {
+    pub(crate) message: String,
+}
+#[derive(Clone, Debug, Deserialize, Eq, Getter, PartialEq, Serialize)]
+pub struct GraphqlResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) errors: Vec<GraphqlError>,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct GraphqlConfig {
+    pub(crate) endpoint: String,
+    #[get(type(copy))]
+    pub(crate) max_depth: usize,
+    #[get(type(copy))]
+    pub(crate) max_fields: usize,
+    #[get(type(copy))]
+    pub(crate) max_query_bytes: usize,
+    #[get(type(copy))]
+    pub(crate) allow_get: bool,
+}
+pub struct FnGraphqlResolver<F> {
+    pub(crate) func: F,
+}
+pub struct GraphqlPlugin {
+    pub(crate) config: GraphqlConfig,
+    pub(crate) queries: HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>>,
+    pub(crate) mutations: HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-62)]
+pub struct GraphqlHook;
+```
+# Path: hyperlane/plugin/graphql/src/fn.rs
+```rust
+use super::*;
+#[inline]
+pub(crate) fn skip_trivia(src: &[u8], pos: &mut usize) {
+    while *pos < src.len() {
+        let b: u8 = src[*pos];
+        if b.is_ascii_whitespace() || b == b',' {
+            *pos += 1;
+        } else if b == b'#' {
+            *pos += 1;
+            while *pos < src.len() && src[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+pub(crate) fn parse_ident(src: &[u8], pos: &mut usize) -> Option<String> {
+    skip_trivia(src, pos);
+    let start: usize = *pos;
+    if start >= src.len() {
+        return None;
+    }
+    let first: u8 = src[start];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    *pos += 1;
+    while *pos < src.len() && (src[*pos].is_ascii_alphanumeric() || src[*pos] == b'_') {
+        *pos += 1;
+    }
+    from_utf8(&src[start..*pos]).ok().map(str::to_owned)
+}
+pub(crate) fn parse_value(
+    src: &[u8],
+    pos: &mut usize,
+    vars: &Map<String, Value>,
+    depth_left: usize,
+) -> Result<Value, String> {
+    if depth_left == 0 {
+        return Err(ERR_DEPTH_EXCEEDED.to_owned());
+    }
+    skip_trivia(src, pos);
+    if *pos >= src.len() {
+        return Err(ERR_UNEXPECTED_EOF_VALUE.to_owned());
+    }
+    let b: u8 = src[*pos];
+    if b == b'$' {
+        *pos += 1;
+        let var_name: String =
+            parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_VAR_NAME.to_owned())?;
+        return Ok(vars.get(&var_name).cloned().unwrap_or(Value::Null));
+    }
+    if b == b'"' {
+        *pos += 1;
+        let mut out: String = String::new();
+        while *pos < src.len() {
+            let ch: u8 = src[*pos];
+            *pos += 1;
+            if ch == b'"' {
+                return Ok(Value::String(out));
+            }
+            if ch == b'\\' && *pos < src.len() {
+                let esc: u8 = src[*pos];
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => out.push(other as char),
+                }
+            } else {
+                out.push(ch as char);
+            }
+        }
+        return Err(ERR_UNTERMINATED_STRING.to_owned());
+    }
+    if b == b'[' {
+        *pos += 1;
+        let mut arr: Vec<Value> = Vec::new();
+        loop {
+            skip_trivia(src, pos);
+            if *pos < src.len() && src[*pos] == b']' {
+                *pos += 1;
+                return Ok(Value::Array(arr));
+            }
+            arr.push(parse_value(src, pos, vars, depth_left - 1)?);
+        }
+    }
+    if b == b'{' {
+        *pos += 1;
+        let mut obj: Map<String, Value> = Map::new();
+        loop {
+            skip_trivia(src, pos);
+            if *pos < src.len() && src[*pos] == b'}' {
+                *pos += 1;
+                return Ok(Value::Object(obj));
+            }
+            let key: String =
+                parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_OBJ_KEY.to_owned())?;
+            skip_trivia(src, pos);
+            if *pos >= src.len() || src[*pos] != b':' {
+                return Err(ERR_EXPECTED_OBJ_COLON.to_owned());
+            }
+            *pos += 1;
+            let val: Value = parse_value(src, pos, vars, depth_left - 1)?;
+            let _: Option<Value> = obj.insert(key, val);
+        }
+    }
+    if b == b'-' || b.is_ascii_digit() {
+        let start: usize = *pos;
+        if b == b'-' {
+            *pos += 1;
+        }
+        let mut is_float: bool = false;
+        while *pos < src.len() {
+            let c: u8 = src[*pos];
+            if c.is_ascii_digit() {
+                *pos += 1;
+            } else if c == b'.' || c == b'e' || c == b'E' || c == b'+' || c == b'-' {
+                is_float = true;
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        let raw: &str = from_utf8(&src[start..*pos]).map_err(|_| ERR_INVALID_NUMBER.to_owned())?;
+        if is_float {
+            let n: f64 = raw
+                .parse::<f64>()
+                .map_err(|_| ERR_INVALID_FLOAT.to_owned())?;
+            let num: Number = Number::from_f64(n).ok_or_else(|| ERR_NON_FINITE_FLOAT.to_owned())?;
+            return Ok(Value::Number(num));
+        }
+        let n: i64 = raw.parse::<i64>().map_err(|_| ERR_INVALID_INT.to_owned())?;
+        return Ok(Value::Number(Number::from(n)));
+    }
+    let ident: String = parse_ident(src, pos).ok_or_else(|| ERR_UNEXPECTED_TOKEN.to_owned())?;
+    match ident.as_str() {
+        KW_TRUE => Ok(Value::Bool(true)),
+        KW_FALSE => Ok(Value::Bool(false)),
+        KW_NULL => Ok(Value::Null),
+        _ => Ok(Value::String(ident)),
+    }
+}
+pub(crate) fn parse_selection_set(
+    src: &[u8],
+    pos: &mut usize,
+    vars: &Map<String, Value>,
+    depth: usize,
+    max_depth: usize,
+    field_count: &mut usize,
+    max_fields: usize,
+) -> Result<Vec<FieldSelection>, String> {
+    if depth > max_depth {
+        return Err(ERR_DEPTH_EXCEEDED.to_owned());
+    }
+    skip_trivia(src, pos);
+    if *pos >= src.len() || src[*pos] != b'{' {
+        return Err(ERR_EXPECTED_LBRACE.to_owned());
+    }
+    *pos += 1;
+    let mut fields: Vec<FieldSelection> = Vec::new();
+    loop {
+        skip_trivia(src, pos);
+        if *pos >= src.len() {
+            return Err(ERR_UNCLOSED_SELECTION.to_owned());
+        }
+        if src[*pos] == b'}' {
+            *pos += 1;
+            return Ok(fields);
+        }
+        *field_count += 1;
+        if *field_count > max_fields {
+            return Err(ERR_COMPLEXITY_EXCEEDED.to_owned());
+        }
+        let first_ident: String =
+            parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_FIELD_NAME.to_owned())?;
+        skip_trivia(src, pos);
+        let (alias, name): (Option<String>, String) = if *pos < src.len() && src[*pos] == b':' {
+            *pos += 1;
+            let actual: String =
+                parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_ALIAS_TARGET.to_owned())?;
+            (Some(first_ident), actual)
+        } else {
+            (None, first_ident)
+        };
+        let mut arguments: BTreeMap<String, Value> = BTreeMap::new();
+        skip_trivia(src, pos);
+        if *pos < src.len() && src[*pos] == b'(' {
+            *pos += 1;
+            loop {
+                skip_trivia(src, pos);
+                if *pos < src.len() && src[*pos] == b')' {
+                    *pos += 1;
+                    break;
+                }
+                let arg_name: String =
+                    parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_ARG_NAME.to_owned())?;
+                skip_trivia(src, pos);
+                if *pos >= src.len() || src[*pos] != b':' {
+                    return Err(ERR_EXPECTED_ARG_COLON.to_owned());
+                }
+                *pos += 1;
+                let arg_val: Value = parse_value(src, pos, vars, max_depth)?;
+                let _: Option<Value> = arguments.insert(arg_name, arg_val);
+            }
+        }
+        skip_trivia(src, pos);
+        let sub_fields: Vec<FieldSelection> = if *pos < src.len() && src[*pos] == b'{' {
+            parse_selection_set(
+                src,
+                pos,
+                vars,
+                depth + 1,
+                max_depth,
+                field_count,
+                max_fields,
+            )?
+        } else {
+            Vec::new()
+        };
+        fields.push(FieldSelection {
+            alias,
+            name,
+            arguments,
+            sub_fields,
+        });
+    }
+}
+pub fn parse_graphql_document(
+    query: &str,
+    vars: &Map<String, Value>,
+    max_depth: usize,
+    max_fields: usize,
+) -> Result<ParsedOperation, String> {
+    let src: &[u8] = query.as_bytes();
+    let mut pos: usize = 0;
+    skip_trivia(src, &mut pos);
+    if pos >= src.len() {
+        return Err(ERR_MISSING_QUERY.to_owned());
+    }
+    let mut kind: OperationKind = OperationKind::Query;
+    let mut name: Option<String> = None;
+    if src[pos] != b'{' {
+        let kw: String =
+            parse_ident(src, &mut pos).ok_or_else(|| ERR_EXPECTED_OPERATION.to_owned())?;
+        kind = match kw.as_str() {
+            KW_QUERY => OperationKind::Query,
+            KW_MUTATION => OperationKind::Mutation,
+            _ => return Err(format!("unsupported GraphQL operation keyword: {kw}")),
+        };
+        skip_trivia(src, &mut pos);
+        if pos < src.len() && (src[pos].is_ascii_alphabetic() || src[pos] == b'_') {
+            name = parse_ident(src, &mut pos);
+            skip_trivia(src, &mut pos);
+        }
+        if pos < src.len() && src[pos] == b'(' {
+            let mut paren_depth: usize = 1;
+            pos += 1;
+            while pos < src.len() && paren_depth > 0 {
+                if src[pos] == b'(' {
+                    paren_depth += 1;
+                } else if src[pos] == b')' {
+                    paren_depth -= 1;
+                }
+                pos += 1;
+            }
+        }
+    }
+    let mut field_count: usize = 0;
+    let selections: Vec<FieldSelection> = parse_selection_set(
+        src,
+        &mut pos,
+        vars,
+        1,
+        max_depth.max(1),
+        &mut field_count,
+        max_fields.max(1),
+    )?;
+    Ok(ParsedOperation {
+        kind,
+        name,
+        selections,
+    })
+}
+pub(crate) fn project_selection(value: Value, sub_fields: &[FieldSelection]) -> Value {
+    if sub_fields.is_empty() {
+        return value;
+    }
+    match value {
+        Value::Object(map) => {
+            let mut out: Map<String, Value> = Map::with_capacity(sub_fields.len());
+            for sel in sub_fields {
+                let out_key: &str = sel.response_key();
+                let child: Value = map.get(sel.get_name()).cloned().unwrap_or(Value::Null);
+                let projected: Value = project_selection(child, sel.get_sub_fields());
+                let _: Option<Value> = out.insert(out_key.to_owned(), projected);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item: Value| project_selection(item, sub_fields))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+```
+# Path: hyperlane/plugin/graphql/src/trait.rs
+```rust
+use super::*;
+pub trait GraphqlResolver: Send + Sync + 'static {
+    fn resolve(&self, args: &GraphqlFieldArgs) -> Result<Value, String>;
+}
+```
+# Path: hyperlane/plugin/graphql/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+mod r#trait;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
+pub(crate) use r#static::*;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    str::from_utf8,
+    sync::{Arc, OnceLock},
+};
+use {
+    hyperlane::{
+        CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, Method, Request, ResponseError,
+        ServerHook, Status, Stream, hash_map_xx_hash3_64,
+    },
+    lombok_macros::*,
+    serde::{Deserialize, Serialize},
+    serde_json::{Map, Number, Value, from_slice, to_vec},
 };
 ```
 # Path: hyperlane/plugin/rewrite/README.md
@@ -66697,7 +75750,9 @@ impl ServerHook for ConcurrencyResponseHook {
         Self
     }
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        if let Some(permit) = ConcurrencyPermit::from_context(ctx) {
+        if let Some(permit) =
+            ctx.try_get_attribute_ref::<ConcurrencyPermit, _>(ATTR_CONCURRENCY_PERMIT)
+        {
             permit.release();
             ctx.remove_attribute(ATTR_CONCURRENCY_PERMIT);
         }
@@ -67827,33 +76882,17 @@ impl ServerHook for CompressMiddleware {
         if state == COMPRESS_STATE_SKIP {
             return Status::Continue;
         }
-        let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-        let extra: usize = if state == COMPRESS_STATE_SET_VARY {
-            2
+        let response_mut: &mut Response = ctx.get_mut_response();
+        if state == COMPRESS_STATE_SET_VARY {
+            response_mut.set_headers_batch(&[
+                (CONTENT_ENCODING, coding.as_str()),
+                (VARY, VARY_ACCEPT_ENCODING),
+            ]);
+        } else if state == COMPRESS_STATE_ADD_VARY {
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
+            response_mut.add_header(VARY, VARY_ACCEPT_ENCODING);
         } else {
-            1
-        };
-        if headers.capacity() < headers.len() + extra {
-            headers.reserve(extra);
-        }
-        headers.insert(
-            CONTENT_ENCODING.to_owned(),
-            VecDeque::from([coding.as_str().to_owned()]),
-        );
-        if state == COMPRESS_STATE_ADD_VARY {
-            if let Some(slot) = headers.get_mut(VARY) {
-                slot.push_back(VARY_ACCEPT_ENCODING.to_owned());
-            } else {
-                headers.insert(
-                    VARY.to_owned(),
-                    VecDeque::from([VARY_ACCEPT_ENCODING.to_owned()]),
-                );
-            }
-        } else if state == COMPRESS_STATE_SET_VARY {
-            headers.insert(
-                VARY.to_owned(),
-                VecDeque::from([VARY_ACCEPT_ENCODING.to_owned()]),
-            );
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
         }
         Status::Continue
     }
@@ -67966,9 +77005,7 @@ impl ServerHook for ConditionalMiddleware {
             let buf: [u8; 18] = EntityTag::format_strong_bytes(digest);
             let etag_str: &str = from_utf8(&buf).unwrap_or_default();
             let is_match: bool = matches_if_none_match_fast(ctx.get_request(), etag_str);
-            ctx.get_mut_response()
-                .get_mut_headers()
-                .insert(ETAG.to_owned(), VecDeque::from([etag_str.to_owned()]));
+            ctx.get_mut_response().set_header(ETAG, etag_str);
             is_match
         };
         if matched {
@@ -68532,6 +77569,594 @@ use {
         HttpStatus, IF_NONE_MATCH, Method, Request, RequestHeaders, Response, ResponseHeaders,
         ServerHook, Status, Stream, TEXT_EVENT_STREAM, VARY, VARY_ACCEPT_ENCODING,
     },
+};
+```
+# Path: hyperlane/plugin/multipart/README.md
+# hyperlane-plugin-multipart
+Bounded, traversal-proof RFC 7578 `multipart/form-data` upload parser and guard for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+## Features
+- Enforces `max_total_bytes`, `max_parts`, `max_files`, `max_file_bytes`, and `max_field_bytes`.
+- Strips directory traversal (`../`, `\`, control characters) from client-supplied filenames.
+- Magic-byte MIME sniffing (`PNG`, `JPEG`, `GIF`, `WEBP`, `PDF`, `ZIP`, `GZIP`) with MIME allowlist enforcement.
+- Stores validated `ParsedMultipart` in `Context`; zero-overhead bypass for non-multipart requests (`#[hyperlane::request_middleware(-76)]`).
+# Path: hyperlane/plugin/multipart/tests/mod.rs
+```rust
+mod multipart;
+use super::*;
+```
+# Path: hyperlane/plugin/multipart/tests/multipart/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/multipart/tests/multipart/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_multipart_parse_sanitize_sniff_and_limits() {
+    let config: MultipartConfig = MultipartConfig::default()
+        .with_max_file_bytes(1024)
+        .with_allowed_mime_prefixes(["image/png"]);
+    let plugin: MultipartPlugin = MultipartPlugin::new(config);
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        b"--BOUND\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello world\r\n",
+    );
+    body.extend_from_slice(
+        b"--BOUND\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"../../etc/evil.png\"\r\nContent-Type: text/plain\r\n\r\n",
+    );
+    body.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    body.extend_from_slice(b"\r\n--BOUND--\r\n");
+    let parsed: ParsedMultipart = plugin
+        .parse_bytes("multipart/form-data; boundary=BOUND", &body)
+        .unwrap();
+    assert_eq!(parsed.field("title"), Some("hello world"));
+    let file: &UploadedFile = parsed.file("avatar").unwrap();
+    assert_eq!(file.get_filename(), "evil.png");
+    assert_eq!(file.get_content_type(), "image/png");
+    assert_eq!(file.get_data().len(), 10);
+    let mut bad_mime_body: Vec<u8> = Vec::new();
+    bad_mime_body.extend_from_slice(
+        b"--BOUND\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.pdf\"\r\nContent-Type: image/png\r\n\r\n%PDF-1.7\r\n--BOUND--\r\n",
+    );
+    assert_eq!(
+        plugin.parse_bytes("multipart/form-data; boundary=BOUND", &bad_mime_body),
+        Err(MultipartError::DisallowedMime)
+    );
+}
+```
+# Path: hyperlane/plugin/multipart/src/impl.rs
+```rust
+use super::*;
+impl Display for MultipartError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let msg: &str = match self {
+            Self::MissingBoundary => ERR_MISSING_BOUNDARY,
+            Self::MalformedBody => ERR_MALFORMED_BODY,
+            Self::TotalTooLarge => ERR_TOTAL_TOO_LARGE,
+            Self::TooManyParts => ERR_TOO_MANY_PARTS,
+            Self::TooManyFiles => ERR_TOO_MANY_FILES,
+            Self::FileTooLarge => ERR_FILE_TOO_LARGE,
+            Self::FieldTooLarge => ERR_FIELD_TOO_LARGE,
+            Self::DisallowedMime => ERR_DISALLOWED_MIME,
+        };
+        f.write_str(msg)
+    }
+}
+impl Error for MultipartError {}
+impl ParsedMultipart {
+    #[inline]
+    pub fn from_context(ctx: &Context) -> Option<Self> {
+        ctx.try_get_attribute::<Self, _>(ATTR_PARSED_MULTIPART)
+    }
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.get_fields()
+            .iter()
+            .find(|(k, _): &&(String, String)| k.as_str() == name)
+            .map(|(_, v): &(String, String)| v.as_str())
+    }
+    pub fn file(&self, field_name: &str) -> Option<&UploadedFile> {
+        self.get_files()
+            .iter()
+            .find(|f: &&UploadedFile| f.get_field_name().as_str() == field_name)
+    }
+}
+impl Default for MultipartConfig {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_parts: DEFAULT_MAX_PARTS,
+            max_files: DEFAULT_MAX_FILES,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_field_bytes: DEFAULT_MAX_FIELD_BYTES,
+            allowed_mime_prefixes: Vec::new(),
+            sniff_mime: true,
+        }
+    }
+}
+impl MultipartConfig {
+    pub fn with_max_total_bytes(mut self, bytes: usize) -> Self {
+        self.set_max_total_bytes(bytes);
+        self
+    }
+    pub fn with_max_file_bytes(mut self, bytes: usize) -> Self {
+        self.set_max_file_bytes(bytes);
+        self
+    }
+    pub fn with_max_files(mut self, files: usize) -> Self {
+        self.set_max_files(files);
+        self
+    }
+    pub fn with_allowed_mime_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_allowed_mime_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+}
+impl MultipartPlugin {
+    pub fn new(config: MultipartConfig) -> Self {
+        let allowed_mime_lower: Box<[String]> = config
+            .get_allowed_mime_prefixes()
+            .iter()
+            .map(|m: &String| m.trim().to_ascii_lowercase())
+            .filter(|m: &String| !m.is_empty())
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let bad_request_wire: Vec<u8> =
+            build_error_wire(HttpStatus::BadRequest, DEFAULT_BAD_MULTIPART_BODY);
+        let too_large_wire: Vec<u8> =
+            build_error_wire(HttpStatus::PayloadTooLarge, DEFAULT_TOO_LARGE_BODY);
+        let disallowed_mime_wire: Vec<u8> = build_error_wire(
+            HttpStatus::UnsupportedMediaType,
+            DEFAULT_DISALLOWED_MIME_BODY,
+        );
+        Self {
+            config,
+            allowed_mime_lower,
+            bad_request_wire,
+            too_large_wire,
+            disallowed_mime_wire,
+        }
+    }
+    pub fn init(config: MultipartConfig) -> &'static Self {
+        MULTIPART_PLUGIN.get_or_init(|| Self::new(config))
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        MULTIPART_PLUGIN.get()
+    }
+    #[inline]
+    fn is_mime_allowed(&self, mime: &str) -> bool {
+        let Self {
+            allowed_mime_lower, ..
+        } = self;
+        if allowed_mime_lower.is_empty() {
+            return true;
+        }
+        allowed_mime_lower.iter().any(|prefix: &String| {
+            mime.len() >= prefix.len()
+                && mime.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        })
+    }
+    pub fn parse_request(&self, request: &Request) -> Result<ParsedMultipart, MultipartError> {
+        let ct: &str = request
+            .get_headers()
+            .get(CONTENT_TYPE)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            .map(String::as_str)
+            .ok_or(MultipartError::MissingBoundary)?;
+        self.parse_bytes(ct, request.get_body())
+    }
+    pub fn parse_bytes(
+        &self,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<ParsedMultipart, MultipartError> {
+        let Self { config, .. } = self;
+        if config.get_max_total_bytes() > 0 && body.len() > config.get_max_total_bytes() {
+            return Err(MultipartError::TotalTooLarge);
+        }
+        let boundary: &str =
+            extract_boundary(content_type).ok_or(MultipartError::MissingBoundary)?;
+        let mut delim: Vec<u8> = Vec::with_capacity(boundary.len() + 2);
+        delim.extend_from_slice(DOUBLE_DASH);
+        delim.extend_from_slice(boundary.as_bytes());
+        let first_pos: usize = find_bytes(body, &delim).ok_or(MultipartError::MalformedBody)?;
+        let mut cursor: usize = first_pos + delim.len();
+        let mut parsed: ParsedMultipart = ParsedMultipart::default();
+        let mut part_count: usize = 0;
+        loop {
+            if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == DOUBLE_DASH {
+                break;
+            }
+            if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == b"\r\n" {
+                cursor += 2;
+            } else if cursor < body.len() && body[cursor] == b'\n' {
+                cursor += 1;
+            } else {
+                return Err(MultipartError::MalformedBody);
+            }
+            part_count += 1;
+            if config.get_max_parts() > 0 && part_count > config.get_max_parts() {
+                return Err(MultipartError::TooManyParts);
+            }
+            let remaining: &[u8] = &body[cursor..];
+            let next_rel: usize =
+                find_bytes(remaining, &delim).ok_or(MultipartError::MalformedBody)?;
+            let mut part_slice: &[u8] = &remaining[..next_rel];
+            if part_slice.ends_with(b"\r\n") {
+                part_slice = &part_slice[..part_slice.len() - 2];
+            } else if part_slice.ends_with(b"\n") {
+                part_slice = &part_slice[..part_slice.len() - 1];
+            }
+            let header_end: usize =
+                find_bytes(part_slice, CRLF_CRLF).ok_or(MultipartError::MalformedBody)?;
+            let head_str: &str =
+                from_utf8(&part_slice[..header_end]).map_err(|_| MultipartError::MalformedBody)?;
+            let payload: &[u8] = &part_slice[header_end + CRLF_CRLF.len()..];
+            let mut field_name: String = String::new();
+            let mut raw_filename: Option<String> = None;
+            let mut declared_ct: Option<String> = None;
+            for line in head_str.split("\r\n") {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key_trim: &str = k.trim();
+                    let val_trim: &str = v.trim();
+                    if key_trim.eq_ignore_ascii_case(HEADER_CONTENT_DISPOSITION) {
+                        let (n, f): (String, Option<String>) = parse_content_disposition(val_trim);
+                        field_name = n;
+                        raw_filename = f;
+                    } else if key_trim.eq_ignore_ascii_case(HEADER_CONTENT_TYPE_LOWER) {
+                        declared_ct = Some(val_trim.to_owned());
+                    }
+                }
+            }
+            if field_name.is_empty() {
+                return Err(MultipartError::MalformedBody);
+            }
+            if let Some(fname) = raw_filename {
+                if config.get_max_files() > 0 && parsed.files.len() >= config.get_max_files() {
+                    return Err(MultipartError::TooManyFiles);
+                }
+                if config.get_max_file_bytes() > 0 && payload.len() > config.get_max_file_bytes() {
+                    return Err(MultipartError::FileTooLarge);
+                }
+                let effective_mime: String = if config.get_sniff_mime()
+                    && let Some(sniffed) = sniff_magic_mime(payload)
+                {
+                    sniffed.to_owned()
+                } else {
+                    declared_ct.unwrap_or_else(|| MIME_OCTET_STREAM.to_owned())
+                };
+                if !self.is_mime_allowed(&effective_mime) {
+                    return Err(MultipartError::DisallowedMime);
+                }
+                parsed.files.push(UploadedFile {
+                    field_name,
+                    filename: sanitize_filename(&fname),
+                    content_type: effective_mime,
+                    data: payload.to_vec(),
+                });
+            } else {
+                if config.get_max_field_bytes() > 0 && payload.len() > config.get_max_field_bytes()
+                {
+                    return Err(MultipartError::FieldTooLarge);
+                }
+                let text: String = from_utf8(payload)
+                    .map_err(|_| MultipartError::MalformedBody)?
+                    .to_owned();
+                parsed.fields.push((field_name, text));
+            }
+            cursor += next_rel + delim.len();
+        }
+        Ok(parsed)
+    }
+}
+impl ServerHook for MultipartHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = MultipartPlugin::get() else {
+            return Status::Continue;
+        };
+        let is_multipart: bool = ctx
+            .get_request()
+            .get_headers()
+            .get(CONTENT_TYPE)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            .is_some_and(|ct: &String| {
+                let t: &str = ct.trim();
+                t.len() >= MULTIPART_FORM_DATA_PREFIX.len()
+                    && t.as_bytes()[..MULTIPART_FORM_DATA_PREFIX.len()]
+                        .eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX.as_bytes())
+            });
+        if !is_multipart {
+            return Status::Continue;
+        }
+        match plugin.parse_request(ctx.get_request()) {
+            Ok(form) => {
+                ctx.set_attribute(ATTR_PARSED_MULTIPART, form);
+                Status::Continue
+            }
+            Err(
+                MultipartError::TotalTooLarge
+                | MultipartError::TooManyParts
+                | MultipartError::TooManyFiles
+                | MultipartError::FileTooLarge
+                | MultipartError::FieldTooLarge,
+            ) => {
+                let MultipartPlugin { too_large_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(too_large_wire).await;
+                Status::Reject
+            }
+            Err(MultipartError::DisallowedMime) => {
+                let MultipartPlugin {
+                    disallowed_mime_wire,
+                    ..
+                } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(disallowed_mime_wire).await;
+                Status::Reject
+            }
+            Err(MultipartError::MissingBoundary | MultipartError::MalformedBody) => {
+                let MultipartPlugin {
+                    bad_request_wire, ..
+                } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(bad_request_wire).await;
+                Status::Reject
+            }
+        }
+    }
+}
+```
+# Path: hyperlane/plugin/multipart/src/enum.rs
+```rust
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MultipartError {
+    MissingBoundary,
+    MalformedBody,
+    TotalTooLarge,
+    TooManyParts,
+    TooManyFiles,
+    FileTooLarge,
+    FieldTooLarge,
+    DisallowedMime,
+}
+```
+# Path: hyperlane/plugin/multipart/src/static.rs
+```rust
+use super::*;
+pub(crate) static MULTIPART_PLUGIN: OnceLock<MultipartPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/multipart/src/const.rs
+```rust
+pub const ATTR_PARSED_MULTIPART: &str = "hyperlane_plugin_multipart.form";
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 10 * 1024 * 1024;
+pub const DEFAULT_MAX_PARTS: usize = 64;
+pub const DEFAULT_MAX_FILES: usize = 16;
+pub const DEFAULT_MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
+pub const DEFAULT_MAX_FIELD_BYTES: usize = 64 * 1024;
+pub const MULTIPART_FORM_DATA_PREFIX: &str = "multipart/form-data";
+pub const DEFAULT_ERROR_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub const DEFAULT_BAD_MULTIPART_BODY: &[u8] =
+    br#"{"error":"invalid_multipart","message":"malformed multipart/form-data payload"}"#;
+pub const DEFAULT_TOO_LARGE_BODY: &[u8] =
+    br#"{"error":"payload_too_large","message":"multipart upload exceeds configured limits"}"#;
+pub const DEFAULT_DISALLOWED_MIME_BODY: &[u8] =
+    br#"{"error":"unsupported_media_type","message":"uploaded file media type is not allowed"}"#;
+pub(crate) const FALLBACK_FILENAME: &str = "upload";
+pub(crate) const BOUNDARY_PARAM_PREFIX: &str = "boundary=";
+pub(crate) const HEADER_CONTENT_DISPOSITION: &str = "content-disposition";
+pub(crate) const HEADER_CONTENT_TYPE_LOWER: &str = "content-type";
+pub(crate) const DOUBLE_DASH: &[u8] = b"--";
+pub(crate) const CRLF_CRLF: &[u8] = b"\r\n\r\n";
+pub(crate) const MIME_PNG: &str = "image/png";
+pub(crate) const MIME_JPEG: &str = "image/jpeg";
+pub(crate) const MIME_GIF: &str = "image/gif";
+pub(crate) const MIME_WEBP: &str = "image/webp";
+pub(crate) const MIME_PDF: &str = "application/pdf";
+pub(crate) const MIME_ZIP: &str = "application/zip";
+pub(crate) const MIME_GZIP: &str = "application/gzip";
+pub(crate) const MIME_OCTET_STREAM: &str = "application/octet-stream";
+pub(crate) const ERR_MISSING_BOUNDARY: &str = "missing multipart boundary parameter";
+pub(crate) const ERR_MALFORMED_BODY: &str = "malformed multipart body";
+pub(crate) const ERR_TOTAL_TOO_LARGE: &str = "multipart body exceeds max_total_bytes";
+pub(crate) const ERR_TOO_MANY_PARTS: &str = "multipart upload exceeds max_parts";
+pub(crate) const ERR_TOO_MANY_FILES: &str = "multipart upload exceeds max_files";
+pub(crate) const ERR_FILE_TOO_LARGE: &str = "uploaded file exceeds max_file_bytes";
+pub(crate) const ERR_FIELD_TOO_LARGE: &str = "form field exceeds max_field_bytes";
+pub(crate) const ERR_DISALLOWED_MIME: &str = "uploaded file MIME type is disallowed";
+```
+# Path: hyperlane/plugin/multipart/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct UploadedFile {
+    pub(crate) field_name: String,
+    pub(crate) filename: String,
+    pub(crate) content_type: String,
+    pub(crate) data: Vec<u8>,
+}
+#[derive(Clone, Debug, Default, Eq, Getter, PartialEq)]
+pub struct ParsedMultipart {
+    pub(crate) fields: Vec<(String, String)>,
+    pub(crate) files: Vec<UploadedFile>,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct MultipartConfig {
+    #[get(type(copy))]
+    pub(crate) max_total_bytes: usize,
+    #[get(type(copy))]
+    pub(crate) max_parts: usize,
+    #[get(type(copy))]
+    pub(crate) max_files: usize,
+    #[get(type(copy))]
+    pub(crate) max_file_bytes: usize,
+    #[get(type(copy))]
+    pub(crate) max_field_bytes: usize,
+    pub(crate) allowed_mime_prefixes: Vec<String>,
+    #[get(type(copy))]
+    pub(crate) sniff_mime: bool,
+}
+#[derive(Clone, Debug)]
+pub struct MultipartPlugin {
+    pub(crate) config: MultipartConfig,
+    pub(crate) allowed_mime_lower: Box<[String]>,
+    pub(crate) bad_request_wire: Vec<u8>,
+    pub(crate) too_large_wire: Vec<u8>,
+    pub(crate) disallowed_mime_wire: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-76)]
+pub struct MultipartHook;
+```
+# Path: hyperlane/plugin/multipart/src/fn.rs
+```rust
+use super::*;
+pub fn extract_boundary(content_type: &str) -> Option<&str> {
+    let mut parts = content_type.split(';');
+    let media: &str = parts.next()?.trim();
+    if !media.eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX) {
+        return None;
+    }
+    for param in parts {
+        let p: &str = param.trim();
+        if p.len() > BOUNDARY_PARAM_PREFIX.len()
+            && p.as_bytes()[..BOUNDARY_PARAM_PREFIX.len()]
+                .eq_ignore_ascii_case(BOUNDARY_PARAM_PREFIX.as_bytes())
+        {
+            let raw: &str = p[BOUNDARY_PARAM_PREFIX.len()..].trim();
+            let unquoted: &str = raw
+                .strip_prefix('"')
+                .and_then(|s: &str| s.strip_suffix('"'))
+                .unwrap_or(raw);
+            if !unquoted.is_empty() && unquoted.len() <= 70 {
+                return Some(unquoted);
+            }
+        }
+    }
+    None
+}
+pub fn sanitize_filename(raw: &str) -> String {
+    let leaf: &str = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(FALLBACK_FILENAME)
+        .trim();
+    let mut clean: String = String::with_capacity(leaf.len().min(128));
+    for ch in leaf.chars().take(128) {
+        if ch.is_control() || ch == '/' || ch == '\\' || ch == ':' || ch == '\0' {
+            continue;
+        }
+        clean.push(ch);
+    }
+    let trimmed: &str = clean.trim_matches('.');
+    if trimmed.is_empty() {
+        FALLBACK_FILENAME.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+#[inline]
+pub fn sniff_magic_mime(data: &[u8]) -> Option<&'static str> {
+    if data.len() >= 8 && data[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        return Some(MIME_PNG);
+    }
+    if data.len() >= 3 && data[..3] == [0xff, 0xd8, 0xff] {
+        return Some(MIME_JPEG);
+    }
+    if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        return Some(MIME_GIF);
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some(MIME_WEBP);
+    }
+    if data.len() >= 5 && &data[..5] == b"%PDF-" {
+        return Some(MIME_PDF);
+    }
+    if data.len() >= 4 && data[..4] == [b'P', b'K', 0x03, 0x04] {
+        return Some(MIME_ZIP);
+    }
+    if data.len() >= 2 && data[..2] == [0x1f, 0x8b] {
+        return Some(MIME_GZIP);
+    }
+    None
+}
+#[inline]
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first: u8 = needle[0];
+    let limit: usize = haystack.len() - needle.len();
+    let mut i: usize = 0;
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+pub(crate) fn parse_content_disposition(value: &str) -> (String, Option<String>) {
+    let mut name: String = String::new();
+    let mut filename: Option<String> = None;
+    for part in value.split(';').skip(1) {
+        let p: &str = part.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            let key: &str = k.trim();
+            let raw_val: &str = v
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s: &str| s.strip_suffix('"'))
+                .unwrap_or_else(|| v.trim());
+            if key.eq_ignore_ascii_case("name") {
+                name = raw_val.to_owned();
+            } else if key.eq_ignore_ascii_case("filename") {
+                filename = Some(raw_val.to_owned());
+            }
+        }
+    }
+    (name, filename)
+}
+pub(crate) fn build_error_wire(status: HttpStatus, body: &[u8]) -> Vec<u8> {
+    let mut resp: Response = Response::default();
+    resp.set_status_code(status.code())
+        .set_header(CONTENT_TYPE, DEFAULT_ERROR_CONTENT_TYPE)
+        .set_body(body);
+    resp.build()
+}
+```
+# Path: hyperlane/plugin/multipart/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
+pub(crate) use r#static::*;
+use std::{
+    collections::VecDeque,
+    error::Error,
+    fmt::{self, Display, Formatter},
+    str::from_utf8,
+    sync::OnceLock,
+};
+use {
+    hyperlane::{
+        CONTENT_TYPE, Context, HttpStatus, Request, Response, ResponseError, ServerHook, Status,
+        Stream,
+    },
+    lombok_macros::*,
 };
 ```
 # Path: hyperlane/constant/README.md
@@ -85515,7 +95140,7 @@ impl Hook {
         );
         let key: usize = Arc::as_ptr(&handler) as *const () as usize;
         key_slot.store(key, sync::atomic::Ordering::Relaxed);
-        register_inline_hook(key, inline_init_hook::<R>);
+        register_inline_hook(key, inline_start_hook::<R>);
         handler
     }
 }
@@ -85742,6 +95367,28 @@ impl Context {
             self.get_mut_response().build()
         }
     }
+    #[inline(always)]
+    pub fn build_response_into(&mut self, out: &mut Vec<u8>) {
+        let is_head: bool = self
+            .try_get_original_head()
+            .unwrap_or_else(|| self.get_request().get_method().is_head());
+        if is_head {
+            self.get_mut_response().build_head_into(out);
+        } else {
+            self.get_mut_response().build_into(out);
+        }
+    }
+    #[inline(always)]
+    pub async fn try_send_response(&mut self, stream: &mut Stream) -> Result<(), ResponseError> {
+        let is_head: bool = self
+            .try_get_original_head()
+            .unwrap_or_else(|| self.get_request().get_method().is_head());
+        if is_head {
+            stream.try_send_response_head(self.get_mut_response()).await
+        } else {
+            stream.try_send_response(self.get_mut_response()).await
+        }
+    }
 }
 impl From<usize> for &'static Context {
     #[inline(always)]
@@ -85794,17 +95441,19 @@ impl Lifetime for Context {
     }
 }
 impl Context {
+    #[inline(always)]
     pub(crate) fn reset_request_attributes(&mut self) -> &mut Self {
-        self.get_mut_attributes().clear();
+        let attrs: &mut ThreadSafeAttributeStore = self.get_mut_attributes();
+        if !attrs.is_empty() {
+            return_attr_entries(attrs.drain());
+        }
         self
     }
     #[inline(always)]
     pub(crate) fn clear_route_params(&mut self) -> &mut Self {
         let params: &mut HashMapXxHash3_64<String, String> = self.get_mut_route_params();
         if !params.is_empty() {
-            for pair in params.drain() {
-                return_route_param_entry(pair);
-            }
+            return_route_param_entries(params.drain());
         }
         self
     }
@@ -85849,31 +95498,40 @@ impl Context {
         self
     }
     #[inline(always)]
-    fn is_plain_external_key(key: &str) -> bool {
-        key.len() <= EXTERNAL_ATTR_STACK_LIMIT
-            && key.bytes().all(|byte: u8| {
-                (0x20..0x7f).contains(&byte)
-                    && byte != EXTERNAL_ATTR_QUOTE
-                    && byte != EXTERNAL_ATTR_BACKSLASH
-            })
-    }
-    #[inline(always)]
-    fn format_plain_external_key<'a>(key: &str, buf: &'a mut [MaybeUninit<u8>; 128]) -> &'a str {
-        let prefix_len: usize = EXTERNAL_ATTR_PREFIX.len();
+    fn try_format_plain_external_key<'a>(
+        key: &str,
+        buf: &'a mut [MaybeUninit<u8>; 128],
+    ) -> Option<&'a str> {
         let key_bytes: &[u8] = key.as_bytes();
         let key_len: usize = key_bytes.len();
+        if key_len > EXTERNAL_ATTR_STACK_LIMIT {
+            return None;
+        }
+        let prefix_len: usize = EXTERNAL_ATTR_PREFIX.len();
         let suffix_len: usize = EXTERNAL_ATTR_SUFFIX.len();
         let total: usize = prefix_len + key_len + suffix_len;
         unsafe {
             let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+            let key_dst: *mut u8 = dst.add(prefix_len);
+            let mut idx: usize = 0;
+            while idx < key_len {
+                let byte: u8 = *key_bytes.get_unchecked(idx);
+                if !(0x20..0x7f).contains(&byte)
+                    || byte == EXTERNAL_ATTR_QUOTE
+                    || byte == EXTERNAL_ATTR_BACKSLASH
+                {
+                    return None;
+                }
+                *key_dst.add(idx) = byte;
+                idx += 1;
+            }
             ptr::copy_nonoverlapping(EXTERNAL_ATTR_PREFIX.as_ptr(), dst, prefix_len);
-            ptr::copy_nonoverlapping(key_bytes.as_ptr(), dst.add(prefix_len), key_len);
             ptr::copy_nonoverlapping(
                 EXTERNAL_ATTR_SUFFIX.as_ptr(),
-                dst.add(prefix_len + key_len),
+                key_dst.add(key_len),
                 suffix_len,
             );
-            from_utf8_unchecked(slice::from_raw_parts(dst, total))
+            Some(from_utf8_unchecked(slice::from_raw_parts(dst, total)))
         }
     }
     #[inline(always)]
@@ -85882,6 +95540,24 @@ impl Context {
             InternalAttribute::TaskPanicData => INTERNAL_TASK_PANIC_KEY,
             InternalAttribute::RequestErrorData => INTERNAL_REQUEST_ERROR_KEY,
         }
+    }
+    #[inline(always)]
+    pub fn try_get_attribute_ref<V, K>(&self, key: K) -> Option<&V>
+    where
+        V: AnySendSyncClone,
+        K: AsRef<str>,
+    {
+        let key: &str = key.as_ref();
+        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
+            return self
+                .get_attributes()
+                .get(formatted)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<V>());
+        }
+        self.get_attributes()
+            .get(&Attribute::External(key.to_owned()).to_string())
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<V>())
     }
     #[inline(always)]
     pub fn try_get_attribute<V, K>(&self, key: K) -> Option<V>
@@ -85900,9 +95576,8 @@ impl Context {
                 None => None,
             };
         }
-        if Self::is_plain_external_key(key) {
-            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
-            let formatted: &str = Self::format_plain_external_key(key, &mut stack_buf);
+        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
             return self
                 .get_attributes()
                 .get(formatted)
@@ -85930,14 +95605,15 @@ impl Context {
     {
         let key_str: &str = key.as_ref();
         let boxed: ArcAnySendSync = Arc::new(value);
-        if Self::is_plain_external_key(key_str) {
-            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
-            let formatted: &str = Self::format_plain_external_key(key_str, &mut stack_buf);
+        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        if let Some(formatted) = Self::try_format_plain_external_key(key_str, &mut stack_buf) {
             let attrs: &mut ThreadSafeAttributeStore = self.get_mut_attributes();
             if let Some(existing) = attrs.get_mut(formatted) {
                 *existing = boxed;
             } else {
-                attrs.insert(formatted.to_owned(), boxed);
+                let mut key_buf: String = take_attr_key_buffer();
+                key_buf.push_str(formatted);
+                attrs.insert(key_buf, boxed);
             }
             return self;
         }
@@ -85951,9 +95627,8 @@ impl Context {
         K: AsRef<str>,
     {
         let key_str: &str = key.as_ref();
-        if Self::is_plain_external_key(key_str) {
-            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
-            let formatted: &str = Self::format_plain_external_key(key_str, &mut stack_buf);
+        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        if let Some(formatted) = Self::try_format_plain_external_key(key_str, &mut stack_buf) {
             self.get_mut_attributes().remove(formatted);
             return self;
         }
@@ -86323,12 +95998,14 @@ impl Server {
             match stream.try_fill_http_request(ctx.get_mut_request()).await {
                 Ok(()) => {
                     if !pipeline.run_request(stream, ctx, None).await {
+                        let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
                         return;
                     }
                 }
                 Err(RequestError::ClientClosedConnection(_))
                     if self.get_request_error().is_empty() =>
                 {
+                    let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
                     return;
                 }
                 Err(error) => {
@@ -86339,6 +96016,7 @@ impl Server {
                     ctx.set_original_head(None);
                     let version: Option<HttpVersion> = h1_error_response_version(stream, &error);
                     Box::pin(reply_to_request_error(self, stream, ctx, &error, version)).await;
+                    let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
                     return;
                 }
             }
@@ -86366,6 +96044,7 @@ impl Server {
                 }
             }
         }
+        let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
         return_pooled_context(ctx);
     }
     pub(crate) async fn run_protocol_lifecycle_in_place(
@@ -87377,24 +97056,32 @@ impl RoutePattern {
                 return false;
             }
             if !params.is_empty() {
-                for pair in params.drain() {
-                    return_route_param_entry(pair);
-                }
+                return_route_param_entries(params.drain());
             }
-            for slot in &captured[..captured_len] {
-                let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
-                let (mut key, mut val): (String, String) = take_route_param_entry();
-                key.push_str(param_name);
-                val.push_str(part);
-                params.insert(key, val);
-            }
-            if let Some(extra) = overflow {
-                for (param_name, part) in extra {
-                    let (mut key, mut val): (String, String) = take_route_param_entry();
-                    key.push_str(param_name);
-                    val.push_str(part);
-                    params.insert(key, val);
-                }
+            if captured_len > 0 || overflow.is_some() {
+                ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
+                    let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
+                    for slot in &captured[..captured_len] {
+                        let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                        let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
+                        key.clear();
+                        val.clear();
+                        key.push_str(param_name);
+                        val.push_str(part);
+                        params.insert(key, val);
+                    }
+                    if let Some(extra) = overflow {
+                        for (param_name, part) in extra {
+                            let (mut key, mut val): (String, String) =
+                                pool.pop().unwrap_or_default();
+                            key.clear();
+                            val.clear();
+                            key.push_str(param_name);
+                            val.push_str(part);
+                            params.insert(key, val);
+                        }
+                    }
+                });
             }
             return true;
         }
@@ -90121,7 +99808,9 @@ pub(crate) async fn try_serve_uring_tcp(
 ```rust
 use super::*;
 pub(crate) type InlinePollFn = unsafe fn(*mut u8, &mut task::Context<'_>) -> Poll<Status>;
-pub(crate) type InlineInitFn = fn(usize, usize, *mut u8, usize) -> InlinePollState;
+pub(crate) type InlineStartFn =
+    fn(usize, usize, *mut u8, usize, &mut task::Context<'_>) -> InlineStartOutcome;
+pub(crate) type SmallStaticRoutes = Vec<(String, CompiledHook)>;
 pub(crate) type CompiledPatternBuckets = Vec<Vec<(RoutePattern, CompiledHook)>>;
 pub(crate) type CompiledTailRegexRoutes = Vec<(usize, RoutePattern, CompiledHook)>;
 ```
@@ -90135,14 +99824,23 @@ impl Drop for InlineHookGuard {
         unregister_inline_hook(value);
     }
 }
+impl<F> Drop for InlineDropGuard<F> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { ptr } = self;
+        unsafe {
+            ptr::drop_in_place(*ptr);
+        }
+    }
+}
 unsafe impl Send for InlineHookCall<'_> {}
 impl<'a> InlineHookCall<'a> {
     #[inline(always)]
-    pub(crate) fn new(stream: &'a mut Stream, ctx: &'a mut Context, init: InlineInitFn) -> Self {
+    pub(crate) fn new(stream: &'a mut Stream, ctx: &'a mut Context, start: InlineStartFn) -> Self {
         Self {
             stream,
             ctx,
-            init,
+            start,
             state: InlinePollState::Uninit,
             storage: MaybeUninit::uninit(),
             _pinned: PhantomPinned,
@@ -90150,8 +99848,12 @@ impl<'a> InlineHookCall<'a> {
     }
 }
 impl Drop for InlineHookCall<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
         let Self { state, storage, .. } = self;
+        if matches!(state, InlinePollState::Uninit | InlinePollState::Done) {
+            return;
+        }
         let previous: InlinePollState = mem::replace(state, InlinePollState::Done);
         if let InlinePollState::Inline { drop_fn, .. } = previous {
             let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
@@ -90168,19 +99870,29 @@ impl Future for InlineHookCall<'_> {
         let Self {
             stream,
             ctx,
-            init,
+            start,
             state,
             storage,
             ..
         } = unsafe { self.get_unchecked_mut() };
-        if matches!(state, InlinePollState::Uninit) {
-            let stream_addr: usize = (&mut **stream).into();
-            let ctx_addr: usize = (&mut **ctx).into();
-            let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-            let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
-            *state = (*init)(stream_addr, ctx_addr, slot, slot_len);
-        }
         match state {
+            InlinePollState::Uninit => {
+                let stream_addr: usize = (&mut **stream).into();
+                let ctx_addr: usize = (&mut **ctx).into();
+                let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+                let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
+                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                    InlineStartOutcome::Ready(status) => Poll::Ready(status),
+                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                        Poll::Pending
+                    }
+                    InlineStartOutcome::PendingBoxed(future) => {
+                        *state = InlinePollState::Boxed(future);
+                        Poll::Pending
+                    }
+                }
+            }
             InlinePollState::Inline { poll_fn, drop_fn } => {
                 let poll_entry: InlinePollFn = *poll_fn;
                 let drop_entry: unsafe fn(*mut u8) = *drop_fn;
@@ -90203,15 +99915,138 @@ impl Future for InlineHookCall<'_> {
                 }
                 Poll::Pending => Poll::Pending,
             },
-            InlinePollState::Uninit | InlinePollState::Done => Poll::Ready(Status::default()),
+            InlinePollState::Done => Poll::Ready(Status::default()),
         }
+    }
+}
+unsafe impl Send for InlineHookChain<'_> {}
+impl<'a> InlineHookChain<'a> {
+    #[inline(always)]
+    pub(crate) fn new(
+        stream: &'a mut Stream,
+        ctx: &'a mut Context,
+        hooks: &'a [CompiledHook],
+    ) -> Self {
+        Self {
+            stream,
+            ctx,
+            hooks,
+            index: 0,
+            state: InlinePollState::Uninit,
+            storage: MaybeUninit::uninit(),
+            _pinned: PhantomPinned,
+        }
+    }
+}
+impl Drop for InlineHookChain<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { state, storage, .. } = self;
+        if matches!(state, InlinePollState::Uninit | InlinePollState::Done) {
+            return;
+        }
+        let previous: InlinePollState = mem::replace(state, InlinePollState::Done);
+        if let InlinePollState::Inline { drop_fn, .. } = previous {
+            let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+            unsafe {
+                drop_fn(ptr);
+            }
+        }
+    }
+}
+impl Future for InlineHookChain<'_> {
+    type Output = Status;
+    #[inline(always)]
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        let Self {
+            stream,
+            ctx,
+            hooks,
+            index,
+            state,
+            storage,
+            ..
+        } = unsafe { self.get_unchecked_mut() };
+        match state {
+            InlinePollState::Inline { poll_fn, drop_fn } => {
+                let poll_entry: InlinePollFn = *poll_fn;
+                let drop_entry: unsafe fn(*mut u8) = *drop_fn;
+                let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+                match unsafe { poll_entry(ptr, cx) } {
+                    Poll::Ready(status) => {
+                        *state = InlinePollState::Uninit;
+                        unsafe {
+                            drop_entry(ptr);
+                        }
+                        if status.is_reject() {
+                            return Poll::Ready(status);
+                        }
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
+                Poll::Ready(status) => {
+                    *state = InlinePollState::Uninit;
+                    if status.is_reject() {
+                        return Poll::Ready(status);
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            },
+            InlinePollState::Uninit => {}
+            InlinePollState::Done => return Poll::Ready(Status::Continue),
+        }
+        let stream_addr: usize = (&mut **stream).into();
+        let ctx_addr: usize = (&mut **ctx).into();
+        let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+        let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
+        let total: usize = hooks.len();
+        while *index < total {
+            let hook: &CompiledHook = &hooks[*index];
+            *index += 1;
+            match hook {
+                CompiledHook::Inline(start) => {
+                    match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                        InlineStartOutcome::Ready(status) => {
+                            if status.is_reject() {
+                                return Poll::Ready(status);
+                            }
+                        }
+                        InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                            *state = InlinePollState::Inline { poll_fn, drop_fn };
+                            return Poll::Pending;
+                        }
+                        InlineStartOutcome::PendingBoxed(future) => {
+                            *state = InlinePollState::Boxed(future);
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                CompiledHook::Dynamic(handler) => {
+                    let mut future: FutureBox<Status> = handler(stream, ctx);
+                    match future.as_mut().poll(cx) {
+                        Poll::Ready(status) => {
+                            if status.is_reject() {
+                                return Poll::Ready(status);
+                            }
+                        }
+                        Poll::Pending => {
+                            *state = InlinePollState::Boxed(future);
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            }
+        }
+        Poll::Ready(Status::Continue)
     }
 }
 impl CompiledHook {
     #[inline(always)]
     pub(crate) async fn call(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
         match self {
-            Self::Inline(init) => InlineHookCall::new(stream, ctx, *init).await,
+            Self::Inline(start) => InlineHookCall::new(stream, ctx, *start).await,
             Self::Dynamic(handler) => handler(stream, ctx).await,
         }
     }
@@ -90219,6 +100054,13 @@ impl CompiledHook {
 impl CompiledPipeline {
     pub(crate) fn from_server(server: &Server) -> Self {
         let matcher: &RouteMatcher = server.get_route_matcher();
+        let static_count: usize = matcher.get_static_route().len();
+        let mut small_static_routes: SmallStaticRoutes = if static_count <= SMALL_STATIC_ROUTE_LIMIT
+        {
+            Vec::with_capacity(static_count)
+        } else {
+            Vec::new()
+        };
         let mut static_routes: HashMapXxHash3_64<String, CompiledHook> = hash_map_xx_hash3_64();
         let mut min_static_len: usize = usize::MAX;
         let mut max_static_len: usize = 0;
@@ -90230,7 +100072,12 @@ impl CompiledPipeline {
             if len > max_static_len {
                 max_static_len = len;
             }
-            static_routes.insert(path.clone(), lookup_inline_hook(handler));
+            let compiled: CompiledHook = lookup_inline_hook(handler);
+            if static_count <= SMALL_STATIC_ROUTE_LIMIT {
+                small_static_routes.push((path.clone(), compiled));
+            } else {
+                static_routes.insert(path.clone(), compiled);
+            }
         }
         let max_dyn_seg: usize = matcher
             .get_dynamic_route()
@@ -90283,6 +100130,7 @@ impl CompiledPipeline {
             .map(lookup_inline_hook)
             .collect();
         Self {
+            small_static_routes,
             static_routes,
             min_static_len,
             max_static_len,
@@ -90302,6 +100150,7 @@ impl CompiledPipeline {
         path: &str,
     ) -> Option<&CompiledHook> {
         let Self {
+            small_static_routes,
             static_routes,
             min_static_len,
             max_static_len,
@@ -90313,11 +100162,17 @@ impl CompiledPipeline {
             ..
         } = self;
         let path_len: usize = path.len();
-        if path_len >= *min_static_len
-            && path_len <= *max_static_len
-            && let Some(hook) = static_routes.get(path)
-        {
-            return Some(hook);
+        if path_len >= *min_static_len && path_len <= *max_static_len {
+            if !small_static_routes.is_empty() {
+                let path_bytes: &[u8] = path.as_bytes();
+                for (route_path, hook) in small_static_routes.iter() {
+                    if route_path.as_bytes() == path_bytes {
+                        return Some(hook);
+                    }
+                }
+            } else if let Some(hook) = static_routes.get(path) {
+                return Some(hook);
+            }
         }
         if !*has_dynamic && !*has_regex {
             return None;
@@ -90409,9 +100264,13 @@ impl CompiledPipeline {
             ..
         } = self;
         let keep_alive: bool = ctx.get_request().is_enable_keep_alive();
-        let version: HttpVersion = ctx.get_request().get_version().clone();
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
-        ctx.get_mut_response().reset().set_version(version);
+        if ctx.get_request().get_version().is_http1_1() {
+            ctx.get_mut_response().reset();
+        } else {
+            let version: HttpVersion = ctx.get_request().get_version().clone();
+            ctx.get_mut_response().reset().set_version(version);
+        }
         ctx.clear_route_params();
         ctx.reset_request_attributes();
         match target {
@@ -90419,43 +100278,10 @@ impl CompiledPipeline {
                 ctx.set_request_target(target);
             }
             None => {
-                let line: &str = stream.get_line_buffer();
-                let bytes: &[u8] = line.as_bytes();
-                let parsed_target: Option<&str> = if !bytes.is_empty() && bytes[0] > SPACE_U8 {
-                    let first_space: Option<usize> = if bytes.len() > 4
-                        && bytes[1] > SPACE_U8
-                        && bytes[2] > SPACE_U8
-                        && bytes[3] == SPACE_U8
-                    {
-                        Some(3)
-                    } else if bytes.len() > 5
-                        && bytes[1] > SPACE_U8
-                        && bytes[2] > SPACE_U8
-                        && bytes[3] > SPACE_U8
-                        && bytes[4] == SPACE_U8
-                    {
-                        Some(4)
-                    } else {
-                        bytes.iter().position(|byte: &u8| *byte <= SPACE_U8)
-                    };
-                    match first_space {
-                        Some(first_space) if bytes[first_space] == SPACE_U8 => {
-                            let start: usize = first_space + 1;
-                            if start < bytes.len() && bytes[start] > SPACE_U8 {
-                                let rest: &[u8] = &bytes[start..];
-                                match rest.iter().position(|byte: &u8| *byte <= SPACE_U8) {
-                                    Some(rel_end) => Some(&line[start..start + rel_end]),
-                                    None => Some(&line[start..]),
-                                }
-                            } else {
-                                line.split_ascii_whitespace().nth(1)
-                            }
-                        }
-                        _ => line.split_ascii_whitespace().nth(1),
-                    }
-                } else {
+                let parsed_target: Option<&str> = stream.get_request_target_slice().or_else(|| {
+                    let line: &str = stream.get_line_buffer();
                     line.split_ascii_whitespace().nth(1)
-                };
+                });
                 if let Some(target) = parsed_target {
                     ctx.set_request_target(target);
                 } else {
@@ -90464,10 +100290,12 @@ impl CompiledPipeline {
             }
         }
         stream.set_closed(false);
-        for hook in request_middleware.iter() {
-            if hook.call(stream, ctx).await.is_reject() {
-                return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
-            }
+        if !request_middleware.is_empty()
+            && InlineHookChain::new(stream, ctx, request_middleware)
+                .await
+                .is_reject()
+        {
+            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
         }
         let matched_hook: Option<&CompiledHook> = {
             let path: &str = ctx.request.get_path().as_str();
@@ -90478,10 +100306,12 @@ impl CompiledPipeline {
         {
             return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
         }
-        for hook in response_middleware.iter() {
-            if hook.call(stream, ctx).await.is_reject() {
-                return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
-            }
+        if !response_middleware.is_empty()
+            && InlineHookChain::new(stream, ctx, response_middleware)
+                .await
+                .is_reject()
+        {
+            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
         }
         stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive))
     }
@@ -90499,21 +100329,30 @@ pub(crate) enum InlinePollState {
     Boxed(FutureBox<Status>),
     Done,
 }
+pub(crate) enum InlineStartOutcome {
+    Ready(Status),
+    PendingInline {
+        poll_fn: InlinePollFn,
+        drop_fn: unsafe fn(*mut u8),
+    },
+    PendingBoxed(FutureBox<Status>),
+}
 #[derive(Clone)]
 pub(crate) enum CompiledHook {
-    Inline(InlineInitFn),
+    Inline(InlineStartFn),
     Dynamic(ServerHookHandler),
 }
 ```
 # Path: hyperlane/core/src/protocol/inline/static.rs
 ```rust
 use super::*;
-pub(crate) static INLINE_HOOK_REGISTRY: OnceLock<sync::RwLock<HashMap<usize, InlineInitFn>>> =
+pub(crate) static INLINE_HOOK_REGISTRY: OnceLock<sync::RwLock<HashMap<usize, InlineStartFn>>> =
     OnceLock::new();
 ```
 # Path: hyperlane/core/src/protocol/inline/const.rs
 ```rust
-pub(crate) const INLINE_FUTURE_WORDS: usize = 32;
+pub(crate) const INLINE_FUTURE_WORDS: usize = 96;
+pub(crate) const SMALL_STATIC_ROUTE_LIMIT: usize = 8;
 ```
 # Path: hyperlane/core/src/protocol/inline/mod.rs
 ```rust
@@ -90533,16 +100372,29 @@ use super::*;
 pub(crate) struct InlineHookGuard {
     pub(crate) key: Arc<AtomicUsize>,
 }
+pub(crate) struct InlineDropGuard<F> {
+    pub(crate) ptr: *mut F,
+}
 pub(crate) struct InlineHookCall<'a> {
     pub(super) stream: &'a mut Stream,
     pub(super) ctx: &'a mut Context,
-    pub(super) init: InlineInitFn,
+    pub(super) start: InlineStartFn,
+    pub(super) state: InlinePollState,
+    pub(super) storage: MaybeUninit<[usize; INLINE_FUTURE_WORDS]>,
+    pub(super) _pinned: PhantomPinned,
+}
+pub(crate) struct InlineHookChain<'a> {
+    pub(super) stream: &'a mut Stream,
+    pub(super) ctx: &'a mut Context,
+    pub(super) hooks: &'a [CompiledHook],
+    pub(super) index: usize,
     pub(super) state: InlinePollState,
     pub(super) storage: MaybeUninit<[usize; INLINE_FUTURE_WORDS]>,
     pub(super) _pinned: PhantomPinned,
 }
 #[derive(Clone)]
 pub(crate) struct CompiledPipeline {
+    pub(super) small_static_routes: SmallStaticRoutes,
     pub(super) static_routes: HashMapXxHash3_64<String, CompiledHook>,
     pub(super) min_static_len: usize,
     pub(super) max_static_len: usize,
@@ -90558,12 +100410,12 @@ pub(crate) struct CompiledPipeline {
 # Path: hyperlane/core/src/protocol/inline/fn.rs
 ```rust
 use super::*;
-fn registry() -> &'static sync::RwLock<HashMap<usize, InlineInitFn>> {
+fn registry() -> &'static sync::RwLock<HashMap<usize, InlineStartFn>> {
     INLINE_HOOK_REGISTRY.get_or_init(|| sync::RwLock::new(HashMap::new()))
 }
-pub(crate) fn register_inline_hook(key: usize, init: InlineInitFn) {
+pub(crate) fn register_inline_hook(key: usize, start: InlineStartFn) {
     if let Ok(mut map) = registry().write() {
-        map.insert(key, init);
+        map.insert(key, start);
     }
 }
 pub(crate) fn unregister_inline_hook(key: usize) {
@@ -90607,35 +100459,58 @@ where
     }
 }
 #[inline(always)]
-fn place_inline_future<F>(future: F, slot: *mut u8, slot_len: usize) -> InlinePollState
+fn start_inline_future<F>(
+    future: F,
+    slot: *mut u8,
+    slot_len: usize,
+    cx: &mut task::Context<'_>,
+) -> InlineStartOutcome
 where
     F: Future<Output = Status> + Send + 'static,
 {
     if mem::size_of::<F>() <= slot_len && mem::align_of::<F>() <= mem::align_of::<usize>() {
+        let dst: *mut F = slot.cast::<F>();
         unsafe {
-            ptr::write(slot.cast::<F>(), future);
+            ptr::write(dst, future);
         }
-        InlinePollState::Inline {
-            poll_fn: poll_inline_future::<F>,
-            drop_fn: drop_inline_future::<F>,
+        let guard: InlineDropGuard<F> = InlineDropGuard { ptr: dst };
+        let pinned: Pin<&mut F> = unsafe { Pin::new_unchecked(&mut *dst) };
+        match pinned.poll(cx) {
+            Poll::Ready(status) => {
+                drop(guard);
+                InlineStartOutcome::Ready(status)
+            }
+            Poll::Pending => {
+                mem::forget(guard);
+                InlineStartOutcome::PendingInline {
+                    poll_fn: poll_inline_future::<F>,
+                    drop_fn: drop_inline_future::<F>,
+                }
+            }
         }
     } else {
-        InlinePollState::Boxed(Box::pin(future))
+        let mut boxed: FutureBox<Status> = Box::pin(future);
+        match boxed.as_mut().poll(cx) {
+            Poll::Ready(status) => InlineStartOutcome::Ready(status),
+            Poll::Pending => InlineStartOutcome::PendingBoxed(boxed),
+        }
     }
 }
-pub(crate) fn inline_init_hook<R>(
+pub(crate) fn inline_start_hook<R>(
     stream_addr: usize,
     ctx_addr: usize,
     slot: *mut u8,
     slot_len: usize,
-) -> InlinePollState
+    cx: &mut task::Context<'_>,
+) -> InlineStartOutcome
 where
     R: ServerHook,
 {
-    place_inline_future(
+    start_inline_future(
         execute_server_hook::<R>(stream_addr, ctx_addr),
         slot,
         slot_len,
+        cx,
     )
 }
 ```
@@ -90786,9 +100661,11 @@ pub(crate) fn try_parse_fast_200_wire(
     let (prefix_len, rest): (usize, &[u8]) =
         if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H2_200_PREFIX) {
             (FAST_PROTOCOL_H2_200_PREFIX.len(), after)
-        } else {
-            let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX)?;
+        } else if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX) {
             (FAST_PROTOCOL_H11_200_PREFIX.len(), after)
+        } else {
+            let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H2_GRPC_PREFIX)?;
+            return try_parse_fast_grpc_wire(after, is_head);
         };
     let max_digits: usize = rest.len().min(20);
     let mut digits_len: usize = 0;
@@ -90822,6 +100699,54 @@ pub(crate) fn try_parse_fast_200_wire(
         HeaderName::from_static(CONTENT_TYPE),
         HeaderValue::from_static(STATIC_CT_HTML_UTF8),
     );
+    Some((
+        ParsedProtocolHead {
+            response,
+            announced_len: Some(length),
+            suppress_body: is_head,
+        },
+        body_start,
+    ))
+}
+#[inline]
+fn try_parse_fast_grpc_wire(after: &[u8], is_head: bool) -> Option<(ParsedProtocolHead, usize)> {
+    let max_digits: usize = after.len().min(20);
+    let mut digits_len: usize = 0;
+    let mut length: usize = 0;
+    while digits_len < max_digits {
+        let byte: u8 = after[digits_len];
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        length = length
+            .checked_mul(10)?
+            .checked_add((byte - ZERO_STR_U8) as usize)?;
+        digits_len += 1;
+    }
+    if digits_len == 0 || !after[digits_len..].starts_with(FAST_PROTOCOL_GRPC_SUFFIX) {
+        return None;
+    }
+    let digits: &[u8] = &after[..digits_len];
+    let body_start: usize =
+        FAST_PROTOCOL_H2_GRPC_PREFIX.len() + digits_len + FAST_PROTOCOL_GRPC_SUFFIX.len();
+    let mut response: http::Response<()> = http::Response::new(());
+    *response.status_mut() = StatusCode::OK;
+    let headers: &mut HeaderMap = response.headers_mut();
+    headers.reserve(3);
+    headers.append(
+        HeaderName::from_static(CONTENT_TYPE),
+        HeaderValue::from_static(STATIC_CT_GRPC),
+    );
+    headers.append(
+        HeaderName::from_static(STATIC_GRPC_STATUS_HEADER),
+        HeaderValue::from_static(STATIC_GRPC_STATUS_OK),
+    );
+    let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
+        HeaderValue::from_static(static_len)
+    } else {
+        HeaderValue::from_bytes(digits).ok()?
+    };
+    headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_value);
     Some((
         ParsedProtocolHead {
             response,
@@ -90898,6 +100823,7 @@ pub(crate) fn parse_protocol_response_head(
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = status;
     let headers: &mut HeaderMap = response.headers_mut();
+    headers.reserve(4);
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
     let hide_length: bool = hides_entity_length(status_code, is_head);
     let mut announced_len: Option<usize> = None;
@@ -90941,6 +100867,7 @@ pub(crate) fn parse_protocol_response_head(
                 STATIC_CT_PLAIN => HeaderValue::from_static(STATIC_CT_PLAIN),
                 STATIC_CT_PLAIN_UTF8 => HeaderValue::from_static(STATIC_CT_PLAIN_UTF8),
                 STATIC_CT_JSON => HeaderValue::from_static(STATIC_CT_JSON),
+                STATIC_CT_GRPC => HeaderValue::from_static(STATIC_CT_GRPC),
                 _ => match HeaderValue::from_bytes(trimmed_value.as_bytes()) {
                     Ok(v) => v,
                     Err(_) => {
@@ -91765,6 +101692,7 @@ impl H3StreamGuard {
                 if let Ok(mut guard) = state.lock() {
                     guard.reinit(send_stream, peers, is_head);
                 }
+                stream.clear_cached_addrs();
                 stream.set_closed(false);
                 (stream, state)
             }
@@ -94496,7 +104424,9 @@ pub(crate) fn prepare_h2_request(
     let mut header_count: usize = 0;
     let mut header_error: Option<RequestError> = None;
     let target_headers: &mut RequestHeaders = request.get_mut_headers();
-    let forbidden_res: Result<(), RequestError> =
+    let forbidden_res: Result<(), RequestError> = if parts.headers.is_empty() {
+        Ok(())
+    } else {
         PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
             let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
             for (name, value) in parts.headers.iter() {
@@ -94597,7 +104527,8 @@ pub(crate) fn prepare_h2_request(
                 insert_pooled_map_entry(target_headers, &mut pool_guard, key, val_str);
             }
             Ok(())
-        });
+        })
+    };
     forbidden_res?;
     if let Some(error) = cl_error {
         return Err(error);
@@ -95342,6 +105273,7 @@ impl H2StreamGuard {
                 if let Ok(mut guard) = state.lock() {
                     guard.reinit(send_response, peers, is_head);
                 }
+                stream.clear_cached_addrs();
                 stream.set_closed(false);
                 (stream, state)
             }
@@ -96058,6 +105990,7 @@ thread_local! {
     pub(crate) static TARGET_BUFFER_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     pub(crate) static ROUTE_PARAM_POOL: RefCell<Vec<(String, String)>> =
         const { RefCell::new(Vec::new()) };
+    pub(crate) static ATTR_KEY_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 ```
 # Path: hyperlane/core/src/protocol/pump/const.rs
@@ -96198,6 +106131,53 @@ pub(crate) fn return_route_param_entry(mut pair: (String, String)) {
         let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
         if pool.len() < MAX_POOLED_PROTOCOL_HEADERS {
             pool.push(pair);
+        }
+    });
+}
+#[inline(always)]
+pub(crate) fn return_route_param_entries<I>(entries: I)
+where
+    I: Iterator<Item = (String, String)>,
+{
+    ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
+        let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
+        for (mut key, mut val) in entries {
+            if pool.len() >= MAX_POOLED_PROTOCOL_HEADERS {
+                break;
+            }
+            if key.capacity() <= MAX_POOLED_STRING_CAPACITY
+                && val.capacity() <= MAX_POOLED_STRING_CAPACITY
+            {
+                key.clear();
+                val.clear();
+                pool.push((key, val));
+            }
+        }
+    });
+}
+#[inline(always)]
+pub(crate) fn take_attr_key_buffer() -> String {
+    ATTR_KEY_POOL.with(|pool: &RefCell<Vec<String>>| {
+        let mut key: String = pool.borrow_mut().pop().unwrap_or_default();
+        key.clear();
+        key
+    })
+}
+#[inline(always)]
+pub(crate) fn return_attr_entries<I>(entries: I)
+where
+    I: Iterator<Item = (String, ArcAnySendSync)>,
+{
+    ATTR_KEY_POOL.with(|pool: &RefCell<Vec<String>>| {
+        let mut pool: RefMut<'_, Vec<String>> = pool.borrow_mut();
+        for (mut key, _val) in entries {
+            if pool.len() < MAX_POOLED_PROTOCOL_HEADERS
+                && key.capacity() > 0
+                && key.capacity() <= MAX_POOLED_STRING_CAPACITY
+            {
+                key.clear();
+                pool.push(key);
+            }
         }
     });
 }
