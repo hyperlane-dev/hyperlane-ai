@@ -1,17 +1,30 @@
-<!--2026-12-03 06:38:55-->
-# Path: hyperlane/CLAUDE.md
-# CLAUDE.md
-See [README.md](README.md) for workspace overview, crate architecture, quick start, and local verification commands.
-For workspace standards, `ServerHook` and HTTP wire invariants, plugin patterns, `http-request` client usage, and performance benchmarking guides, read [.agents/skills/hyperlane/SKILL.md](.agents/skills/hyperlane/SKILL.md).
+<!--2026-12-04 07:38:28-->
+# Path: hyperlane/AGENTS.md
+# AGENTS.md — Hyperlane Architecture & Standards
+Mandatory architectural, engineering, formatting, verification, and documentation governance rules for all contributors and AI coding agents working in `hyperlane`.
+## 2. Core Engineering Standards
+### 2.1 Protocol, API & Plugin Architecture Standards
+- **Strict Acyclic Layering**: Preserve one-way workspace dependency flow from leaf constants and codecs through wire types to server core, client, facade, and independent plugins.
+- **Encapsulation & Visibility**: Keep internal transport, listener, TLS, and protocol modules crate-private, and keep fields on public structs crate-private behind generated accessors.
+- **Wire & Lifecycle Contracts**: Keep route and middleware registration synchronous, propagate server bind failures, maintain strict RFC wire and decompression safety bounds, and send response bytes before rejecting downstream pipelines.
+- **Opt-In Plugin Transparency**: Every plugin MUST remain inactive and transparent when unconfigured, avoid hook-priority collisions, and be registered in `Cargo.toml` and release CI workflows when publishable.
+- **Hygienic Macro Codegen**: Procedural macro expansions MUST use fully qualified crate paths, emit zero `use` statements, and stay free of redundant generated documentation bloat.
+### 2.2 Quality, Tooling & Hygiene Standards
+- **Rust Engineering Standards**: Follow `~/.agents/skills/rust-standards` without exception.
+- **Idempotent Unified Formatting**: Keep workspace formatting layered on `crate-cli` via `hyperlane fmt`, `crate fmt`, and `cargo fmt` with double-run idempotency across Rust and repository text formats.
+- **Pure English & Git Hygiene**: Keep all code, comments, documentation, commits, and PR text pure English per `~/.agents/skills/git-standards`, and never bypass repository git hooks.
+- **Clean Artifacts & Test Hygiene**: Exercise real wire bytes for protocol changes, reclaim all spawned listeners and child processes on exit, and never commit build, certificate, or benchmark outputs.
 # Path: hyperlane/README.md
 <div align="center">
 # Hyperlane
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
-[![Crates.io](https://flat.badgen.net/crates/v/hyperlane)][crate]
-[API Docs][api] · [Quick Start](#quick-start) · [Workspace Architecture](#workspace-architecture) · [Plugin Ecosystem](#opt-in-plugin-ecosystem) · [Benchmarks](#benchmarks)
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 40 Opt-In Zero-Overhead Plugins · Cross-Platform_
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
+[![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
+[API Docs][api] · [Quick Start](#quick-start) · [Workspace Architecture](#workspace-architecture) · [Plugin Ecosystem](./plugin/README.md) · [Benchmarks](#benchmarks)
 </div>
 ## Quick Start
-Create a binary crate targeting Rust edition 2024 and add `hyperlane`:
+Create a Rust edition 2024 binary crate and add `hyperlane`:
 ```sh
 cargo new hello-hyperlane
 cd hello-hyperlane
@@ -50,72 +63,15 @@ Run `cargo run` and query the endpoint:
 ```sh
 curl -fsS http://127.0.0.1:3000/
 ```
-`#[hyperlane::send]` serializes and flushes the response built by the hook; `Status::Reject` stops the remaining pipeline so downstream hooks do not send a second response.
-## Workspace Architecture
-All 49 crates share a unified version in root `Cargo.toml` (Rust edition `2024`):
-### Core, Wire & Tooling Crates (9)
-| Crate                                              | Path           | Responsibility                                                                                                             |
-| :------------------------------------------------- | :------------- | :------------------------------------------------------------------------------------------------------------------------- |
-| [`hyperlane`][api]                                 | `.` (`src/`)   | Facade crate re-exporting `hyperlane-core` and `hyperlane-macros`                                                          |
-| [`hyperlane-core`](./core/README.md)               | `core/`        | Multi-protocol async server (`HTTP/1.x`, `HTTP/2`, `HTTP/3`), router, `Context`, `ServerHook`, Linux `io_uring`            |
-| [`hyperlane-macros`](./macros/README.md)           | `macros/`      | Procedural attribute macros (`#[route]`, `#[hyperlane]`, `#[send]`, `#[host]`, `#[referer]`, etc.)                         |
-| [`http-type`](./type/README.md)                    | `type/`        | RFC 9110/9112 wire parsers/builders, `Request`, `Response`, `Stream`, `Cookie`, `MultipartFormData`, `WebSocket`, `Status` |
-| [`http-constant`](./constant/README.md)            | `constant/`    | Canonical HTTP header, method, status, and symbol constants                                                                |
-| [`http-compress`](./compress/README.md)            | `compress/`    | Bounded gzip, deflate, and brotli codecs (`MAX_DECOMPRESSED_BYTES = 64 MiB`) and `Accept-Encoding` negotiation             |
-| [`http-request`](./request/README.md)              | `request/`     | Sync & async HTTP/1.1 + HTTP/2 client with pooling, TLS resumption, retries, multipart, and HTTP/SOCKS5 proxies            |
-| [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt` layered on `crate-cli`, `watch`, `new`, `template`)                                         |
-| [`hyperlane-performance`](./performance/README.md) | `performance/` | Official CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                              |
-### Opt-In Plugin Ecosystem (40)
-Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see [`plugin/README.md`](./plugin/README.md)):
-| Plugin Crate                                                             | Path                      | Responsibility                                                                                                   |
-| :----------------------------------------------------------------------- | :------------------------ | :--------------------------------------------------------------------------------------------------------------- |
-| [`hyperlane-plugin-audit`](./plugin/audit/README.md)                     | `plugin/audit/`           | Tamper-evident SHA-256 hash-chained audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction    |
-| [`hyperlane-plugin-auth`](./plugin/auth/README.md)                       | `plugin/auth/`            | HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, `AuthHook`                                |
-| [`hyperlane-plugin-body-limit`](./plugin/body_limit/README.md)           | `plugin/body_limit/`      | Granular global, segment-bounded prefix, and MIME request payload size limits with prebuilt `413` responses      |
-| [`hyperlane-plugin-cache`](./plugin/cache/README.md)                     | `plugin/cache/`           | 64-way sharded bounded cache, single-flight coalescing, `CacheRequestHook`/`CacheResponseHook`                   |
-| [`hyperlane-plugin-canary`](./plugin/canary/README.md)                   | `plugin/canary/`          | Feature flags, A/B testing & deterministic `XxHash3_64` basis-point sticky rollouts, `X-Variant` + `Vary`        |
-| [`hyperlane-plugin-circuit-breaker`](./plugin/circuit_breaker/README.md) | `plugin/circuit_breaker/` | Route/prefix-scoped lock-free atomic sliding-window 5xx circuit breaker with half-open probe gating & `503`      |
-| [`hyperlane-plugin-compression`](./plugin/compression/README.md)         | `plugin/compression/`     | Full-duplex bounded request decompression (`br`/`gzip`/`deflate`) and `Accept-Encoding` response negotiation     |
-| [`hyperlane-plugin-concurrency`](./plugin/concurrency/README.md)         | `plugin/concurrency/`     | Lock-free atomic global & per-prefix in-flight concurrency limiter, RAII `Context` permits, load shedding `503`  |
-| [`hyperlane-plugin-cors`](./plugin/cors/README.md)                       | `plugin/cors/`            | Precompiled zero-alloc CORS headers, origin policies, preflight `OPTIONS`, `Vary` merging                        |
-| [`hyperlane-plugin-env`](./plugin/env/README.md)                         | `plugin/env/`             | Zero-dep `.env` parser, layered typed config loader, redacting `SecretValue` & `HYPERLANE_*` `ServerConfig`      |
-| [`hyperlane-plugin-etag`](./plugin/etag/README.md)                       | `plugin/etag/`            | Automatic strong/weak `XxHash3_64` ETag, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) concurrency     |
-| [`hyperlane-plugin-gateway`](./plugin/gateway/README.md)                 | `plugin/gateway/`         | Reverse proxy & API gateway over pooled `http-request` with balancing, circuit breaker, GCRA limiter             |
-| [`hyperlane-plugin-graphql`](./plugin/graphql/README.md)                 | `plugin/graphql/`         | Zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` resolver registry |
-| [`hyperlane-plugin-grpc`](./plugin/grpc/README.md)                       | `plugin/grpc/`            | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`                      |
-| [`hyperlane-plugin-health`](./plugin/health/README.md)                   | `plugin/health/`          | `/healthz`, `/livez`, `/readyz` concurrent async probes, snapshot TTL cache, lock-free drain flag                |
-| [`hyperlane-plugin-idempotency`](./plugin/idempotency/README.md)         | `plugin/idempotency/`     | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint, 64-shard replay store & in-flight lock      |
-| [`hyperlane-plugin-ip-filter`](./plugin/ip_filter/README.md)             | `plugin/ip_filter/`       | Trusted-proxy right-to-left real IP extraction, `/8` radix IPv4/IPv6 CIDR allow/denylist & prebuilt `403`        |
-| [`hyperlane-plugin-logger`](./plugin/logger/README.md)                   | `plugin/logger/`          | Non-blocking buffered console/file logger with Plain/JSON formats and CRLF/ANSI sanitization                     |
-| [`hyperlane-plugin-maintenance`](./plugin/maintenance/README.md)         | `plugin/maintenance/`     | Lock-free atomic live `Active`/`ReadOnly`/`Maintenance` gate, path/token bypasses, prebuilt `503` wire responses |
-| [`hyperlane-plugin-mcp`](./plugin/mcp/README.md)                         | `plugin/mcp/`             | Streamable HTTP Model Context Protocol server with session TTLs and `Origin` DNS-rebinding guard                 |
-| [`hyperlane-plugin-metrics`](./plugin/metrics/README.md)                 | `plugin/metrics/`         | Lock-free atomic counters, gauges, latency histograms, and Prometheus OpenMetrics `/metrics` endpoint            |
-| [`hyperlane-plugin-mq`](./plugin/mq/README.md)                           | `plugin/mq/`              | Async `MessageBroker` trait and 64-shard `InMemoryBroker` with consumer groups, TTL, retries, DLQ                |
-| [`hyperlane-plugin-multipart`](./plugin/multipart/README.md)             | `plugin/multipart/`       | Bounded RFC 7578 `multipart/form-data` guard, filename sanitization, magic-byte MIME sniffing & prebuilt errors  |
-| [`hyperlane-plugin-negotiate`](./plugin/negotiate/README.md)             | `plugin/negotiate/`       | `Accept-Encoding` compression and conditional `304 Not Modified` ETag middlewares                                |
-| [`hyperlane-plugin-openapi`](./plugin/openapi/README.md)                 | `plugin/openapi/`         | OpenAPI 3.1.0 spec builder, ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` explorer       |
-| [`hyperlane-plugin-problem-details`](./plugin/problem_details/README.md) | `plugin/problem_details/` | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer                |
-| [`hyperlane-plugin-rate-limit`](./plugin/rate_limit/README.md)           | `plugin/rate_limit/`      | 64-way sharded lock-free atomic GCRA & fixed-window rate limiter with RFC `RateLimit-*` headers                  |
-| [`hyperlane-plugin-rewrite`](./plugin/rewrite/README.md)                 | `plugin/rewrite/`         | Zero-alloc URL normalization, HTTPS/canonical-host redirects, `XxHash3_64` exact/prefix/regex rewrites           |
-| [`hyperlane-plugin-rpc`](./plugin/rpc/README.md)                         | `plugin/rpc/`             | JSON-RPC 2.0 `XxHash3_64` router with concurrent batch/notification dispatch and payload caps                    |
-| [`hyperlane-plugin-scheduler`](./plugin/scheduler/README.md)             | `plugin/scheduler/`       | Background async interval & 5-field UTC cron job scheduler with overlap guard, panic isolation & atomic metrics  |
-| [`hyperlane-plugin-security`](./plugin/security/README.md)               | `plugin/security/`        | Prebuilt HSTS/CSP/COOP/COEP/CORP headers, stateless HMAC-SHA256 CSRF, host/URI/traversal guards                  |
-| [`hyperlane-plugin-session`](./plugin/session/README.md)                 | `plugin/session/`         | 64-shard bounded session store, HMAC-SHA256 signed cookies, dirty-tracked zero-write reads                       |
-| [`hyperlane-plugin-shutdown`](./plugin/shutdown/README.md)               | `plugin/shutdown/`        | Graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII drain guards, LIFO callbacks                  |
-| [`hyperlane-plugin-sse`](./plugin/sse/README.md)                         | `plugin/sse/`             | WHATWG SSE framing, CRLF sanitization, 64-way sharded topic pub/sub, `Last-Event-ID` replay                      |
-| [`hyperlane-plugin-static-files`](./plugin/static_files/README.md)       | `plugin/static_files/`    | Traversal-proof static server, MIME table, hot-file cache, `.br`/`.gz` sidecars, `Range` (`206`/`416`)           |
-| [`hyperlane-plugin-tenant`](./plugin/tenant/README.md)                   | `plugin/tenant/`          | Multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver` & `TenantContext`          |
-| [`hyperlane-plugin-timeout`](./plugin/timeout/README.md)                 | `plugin/timeout/`         | Global & per-prefix request deadline budgets, `X-Request-Timeout` clamping, `timeout_future` & `504` conversion  |
-| [`hyperlane-plugin-tracing`](./plugin/tracing/README.md)                 | `plugin/tracing/`         | Lock-free 128-bit W3C Trace Context (`traceparent`/`tracestate`), `X-Request-Id`, `Server-Timing`                |
-| [`hyperlane-plugin-webhook`](./plugin/webhook/README.md)                 | `plugin/webhook/`         | Constant-time pure-Rust HMAC-SHA256 webhook verification (hex/base64/Stripe), skew guard & 64-shard replay cache |
-| [`hyperlane-plugin-websocket`](./plugin/websocket/README.md)             | `plugin/websocket/`       | Room-based WebSocket broadcast with lag recovery, lifecycle hooks, and opt-in `WebSocketPlugin`                  |
+`#[hyperlane::send]` serializes and flushes the response built by the hook; `Status::Reject` stops the remaining pipeline so downstream hooks do not send a duplicate response.
 ## Benchmarks
-The [performance workflow][perf] runs the CPU-pinned Docker harness against baseline and candidate revisions in the same measurement window across `h1`, `h1-tls`, `h2c`, `h2-tls`, `h3`, and deterministic `alloc-count`.
+The [performance workflow][perf] runs [`hyperlane-performance`](./performance/README.md) in a CPU-pinned Docker harness comparing baseline and candidate revisions in the same measurement window across `h1`, `h1-tls`, `h2c`, `h2-tls`, `h3`, and deterministic `alloc-count`.
+## Contact
 # Path: hyperlane/compress/README.md
 <div align="center">
 # http-compress
-**Bounded HTTP Compression & Accept-Encoding Negotiation**
-[![crates.io](https://flat.badgen.net/crates/v/http-compress)](https://crates.io/crates/http-compress)
+**Bounded Gzip, Deflate & Brotli HTTP Compression Codecs**
+[![Crates.io Version](https://flat.badgen.net/crates/v/http-compress)](https://crates.io/crates/http-compress)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/http-compress/latest/)
 </div>
 # Path: hyperlane/compress/tests/mod.rs
@@ -1889,51 +1845,11 @@ pub struct XxHash3_64 {
     pub(super) prefix_len: usize,
 }
 ```
-# Path: hyperlane/.agents/skills/hyperlane/SKILL.md
-# Hyperlane workspace standards and workflow
-## Mandatory Standards
-1. Load `rust-standards` before editing any `.rs` or `Cargo.toml` file. Resolve authoritative crate membership and versions from `Cargo.toml` / `cargo metadata --no-deps --format-version 1`.
-2. Enforce core `ServerHook` and HTTP wire invariants:
-- `Server::route::<Handler>(path)` and middleware registrations are synchronous (`&mut Self`; never `.await`).
-- `Server::run().await` returns `Result<ServerControlHook, Box<ServerError>>`; propagate errors and never mask bind failures.
-- `ServerHook::new(stream, ctx)` / `handle(self, stream, ctx)` take `stream` first; use `ctx.build_response()` for HEAD-aware serialization; send bytes before returning `Status::Reject`.
-- Maintain RFC 9110/9112 wire conformance: bodyless 1xx/204/205/304 handling, bounded chunked decoding, `Expect: 100-continue`, request smuggling rejection, CRLF validation, decompression bomb caps (`64 MiB`), and keep-alive `Context` resets.
-3. Enforce workspace boundaries & visibility:
-- Keep `hyperlane-core` internals (`listener`, `protocol`, `tls`) `pub(crate)` and put wire/transport fixes in `core/src/protocol/`, never in route handlers.
-- Keep public struct fields `pub(crate)` with generated `get_*`/`set_*` accessors; keep plugins opt-in and transparent (`Status::Continue`) when unconfigured.
-- Register every new publishable plugin in root `Cargo.toml` `[workspace] members` and `.github/workflows/rust.yml` `PACKAGES`.
-4. Keep `hyperlane fmt` layered on `crate-cli`: `hyperlane fmt` MUST invoke `crate_cli::execute_unified_fmt` (Prettier-aligned `.md`/`.yml`/`.json`/`.toml` + derives + `cargo fmt`) first, then Hyperlane attribute normalization and `cargo fmt --all`.
-## Verification Workflow
-Run every gate locally before committing or pushing:
-```sh
-cargo run -p hyperlane-cli -- fmt
-cargo run -p hyperlane-cli -- fmt
-cargo run -p hyperlane-cli -- fmt --check
-cargo fmt --all -- --check
-cargo clippy --workspace --all-features --all-targets -- -D warnings
-cargo test --workspace --all-features
-cargo check --release --workspace --all-features
-python3 ~/.agents/skills/rust-standards/scripts/staged_file_gate.py .
-python3 ~/.agents/skills/rust-standards/scripts/verify_dep_order.py .
-```
-Always exercise real request/response wire bytes for protocol changes and reclaim all task-owned listeners/processes on exit.
-## Release & Downstream Cascade Workflow
-`hyperlane` is **Tier 2** (depends on published `ctares`; consumed by `hyperlane-quick-start`, `commerce-suite`, and `web-frameworks`):
-1. Wait until upstream `ctares` is live on `crates.io`, then upgrade `crate-cli`, `color-output`, `lombok-macros`, and `tokio-broadcast` in root `Cargo.toml`.
-2. Bump `[workspace.package].version` and internal `[workspace.dependencies]` pins in root `Cargo.toml`.
-3. Run `hyperlane fmt` so `.github/workflows/*.yml` are pre-formatted (preventing CI's `GITHUB_TOKEN` from attempting workflow pushes during `publish`).
-4. Validate commit/PR text via `verify_english_only.py`, push/merge to `master`, and wait until `.github/workflows/rust.yml` (`setup`, `check`, `tests`, `clippy`, `build`, `publish`, `release`) finishes green on `crates.io`.
-5. Cascade upgrades to Tier 3 (`hyperlane-quick-start`, `commerce-suite`) and Tier 4 (`web-frameworks`).
-## Documentation & Skill Governance
-- Update root `README.md`, `<crate>/README.md`, and `plugin/README.md` in the same commit whenever adding/changing crates, plugins, wire invariants, CLI subcommands, or CI jobs.
-- Keep `.agents/skills/hyperlane/SKILL.md` and `~/.agents/skills/hyperlane/SKILL.md` synchronized and strictly limited to standards, requirements, and workflows (`<= 160` lines); run `audit_skills.py` and `update_skill_lock.py` after edits.
-## Reference Index
-Consult cached references only as secondary lookup (source and compiler remain authoritative; ltpp.vip uploads use [hyperlane-upload](../hyperlane-upload/SKILL.md)): [Core](references/api-core.md) · [Macros](references/api-macros.md) · [HTTP Types](references/api-type.md) · [Client](references/api-request.md) · [Compression](references/api-compress.md) · [Constants](references/api-constant.md) · [Negotiate](references/plugin-negotiate.md) · [Plugins](references/plugins.md) · [Wire](references/wire-behaviour.md) · [WS](references/hyperlane-plugin-websocket.md) · [SSE](references/sse.md) · [Bench](references/bench.md) · [Release](references/release-bump-flow.md) · [Ownership](references/request-path-ownership.md) · [Visibility](references/field-visibility.md).
 # Path: hyperlane/performance/README.md
 <div align="center">
 # hyperlane-performance
-**Official Throughput & Allocation Benchmark Harness**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-performance)](https://crates.io/crates/hyperlane-performance)
+**Multi-Protocol Throughput, Latency & Allocation Benchmark Harness**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-performance)](https://crates.io/crates/hyperlane-performance)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/hyperlane-performance/latest/)
 </div>
 # Path: hyperlane/performance/tests/mod.rs
@@ -6464,8 +6380,8 @@ async fn http1_head_explicit_send_attributes_write_bytes_verbatim() -> Result<()
 # Path: hyperlane/macros/README.md
 <div align="center">
 # hyperlane-macros
-**Hyperlane Route, Hook & Middleware Proc Macros**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-macros)](https://crates.io/crates/hyperlane-macros)
+**Procedural Attribute Macros for Hyperlane Routing, Middleware & Hooks**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-macros)](https://crates.io/crates/hyperlane-macros)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/hyperlane-macros/latest/)
 </div>
 # Path: hyperlane/macros/tests/mod.rs
@@ -9761,8 +9677,8 @@ pub use {hyperlane_core::*, hyperlane_macros::*};
 # Path: hyperlane/request/README.md
 <div align="center">
 # http-request
-**Sync & Async HTTP/1.1 + HTTP/2 Client**
-[![crates.io](https://flat.badgen.net/crates/v/http-request)](https://crates.io/crates/http-request)
+**Standalone Sync & Async HTTP/1.1 & HTTP/2 Client**
+[![Crates.io Version](https://flat.badgen.net/crates/v/http-request)](https://crates.io/crates/http-request)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/http-request/latest/)
 </div>
 # Path: hyperlane/request/tests/mod.rs
@@ -18644,8 +18560,8 @@ pub(crate) fn return_client_buffer(mut buf: Vec<u8>) {
 # Path: hyperlane/type/README.md
 <div align="center">
 # http-type
-**RFC 9110/9112 HTTP Wire Types & Builders**
-[![crates.io](https://flat.badgen.net/crates/v/http-type)](https://crates.io/crates/http-type)
+**RFC-Compliant HTTP Wire Types, Parsers, Builders & Concurrent Primitives**
+[![Crates.io Version](https://flat.badgen.net/crates/v/http-type)](https://crates.io/crates/http-type)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/http-type/latest/)
 </div>
 # Path: hyperlane/type/tests/mod.rs
@@ -32735,8 +32651,8 @@ pub struct HttpUrlComponents {
 # Path: hyperlane/cli/README.md
 <div align="center">
 # hyperlane-cli
-**Hyperlane Developer CLI & Unified Formatter**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-cli)](https://crates.io/crates/hyperlane-cli)
+**Hyperlane Developer CLI, Project Scaffolding & Unified Formatter**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-cli)](https://crates.io/crates/hyperlane-cli)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/hyperlane-cli/latest/)
 </div>
 # Path: hyperlane/cli/tests/mod.rs
@@ -34874,205 +34790,19 @@ pub fn print_version() {
 }
 ```
 # Path: hyperlane/plugin/README.md
-# The hyperlane plugin roadmap
-A plugin is a crate whose hooks are registered into the framework's inventory.
-The framework collects every registered hook when a server is built, so a
-plugin becomes active by being a dependency of the application. This document
-describes the contract a plugin follows, the standards it has to meet, and the
-plugins that are planned, in the order they are worth building.
-## The contract
-The mechanism already exists; a plugin does not invent one.
-- **Registration.** A plugin implements `ServerHook` and registers it with the
-  `#[route]`, `#[request_middleware]` and `#[response_middleware]` attributes.
-  Each attribute submits a `HookType` to the `inventory`, which is how the
-  framework finds it.
-- **Installation.** `#[hyperlane(server: Server)]` collects every submitted
-  hook, checks that the explicit orders are unique, sorts by order and
-  installs them. A plugin therefore needs no registration call of its own.
-- **Order.** A hook carries an optional priority. The hooks run in the order
-  of their priority, from the smallest to the largest, and a hook without a
-  priority runs before every hook that has one. Two hooks of the same kind may
-  not claim the same priority.
-- **The order of a plugin.** The plugins that answer a request, such as the
-  cross origin plugin, keep the negative priorities, and an application that
-  gives its own middlewares positive priorities runs after them. A plugin that
-  has to mark the answer before it is built, such as the compression plugin,
-  therefore runs before the middleware of the application that sends it. A
-  plugin that reports the answer, such as the logger plugin, runs after the
-  middlewares of the application instead, so that it reports the answer that
-  was really sent.
-- **Configuration.** The registry is fixed at compile time, so a plugin's
-  settings live in a process wide static, initialised before the server
-  starts. The pattern is a `OnceLock` behind an `init` and a `get`, and the
-  `GetOrInit` trait is the shape the application already uses.
-- **Use in the application.** `#[import(path)]` brings the plugin's traits
-  into scope without naming them, so an application talks to a plugin through
-  its API and not through its internals.
-- **Not configured means not in the way.** A hook that is registered but has
-  no configuration returns `Status::Continue` and does nothing. A plugin that
-  is a dependency but that the application did not configure must not change
-  the server's behaviour.
-The last point is the rule that shapes every plugin below: being a dependency
-is not the same as being enabled.
-## The standards a plugin has to meet
-The repository's own gate checks every staged `.rs` and `.toml` file, so a
-plugin is held to the same rules as the framework.
-- **Layout.** A directory holds the keyword files only: `lib.rs`, `mod.rs`,
-  `const.rs`, `fn.rs`, `struct.rs`, `enum.rs`, `impl.rs`, `trait.rs`, `type.rs`.
-  The entry of a crate is `lib.rs`: the module declarations first, then the
-  `pub use` and `pub(crate) use` re-exports, then the imports.
-- **Visibility.** In `const.rs` and `static.rs` the `pub` items come before the
-  `pub(crate)` ones and the private ones. A `pub` constant needs a reader
-  outside its own module, which is why a plugin's settings are reached
-  through an accessor rather than through a public field.
-- **Strings.** Every literal lives in `const.rs`. The format string of a
-  `format!` or a `println!` stays at the call site.
-- **No panics.** `panic!`, `.expect()` and `.unwrap()` do not appear in
-  production code. Errors travel as `Result`.
-- **Types.** Every `let` binding and every closure parameter carries its type.
-- **Fields.** A field is read through its accessor, never as `self.field`.
-- **Documentation.** Every public item carries a doc comment, and a function
-  that takes or returns something documents it under `# Arguments` and
-  `# Returns`.
-- **No `#[allow]`.**
-## Official plugins in this repository
-| crate                              | path                     | hook order (req / resp) | capabilities                                                                                                                                              |
-| ---------------------------------- | ------------------------ | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hyperlane-plugin-tracing`         | `plugin/tracing`         | `-130` / `90`           | lock-free 128-bit W3C `traceparent`/`tracestate`, `X-Request-Id`, `Server-Timing`, pluggable `SpanExporter`                                               |
-| `hyperlane-plugin-ip-filter`       | `plugin/ip_filter`       | `-125` / —              | anti-spoofing right-to-left proxy peeling (`XFF`/`Forwarded`/`X-Real-IP`), `ClientIp` `Context` attr, `/8` radix IPv4/IPv6 CIDR filter, prebuilt `403`    |
-| `hyperlane-plugin-logger`          | `plugin/logger`          | `-120` / `100`          | non-blocking buffered console/file logging, Plain/JSON formats, `LogSink` trait, CRLF/ANSI sanitization                                                   |
-| `hyperlane-plugin-audit`           | `plugin/audit`           | `-118` / `92`           | tamper-evident SHA-256 hash-chained security audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction                                    |
-| `hyperlane-plugin-metrics`         | `plugin/metrics`         | `-115` / `95`           | lock-free atomic counters, gauges, latency histograms, Prometheus 0.0.4 `/metrics` scrape endpoint                                                        |
-| `hyperlane-plugin-timeout`         | `plugin/timeout`         | `-112` / `82`           | global + per-prefix request deadline budgets, `X-Request-Timeout` clamping, `timeout_future`, automatic `504` conversion                                  |
-| `hyperlane-plugin-health`          | `plugin/health`          | `-110` / —              | `/healthz`, `/livez`, `/readyz` probes with concurrent async `HealthCheck`, timeouts, snapshot cache, drain flag                                          |
-| `hyperlane-plugin-maintenance`     | `plugin/maintenance`     | `-109` / —              | lock-free atomic live `Active`/`ReadOnly`/`Maintenance` mode toggle, path & constant-time bypass tokens, prebuilt `503`                                   |
-| `hyperlane-plugin-concurrency`     | `plugin/concurrency`     | `-108` / `85`           | lock-free atomic global + prefix concurrency limiter, AIMD adaptive load shedding, optional `Semaphore` wait queue, RAII `Context` permit, prebuilt `503` |
-| `hyperlane-plugin-body-limit`      | `plugin/body_limit`      | `-106` / —              | global, segment-bounded per-prefix & per-MIME request payload limits checking body + `Content-Length`, prebuilt `413`                                     |
-| `hyperlane-plugin-security`        | `plugin/security`        | `-105` / `-75`          | prebuilt HSTS/CSP/COOP/COEP/CORP/Referrer headers, stateless HMAC-SHA256 CSRF, host/URI/body/traversal guards, `SecurityRule`                             |
-| `hyperlane-plugin-compression`     | `plugin/compression`     | `-104` / `-55`          | full-duplex bounded request decompression (`br`/`gzip`/`deflate`) + `Accept-Encoding` response negotiation, MIME exclusions, `Vary` merging               |
-| `hyperlane-plugin-rewrite`         | `plugin/rewrite`         | `-102` / —              | canonical host/HTTPS redirect (`X-Forwarded-Proto`), slash normalization, `O(1)` `XxHash3_64` static table, segment-bounded prefix & compiled regex rules |
-| `hyperlane-plugin-cors`            | `plugin/cors`            | `-100` / `-80`          | precompiled zero-alloc CORS headers, exact/suffix/predicate origin matching, credentials safety guard, `OPTIONS` preflight                                |
-| `hyperlane-plugin-tenant`          | `plugin/tenant`          | `-98` / —               | multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver`, `TenantContext`, prebuilt `400`/`403`/`404`                        |
-| `hyperlane-plugin-rate-limit`      | `plugin/rate_limit`      | `-95` / —               | 64-shard lock-free atomic GCRA & fixed-window limiter, bounded key store, `KeyExtractor`/`RateLimitStore` traits, RFC `RateLimit-*` headers               |
-| `hyperlane-plugin-circuit-breaker` | `plugin/circuit_breaker` | `-92` / `88`            | route/prefix-scoped lock-free atomic sliding-window HTTP circuit breaker (`Closed`/`Open`/`HalfOpen` probe gating), status predicate, prebuilt `503`      |
-| `hyperlane-plugin-auth`            | `plugin/auth`            | `-90` / —               | pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, extensible async `Authenticator`                                         |
-| `hyperlane-plugin-canary`          | `plugin/canary`          | `-88` / `-68`           | feature flags, A/B experiments & deterministic `XxHash3_64` basis-point sticky rollouts, forced overrides, `X-Variant` + `Vary`                           |
-| `hyperlane-plugin-session`         | `plugin/session`         | `-85` / `-70`           | 64-shard bounded `InMemorySessionStore` + pluggable `SessionStore`, HMAC-SHA256 signed cookies, dirty-tracked reads, `regenerate_id()`                    |
-| `hyperlane-plugin-cache`           | `plugin/cache`           | `-80` / `-65`           | 64-shard bounded cache, single-flight stampede coalescing, pluggable `CacheStore`, HTTP `Cache-Control`/`Age`/`X-Cache`                                   |
-| `hyperlane-plugin-idempotency`     | `plugin/idempotency`     | `-78` / `-60`           | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint (`422`), 64-shard bounded + async store, `InFlight` guard (`409`), zero-copy replay   |
-| `hyperlane-plugin-multipart`       | `plugin/multipart`       | `-76` / —               | bounded RFC 7578 `multipart/form-data` guard, traversal-proof filename sanitization, magic-byte MIME sniffing, prebuilt `400`/`413`/`415`                 |
-| `hyperlane-plugin-etag`            | `plugin/etag`            | `-72` / `-58`           | strong/weak `XxHash3_64` ETags, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) optimistic concurrency via `EtagValidator`                        |
-| `hyperlane-plugin-rpc`             | `plugin/rpc`             | `-70` / —               | JSON-RPC 2.0 `XxHash3_64` router, concurrent batch/notification dispatch, DoS caps, `RpcInterceptor`, `RpcHook`                                           |
-| `hyperlane-plugin-grpc`            | `plugin/grpc`            | `-65` / —               | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`, `GrpcInterceptor`, `GrpcHook`                                |
-| `hyperlane-plugin-graphql`         | `plugin/graphql`         | `-62` / —               | zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` query/mutation resolvers                                   |
-| `hyperlane-plugin-problem-details` | `plugin/problem_details` | — / `-62`               | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer with `2xx`/`3xx` fast path                              |
-| `hyperlane-plugin-mcp`             | `plugin/mcp`             | `-60` / —               | Model Context Protocol Streamable HTTP server, `XxHash3_64` registries, 16-shard TTL sessions, `Origin` guard, `McpHook`                                  |
-| `hyperlane-plugin-webhook`         | `plugin/webhook`         | `-58` / —               | inbound HTTP webhook verifier, precomputed-midstate pure-Rust HMAC-SHA256 (Hex/Base64/Stripe), skew guard, 64-shard TTL replay cache                      |
-| `hyperlane-plugin-static-files`    | `plugin/static_files`    | `-55` / —               | traversal-proof static server, `FileExtension` MIME table, 64-shard hot-file cache, `.br`/`.gz` sidecars, `ETag`/`304`, `Range` `206`/`416`, SPA fallback |
-| `hyperlane-plugin-openapi`         | `plugin/openapi`         | `-52` / —               | OpenAPI 3.1.0 builder, pre-serialized ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` HTML API explorer                             |
-| `hyperlane-plugin-gateway`         | `plugin/gateway`         | `-50` / —               | reverse proxy & API gateway with pooled H1/H2 `http-request`, RR/Weighted/LC/P2C balancing, circuit breaker, lock-free GCRA limiter, `GatewayInterceptor` |
-| `hyperlane-plugin-negotiate`       | `plugin/negotiate`       | explicit                | `Accept-Encoding` compression negotiation and conditional `304 Not Modified` strong/weak ETag validation                                                  |
-| `hyperlane-plugin-shutdown`        | `plugin/shutdown`        | control hook            | graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII `ShutdownGuard` draining, LIFO async `ShutdownCallback` hooks                          |
-| `hyperlane-plugin-websocket`       | `plugin/websocket`       | route helper            | WebSocket room broadcast with lag recovery, connection lifecycle hooks, and opt-in `WebSocketPlugin`                                                      |
-| `hyperlane-plugin-sse`             | `plugin/sse`             | route helper            | WHATWG Server-Sent Events framing, CRLF sanitization, 64-shard topic pub/sub, `Last-Event-ID` replay, heartbeats                                          |
-| `hyperlane-plugin-mq`              | `plugin/mq`              | broker                  | pluggable `MessageBroker` trait and 64-shard `InMemoryBroker` with consumer groups, TTL, retries, $O(\log N)$ deadline heap, DLQ                          |
-| `hyperlane-plugin-env`             | `plugin/env`             | startup config          | zero-dep `.env` parser, layered typed environment loader, redacting `SecretValue` & `HYPERLANE_*` `ServerConfig` builder                                  |
-| `hyperlane-plugin-scheduler`       | `plugin/scheduler`       | background jobs         | async interval & 5-field UTC cron job scheduler with lock-free overlap guard, panic isolation, atomic metrics & graceful shutdown                         |
-## The plugins, in the order they are worth building
-### P0 - the ground every service needs
-| plugin                      | what it gives                                                                                                               |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `hyperlane-plugin-shutdown` | graceful shutdown: the framework already has the control hook, the plugin turns it into "configure it once and it is armed" |
-| `hyperlane-plugin-logger`   | logging, with a file backend                                                                                                |
-Both are small, and the application already carries a working version of each,
-so upstreaming them is a move rather than a rewrite. A service that cannot shut
-down cleanly or cannot say what it is doing is not a service yet.
-The logger is in the tree now, and it is published. The shutdown plugin is
-not: the signal of the operating system is not framework state, so the plugin
-that joined it to the control hook is written again when the need is proven.
-### P1 - what a web service is asked for every day
-| plugin                          | what it gives                                                            |
-| ------------------------------- | ------------------------------------------------------------------------ |
-| `hyperlane-plugin-cors`         | cross origin headers and preflight                                       |
-| `hyperlane-plugin-compression`  | gzip and brotli on the response                                          |
-| `hyperlane-plugin-static-files` | serving files, with the content type table the framework already carries |
-None of the three is in the tree. Their rules are not framework state either,
-so they are written where they are needed, and a server that is not Hyperlane
-can use the same rules.
-The compression plugin is the cheapest of the three: `http-compress` is
-already a dependency and the response builder already honours a
-`Content-Encoding` header, so the plugin only has to set the header when the
-client asked for it and the body is worth compressing.
-The static file plugin registers a route and no middleware, because the path
-the files are served under belongs to the application. The application
-registers the route with the pattern the plugin builds, and the answer of a
-file is built and sent by the middlewares of the application, like the answer
-of any other route.
-### P2 - the data layer
-| plugin                        | what it gives                                                       |
-| ----------------------------- | ------------------------------------------------------------------- |
-| `hyperlane-plugin-database`   | the connection and auto creation traits, with no driver behind them |
-| `hyperlane-plugin-postgresql` | the PostgreSQL driver                                               |
-| `hyperlane-plugin-mysql`      | the MySQL driver                                                    |
-| `hyperlane-plugin-redis`      | the Redis client and its pool                                       |
-The application already has this shape, down to the trait names. The base
-crate carries no driver, so it stays small; the driver crates carry theirs,
-so they stay large and are published separately.
-### P3 - running a service in production
-| plugin                        | what it gives                              |
-| ----------------------------- | ------------------------------------------ |
-| `hyperlane-plugin-env`        | configuration loaded from the environment  |
-| `hyperlane-plugin-metrics`    | counters and timers in a scrapeable format |
-| `hyperlane-plugin-rate-limit` | a limit per client or per route            |
-### P4 - the rest, when the need is proven
-`hyperlane-plugin-message-queue`, `hyperlane-plugin-jwt`,
-`hyperlane-plugin-tracing` and `hyperlane-plugin-multipart`.
-## The shape of a plugin
-```
-plugin/<name>/
-  Cargo.toml
-  README.md
-  src/
-    lib.rs      the entry: module declarations, re-exports, the imports
-    const.rs    every string literal
-    struct.rs   the types
-    enum.rs     the enumerations
-    trait.rs    the traits the application talks to
-    impl.rs     the implementations
-    fn.rs       the free functions
-    mod.rs      a submodule, when the plugin has more than one
-  tests/
-    mod.rs      the test entry: the modules and the crate under test
-```
-The entry of a crate is `lib.rs`. A `mod.rs` holds a submodule instead, and
-carries the module declarations first, then the `pub use` and `pub(crate) use`
-re-exports. Every keyword file below the entry starts with `use super::*;` and
-reaches the crate's imports through it, so an import is written once, in the
-entry, and never again.
-A plugin declares its dependency on the framework and on nothing else, unless
-it carries a driver. Its `Cargo.toml` carries `publish = false` until it is
-ready to be published, and it is added to the workspace members, to the
-workspace dependencies and to the release job's package list.
-Its public surface is small on purpose: an `init` that takes the
-configuration, a `get` that hands the configuration back, and the traits the
-application calls. Everything else is private.
-## What is still to decide
-- **Publishing.** The release job names the plugins of this tree, and the
-  plugins that hold no framework state are published from the crates-dev family
-  instead, so a server that is not Hyperlane can use the same rules.
-- **How much configuration is enough.** Every plugin that needs a setting
-  needs it set before the server starts, and that is a second thing the
-  application has to remember. A single configuration entry point would be
-  better than one per plugin, and it is a decision, not an implementation.
+<div align="center">
+# Hyperlane Plugin Ecosystem
+**40 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
+[Workspace Overview](../README.md) · [API Docs](https://docs.rs/hyperlane/latest/)
+</div>
 # Path: hyperlane/plugin/timeout/README.md
+<div align="center">
 # hyperlane-plugin-timeout
-Global and per-route request deadline budgets for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Longest-prefix route timeout overrides with optional `0` (disabled) exemption for streaming routes.
-- Optional `X-Request-Timeout` header clamping (clients may tighten but never extend server budgets).
-- Attaches `RequestDeadline` to `Context` for handlers and exposes `timeout_future(ctx, fut)`.
-- Automatic `504 Gateway Timeout` conversion when deadlines expire before response serialization.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`-112` / `82`).
+**Global & Per-Route Request Deadline Budget & `504` Timeout Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-timeout)](https://crates.io/crates/hyperlane-plugin-timeout)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-timeout/latest/)
+</div>
 # Path: hyperlane/plugin/timeout/tests/mod.rs
 ```rust
 mod timeout;
@@ -35502,9 +35232,9 @@ use {
 # Path: hyperlane/plugin/metrics/README.md
 <div align="center">
 # hyperlane-plugin-metrics
-**Prometheus & Runtime Metrics Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-metrics)](https://crates.io/crates/hyperlane-plugin-metrics)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-metrics/latest/)
+**Lock-Free Atomic Prometheus & OpenMetrics Observability Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-metrics)](https://crates.io/crates/hyperlane-plugin-metrics)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-metrics/latest/)
 </div>
 # Path: hyperlane/plugin/metrics/tests/mod.rs
 ```rust
@@ -36413,14 +36143,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/audit/README.md
+<div align="center">
 # hyperlane-plugin-audit
-Tamper-evident SHA-256 hash-chained security audit trail middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Cryptographic SHA-256 hash chaining (`prev_hash` -> `entry_hash`) with `verify_audit_chain()`.
-- Automatic redaction of sensitive headers (`Authorization`, `Cookie`, and custom names).
-- Method and path prefix filtering (`mutations_only`, `include_prefixes`, `exclude_prefixes`).
-- Bounded `InMemoryAuditSink` ring buffer plus pluggable `AuditSink` trait.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`-118` / `92`).
+**Tamper-Evident SHA-256 Hash-Chained Security Audit Trail Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-audit)](https://crates.io/crates/hyperlane-plugin-audit)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-audit/latest/)
+</div>
 # Path: hyperlane/plugin/audit/tests/mod.rs
 ```rust
 mod audit;
@@ -37293,9 +37021,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/scheduler/README.md
+<div align="center">
 # hyperlane-plugin-scheduler
-Background async interval and 5-field cron job scheduler for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
+**Background Async Interval & 5-Field UTC Cron Job Scheduler Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-scheduler)](https://crates.io/crates/hyperlane-plugin-scheduler)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-scheduler/latest/)
+</div>
 # Path: hyperlane/plugin/scheduler/tests/mod.rs
 ```rust
 mod scheduler;
@@ -37694,9 +37425,9 @@ use {
 # Path: hyperlane/plugin/session/README.md
 <div align="center">
 # hyperlane-plugin-session
-**Signed Cookie & Pluggable Session Store Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-session)](https://crates.io/crates/hyperlane-plugin-session)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-session/latest/)
+**64-Shard Bounded Session Store & HMAC-SHA256 Signed Cookie Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-session)](https://crates.io/crates/hyperlane-plugin-session)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-session/latest/)
 </div>
 # Path: hyperlane/plugin/session/tests/mod.rs
 ```rust
@@ -39282,9 +39013,9 @@ use {
 # Path: hyperlane/plugin/tracing/README.md
 <div align="center">
 # hyperlane-plugin-tracing
-**Distributed Trace Context & Request-ID Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-tracing)](https://crates.io/crates/hyperlane-plugin-tracing)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-tracing/latest/)
+**Lock-Free W3C Trace Context, `X-Request-Id` & `Server-Timing` Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-tracing)](https://crates.io/crates/hyperlane-plugin-tracing)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-tracing/latest/)
 </div>
 # Path: hyperlane/plugin/tracing/tests/mod.rs
 ```rust
@@ -40310,9 +40041,9 @@ use {
 # Path: hyperlane/plugin/logger/README.md
 <div align="center">
 # hyperlane-plugin-logger
-**Sanitized Console & File Logger Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-logger)](https://crates.io/crates/hyperlane-plugin-logger)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-logger/latest/)
+**Non-Blocking Buffered Console & File Request/Response Logger Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-logger)](https://crates.io/crates/hyperlane-plugin-logger)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-logger/latest/)
 </div>
 # Path: hyperlane/plugin/logger/tests/mod.rs
 ```rust
@@ -41124,24 +40855,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/body_limit/README.md
+<div align="center">
 # hyperlane-plugin-body-limit
-Zero-allocation granular request payload size guard for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Global default body cap plus longest-prefix segment-bounded path overrides (including `0` = unlimited).
-- Case-insensitive MIME media-type prefix overrides (for example `application/json` vs `multipart/`).
-- Checks both buffered body length and declared `Content-Length`.
-- Prebuilt `413 Payload Too Large` HTTP wire response buffer (zero allocations on reject).
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-106)]`).
-## Quick Start
-```rust
-use hyperlane_plugin_body_limit::{BodyLimitConfig, BodyLimitPlugin};
-BodyLimitPlugin::init(
-    BodyLimitConfig::default()
-        .with_default_max_bytes(1024 * 1024)
-        .with_prefix_limit("/upload", 32 * 1024 * 1024)
-        .with_mime_limit("application/json", 256 * 1024),
-);
-```
+**Granular Global, Path-Prefix & MIME Request Payload Size Limiter Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-body-limit)](https://crates.io/crates/hyperlane-plugin-body-limit)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-body-limit/latest/)
+</div>
 # Path: hyperlane/plugin/body_limit/tests/mod.rs
 ```rust
 mod body_limit;
@@ -41561,9 +41280,9 @@ use {
 # Path: hyperlane/plugin/shutdown/README.md
 <div align="center">
 # hyperlane-plugin-shutdown
-**Graceful Shutdown & Connection Drain Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-shutdown)](https://crates.io/crates/hyperlane-plugin-shutdown)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-shutdown/latest/)
+**Graceful Shutdown Coordinator, OS Signal Arming & Request Drain Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-shutdown)](https://crates.io/crates/hyperlane-plugin-shutdown)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-shutdown/latest/)
 </div>
 # Path: hyperlane/plugin/shutdown/tests/mod.rs
 ```rust
@@ -42034,13 +41753,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/compression/README.md
+<div align="center">
 # hyperlane-plugin-compression
-Full-duplex opt-in compression middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Bounded request body decompression (`gzip`, `deflate`, `br`) with configurable max decompressed size (`413`) and unsupported codec rejection (`415`).
-- Automatic `Accept-Encoding` response negotiation (`br`, `gzip`, `deflate`) respecting `min_body_bytes`, `Cache-Control: no-transform`, and incompressible MIME exclusions.
-- Deduplicated `Vary: Accept-Encoding` merging.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`-104` / `-55`).
+**Full-Duplex Bounded Request Decompression & Response Compression Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-compression)](https://crates.io/crates/hyperlane-plugin-compression)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-compression/latest/)
+</div>
 # Path: hyperlane/plugin/compression/tests/mod.rs
 ```rust
 mod compression;
@@ -42490,13 +42208,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/openapi/README.md
+<div align="center">
 # hyperlane-plugin-openapi
-OpenAPI 3.1.0 specification builder and zero-allocation interactive docs plugin for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Fluent OpenAPI 3.1.0 builder (`OpenApiSpec`, `OpenApiOperation`, `OpenApiParameter`, `OpenApiResponse`).
-- Pre-serialized JSON wire response with strong `XxHash3_64` ETag and prebuilt `304 Not Modified` reply.
-- Self-contained zero-CDN interactive HTML explorer served at `/docs`.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-52)]`).
+**OpenAPI 3.1.0 Spec Builder & Zero-CDN Interactive API Docs Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-openapi)](https://crates.io/crates/hyperlane-plugin-openapi)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-openapi/latest/)
+</div>
 # Path: hyperlane/plugin/openapi/tests/mod.rs
 ```rust
 mod openapi;
@@ -42925,9 +42642,9 @@ use {
 # Path: hyperlane/plugin/sse/README.md
 <div align="center">
 # hyperlane-plugin-sse
-**WHATWG Server-Sent Events (SSE) Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-sse)](https://crates.io/crates/hyperlane-plugin-sse)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-sse/latest/)
+**WHATWG Server-Sent Events (SSE) Streaming & Topic Pub/Sub Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-sse)](https://crates.io/crates/hyperlane-plugin-sse)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-sse/latest/)
 </div>
 # Path: hyperlane/plugin/sse/tests/mod.rs
 ```rust
@@ -44781,13 +44498,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/env/README.md
+<div align="center">
 # hyperlane-plugin-env
-Zero-dependency `.env` parser, layered environment loader, redacting `SecretValue`, and `HYPERLANE_*` `ServerConfig` builder for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Parses `.env` files with single/double quotes, escapes, `export`, comments, and `${VAR}` interpolation.
-- Builds Hyperlane `ServerConfig` directly from `HYPERLANE_ADDRESS`/`HOST`/`PORT`, `NODELAY`, `TTL`, `PROTOCOL`, and `TLS_CERT`/`TLS_KEY`.
-- Typed extraction (`get_parse`, `get_bool`, `get_duration`, `require_string`) and redacting `SecretValue`.
-- Zero per-request middleware overhead.
+**Zero-Dependency `.env` Parser, Typed Config Loader & `ServerConfig` Builder Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-env)](https://crates.io/crates/hyperlane-plugin-env)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-env/latest/)
+</div>
 # Path: hyperlane/plugin/env/tests/mod.rs
 ```rust
 mod env;
@@ -45267,14 +44983,12 @@ use std::{
 use hyperlane::{ServerConfig, ServerProtocol, TlsConfig};
 ```
 # Path: hyperlane/plugin/canary/README.md
+<div align="center">
 # hyperlane-plugin-canary
-Deterministic feature-flag, A/B testing, and progressive canary rollout middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Deterministic `XxHash3_64` `0..10_000` basis-point sticky bucketing by header, cookie, or path.
-- Forced QA/ops override header (`X-Canary-Override`).
-- Longest-prefix route scoping with weighted multi-arm experiments.
-- Injects `CanaryDecision` into `Context` and emits `X-Variant` + `Vary` response headers.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`-88` / `-68`).
+**Feature Flags, A/B Testing & Deterministic Sticky Canary Rollout Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-canary)](https://crates.io/crates/hyperlane-plugin-canary)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-canary/latest/)
+</div>
 # Path: hyperlane/plugin/canary/tests/mod.rs
 ```rust
 mod canary;
@@ -45745,9 +45459,9 @@ use {
 # Path: hyperlane/plugin/gateway/README.md
 <div align="center">
 # hyperlane-plugin-gateway
-**Reverse Proxy & API Gateway Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-gateway)](https://crates.io/crates/hyperlane-plugin-gateway)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-gateway/latest/)
+**Reverse Proxy & API Gateway Plugin with Load Balancing & Upstream Resilience**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-gateway)](https://crates.io/crates/hyperlane-plugin-gateway)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-gateway/latest/)
 </div>
 # Path: hyperlane/plugin/gateway/tests/mod.rs
 ```rust
@@ -46902,9 +46616,9 @@ use {
 # Path: hyperlane/plugin/security/README.md
 <div align="center">
 # hyperlane-plugin-security
-**HTTP Security Headers & CSRF Guard Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-security)](https://crates.io/crates/hyperlane-plugin-security)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-security/latest/)
+**Zero-Allocation HTTP Security Headers, Stateless CSRF & Request Hardening Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-security)](https://crates.io/crates/hyperlane-plugin-security)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-security/latest/)
 </div>
 # Path: hyperlane/plugin/security/tests/mod.rs
 ```rust
@@ -48001,24 +47715,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/maintenance/README.md
+<div align="center">
 # hyperlane-plugin-maintenance
-Lock-free atomic maintenance and read-only mode middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Single atomic load on the `Active` fast path (zero allocations, zero locks).
-- Instant zero-restart live transitions between `Active`, `ReadOnly` (blocks non-safe HTTP methods), and `Maintenance`.
-- Exact path exemptions, segment-bounded prefix exemptions, and constant-time secret header token bypasses.
-- Prebuilt `503 Service Unavailable` wire buffers with configurable `Retry-After` and JSON/text payloads.
-- Transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-109)]`).
-## Quick Start
-```rust
-use hyperlane_plugin_maintenance::{MaintenanceConfig, MaintenanceMode, MaintenancePlugin};
-let plugin = MaintenancePlugin::init(
-    MaintenanceConfig::default()
-        .with_exempt_paths(["/healthz", "/readyz"])
-        .with_bypass_tokens("X-Maintenance-Bypass", ["ops-secret"]),
-);
-plugin.set_mode(MaintenanceMode::ReadOnly);
-```
+**Lock-Free Live Maintenance & Read-Only Mode Gate Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-maintenance)](https://crates.io/crates/hyperlane-plugin-maintenance)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-maintenance/latest/)
+</div>
 # Path: hyperlane/plugin/maintenance/tests/mod.rs
 ```rust
 mod maintenance;
@@ -48528,8 +48230,8 @@ use {
 # Path: hyperlane/plugin/webhook/README.md
 <div align="center">
 # hyperlane-plugin-webhook
-**Inbound HTTP Webhook HMAC-SHA256 Verification & Replay-Defense Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-webhook)](https://crates.io/crates/hyperlane-plugin-webhook)
+**Constant-Time HMAC-SHA256 Webhook Verification & Replay-Defense Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-webhook)](https://crates.io/crates/hyperlane-plugin-webhook)
 [Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-webhook/latest/)
 </div>
 # Path: hyperlane/plugin/webhook/tests/mod.rs
@@ -50493,9 +50195,9 @@ use {
 # Path: hyperlane/plugin/grpc/README.md
 <div align="center">
 # hyperlane-plugin-grpc
-**gRPC over HTTP/2 Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-grpc)](https://crates.io/crates/hyperlane-plugin-grpc)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-grpc/latest/)
+**gRPC over HTTP/2 Framing, Routing & Trailer Status Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-grpc)](https://crates.io/crates/hyperlane-plugin-grpc)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-grpc/latest/)
 </div>
 # Path: hyperlane/plugin/grpc/tests/mod.rs
 ```rust
@@ -51431,9 +51133,9 @@ use {
 # Path: hyperlane/plugin/rpc/README.md
 <div align="center">
 # hyperlane-plugin-rpc
-**JSON-RPC 2.0 Server Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-rpc)](https://crates.io/crates/hyperlane-plugin-rpc)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-rpc/latest/)
+**JSON-RPC 2.0 Async Method Router & Concurrent Batch Server Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-rpc)](https://crates.io/crates/hyperlane-plugin-rpc)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-rpc/latest/)
 </div>
 # Path: hyperlane/plugin/rpc/tests/mod.rs
 ```rust
@@ -53007,7 +52709,7 @@ use {
 <div align="center">
 # hyperlane-plugin-circuit-breaker
 **Lock-Free Sliding-Window HTTP Circuit Breaker Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-circuit-breaker)](https://crates.io/crates/hyperlane-plugin-circuit-breaker)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-circuit-breaker)](https://crates.io/crates/hyperlane-plugin-circuit-breaker)
 [Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-circuit-breaker/latest/)
 </div>
 # Path: hyperlane/plugin/circuit_breaker/tests/mod.rs
@@ -54086,9 +53788,9 @@ use {
 # Path: hyperlane/plugin/rate_limit/README.md
 <div align="center">
 # hyperlane-plugin-rate-limit
-**Token-Bucket & Sliding-Window Rate Limiter Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-rate-limit)](https://crates.io/crates/hyperlane-plugin-rate-limit)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-rate-limit/latest/)
+**64-Shard Lock-Free Atomic GCRA & Fixed-Window Rate Limiter Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-rate-limit)](https://crates.io/crates/hyperlane-plugin-rate-limit)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-rate-limit/latest/)
 </div>
 # Path: hyperlane/plugin/rate_limit/tests/mod.rs
 ```rust
@@ -55258,7 +54960,7 @@ use {
 <div align="center">
 # hyperlane-plugin-idempotency
 **HTTP `Idempotency-Key` Replay & Concurrent Duplicate Guard Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-idempotency)](https://crates.io/crates/hyperlane-plugin-idempotency)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-idempotency)](https://crates.io/crates/hyperlane-plugin-idempotency)
 [Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-idempotency/latest/)
 </div>
 # Path: hyperlane/plugin/idempotency/tests/mod.rs
@@ -56793,9 +56495,9 @@ use {
 # Path: hyperlane/plugin/mq/README.md
 <div align="center">
 # hyperlane-plugin-mq
-**Async Message Queue & Broker Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-mq)](https://crates.io/crates/hyperlane-plugin-mq)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-mq/latest/)
+**Async Message Queue & Sharded In-Memory Broker Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-mq)](https://crates.io/crates/hyperlane-plugin-mq)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-mq/latest/)
 </div>
 # Path: hyperlane/plugin/mq/tests/mod.rs
 ```rust
@@ -57931,9 +57633,9 @@ use lombok_macros::*;
 # Path: hyperlane/plugin/health/README.md
 <div align="center">
 # hyperlane-plugin-health
-**Liveness & Readiness Health Probe Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-health)](https://crates.io/crates/hyperlane-plugin-health)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-health/latest/)
+**Kubernetes Liveness, Readiness & Startup Health Probe Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-health)](https://crates.io/crates/hyperlane-plugin-health)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-health/latest/)
 </div>
 # Path: hyperlane/plugin/health/tests/mod.rs
 ```rust
@@ -58688,13 +58390,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/etag/README.md
+<div align="center">
 # hyperlane-plugin-etag
-Opt-in automatic ETag and HTTP conditional request middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Fast stack-formatted strong (`"<hex>"`) and weak (`W/"<hex>"`) `XxHash3_64` ETags.
-- Zero-allocation `If-None-Match` -> `304 Not Modified` on `GET`/`HEAD` responses.
-- RFC 9110 §13.1.1 `If-Match` optimistic concurrency enforcement (`412 Precondition Failed`) via pluggable `EtagValidator`.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`-72` / `-58`).
+**Automatic Strong/Weak ETag & HTTP Conditional Request Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-etag)](https://crates.io/crates/hyperlane-plugin-etag)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-etag/latest/)
+</div>
 # Path: hyperlane/plugin/etag/tests/mod.rs
 ```rust
 mod etag;
@@ -59124,14 +58825,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/tenant/README.md
+<div align="center">
 # hyperlane-plugin-tenant
-Multi-tenant resolution and isolation middleware for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Extracts tenant identifiers from `X-Tenant-Id` header, Host subdomains (`<tenant>.example.com`), or path prefixes (`/t/<tenant>/...`).
-- Static `XxHash3_64` tenant directory plus pluggable `TenantResolver` trait.
-- Prebuilt `400`, `403`, and `404` wire responses for missing, suspended, and unknown tenants.
-- Attaches `TenantContext` to Hyperlane `Context`.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-98)]`).
+**Zero-Allocation Multi-Tenant Resolution & Isolation Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-tenant)](https://crates.io/crates/hyperlane-plugin-tenant)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-tenant/latest/)
+</div>
 # Path: hyperlane/plugin/tenant/tests/mod.rs
 ```rust
 mod tenant;
@@ -59647,14 +59346,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/problem_details/README.md
+<div align="center">
 # hyperlane-plugin-problem-details
-RFC 9457 (`application/problem+json`) error response builder and automatic normalizer for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Zero-overhead single-comparison fast path on `2xx`/`3xx` responses.
-- Automatically converts empty or plain-text `4xx`/`5xx` responses into RFC 9457 JSON with `type`, `title`, `status`, `detail`, and `instance`.
-- Masks internal `5xx` error text by default to prevent sensitive error leakage.
-- Fluent `ProblemDetails` builder with custom JSON extension fields.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::response_middleware(-62)]`).
+**RFC 9457 (`application/problem+json`) Error Normalizer & Builder Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-problem-details)](https://crates.io/crates/hyperlane-plugin-problem-details)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-problem-details/latest/)
+</div>
 # Path: hyperlane/plugin/problem_details/tests/mod.rs
 ```rust
 mod problem_details;
@@ -60026,9 +59723,9 @@ use {
 # Path: hyperlane/plugin/cors/README.md
 <div align="center">
 # hyperlane-plugin-cors
-**RFC-Compliant CORS Middleware Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-cors)](https://crates.io/crates/hyperlane-plugin-cors)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-cors/latest/)
+**Zero-Allocation Precompiled RFC-Compliant CORS Middleware Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-cors)](https://crates.io/crates/hyperlane-plugin-cors)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-cors/latest/)
 </div>
 # Path: hyperlane/plugin/cors/tests/mod.rs
 ```rust
@@ -61092,9 +60789,9 @@ use {
 # Path: hyperlane/plugin/static_files/README.md
 <div align="center">
 # hyperlane-plugin-static-files
-**Path-Safe Static File Server Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-static-files)](https://crates.io/crates/hyperlane-plugin-static-files)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-static-files/latest/)
+**Traversal-Proof Static File Server, Precompressed Sidecars & `Range` Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-static-files)](https://crates.io/crates/hyperlane-plugin-static-files)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-static-files/latest/)
 </div>
 # Path: hyperlane/plugin/static_files/tests/mod.rs
 ```rust
@@ -62390,9 +62087,9 @@ use {
 # Path: hyperlane/plugin/cache/README.md
 <div align="center">
 # hyperlane-plugin-cache
-**Response & Keyed In-Memory Cache Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-cache)](https://crates.io/crates/hyperlane-plugin-cache)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-cache/latest/)
+**64-Way Sharded Bounded HTTP Response & In-Memory Cache Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-cache)](https://crates.io/crates/hyperlane-plugin-cache)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-cache/latest/)
 </div>
 # Path: hyperlane/plugin/cache/tests/mod.rs
 ```rust
@@ -63426,9 +63123,9 @@ use {
 # Path: hyperlane/plugin/auth/README.md
 <div align="center">
 # hyperlane-plugin-auth
-**Authentication & Identity Guard Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-auth)](https://crates.io/crates/hyperlane-plugin-auth)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-auth/latest/)
+**Pure-Rust HS256 JWT, API Key, HTTP Basic & RBAC Authentication Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-auth)](https://crates.io/crates/hyperlane-plugin-auth)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-auth/latest/)
 </div>
 # Path: hyperlane/plugin/auth/tests/mod.rs
 ```rust
@@ -65325,8 +65022,8 @@ use {
 # Path: hyperlane/plugin/ip_filter/README.md
 <div align="center">
 # hyperlane-plugin-ip-filter
-**Zero-Allocation Client IP Extraction & Radix CIDR Allowlist/Denylist Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-ip-filter)](https://crates.io/crates/hyperlane-plugin-ip-filter)
+**Anti-Spoofing Client IP Extraction & Radix CIDR Allowlist/Denylist Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-ip-filter)](https://crates.io/crates/hyperlane-plugin-ip-filter)
 [Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-ip-filter/latest/)
 </div>
 # Path: hyperlane/plugin/ip_filter/tests/mod.rs
@@ -66869,9 +66566,9 @@ use {
 # Path: hyperlane/plugin/websocket/README.md
 <div align="center">
 # hyperlane-plugin-websocket
-**Room-Based WebSocket Broadcast Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-websocket)](https://crates.io/crates/hyperlane-plugin-websocket)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-websocket/latest/)
+**Room-Based WebSocket Broadcast & Lifecycle Management Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-websocket)](https://crates.io/crates/hyperlane-plugin-websocket)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-websocket/latest/)
 </div>
 # Path: hyperlane/plugin/websocket/tests/mod.rs
 ```rust
@@ -70161,14 +69858,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/graphql/README.md
+<div align="center">
 # hyperlane-plugin-graphql
-Zero-external-parser GraphQL over HTTP plugin for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Zero-dependency recursive-descent GraphQL query/mutation parser supporting aliases, arguments, variables, and sub-field projection.
-- Configurable query byte cap, nesting depth cap, and field complexity cap against DoS queries.
-- `XxHash3_64` query and mutation resolver registries (`with_query` / `with_mutation`).
-- Supports `POST` JSON and read-only `GET ?query=...` per GraphQL-over-HTTP.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-62)]`).
+**Zero-External-Parser GraphQL over HTTP Server Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-graphql)](https://crates.io/crates/hyperlane-plugin-graphql)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-graphql/latest/)
+</div>
 # Path: hyperlane/plugin/graphql/tests/mod.rs
 ```rust
 mod graphql;
@@ -70943,8 +70638,8 @@ use {
 # Path: hyperlane/plugin/rewrite/README.md
 <div align="center">
 # hyperlane-plugin-rewrite
-**High-Performance HTTP URL Rewrite & Redirect Middleware Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-rewrite)](https://crates.io/crates/hyperlane-plugin-rewrite)
+**Zero-Allocation HTTP URL Rewrite, Normalization & Redirect Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-rewrite)](https://crates.io/crates/hyperlane-plugin-rewrite)
 [Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-rewrite/latest/)
 </div>
 # Path: hyperlane/plugin/rewrite/tests/mod.rs
@@ -72915,9 +72610,9 @@ use {
 # Path: hyperlane/plugin/mcp/README.md
 <div align="center">
 # hyperlane-plugin-mcp
-**Model Context Protocol (MCP) Server Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-mcp)](https://crates.io/crates/hyperlane-plugin-mcp)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-mcp/latest/)
+**Streamable HTTP Model Context Protocol (MCP) Server Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-mcp)](https://crates.io/crates/hyperlane-plugin-mcp)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-mcp/latest/)
 </div>
 # Path: hyperlane/plugin/mcp/tests/mod.rs
 ```rust
@@ -74929,7 +74624,7 @@ use {
 <div align="center">
 # hyperlane-plugin-concurrency
 **Lock-Free In-Flight Concurrency Limiter & Adaptive Load-Shedding Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-concurrency)](https://crates.io/crates/hyperlane-plugin-concurrency)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-concurrency)](https://crates.io/crates/hyperlane-plugin-concurrency)
 [Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-concurrency/latest/)
 </div>
 # Path: hyperlane/plugin/concurrency/tests/mod.rs
@@ -76047,9 +75742,9 @@ use {
 # Path: hyperlane/plugin/negotiate/README.md
 <div align="center">
 # hyperlane-plugin-negotiate
-**Content-Encoding & Conditional 304 Plugin**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-negotiate)](https://crates.io/crates/hyperlane-plugin-negotiate)
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-negotiate/latest/)
+**Explicit `Accept-Encoding` Compression & Conditional `304` Negotiation Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-negotiate)](https://crates.io/crates/hyperlane-plugin-negotiate)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-negotiate/latest/)
 </div>
 # Path: hyperlane/plugin/negotiate/tests/mod.rs
 ```rust
@@ -77572,13 +77267,12 @@ use {
 };
 ```
 # Path: hyperlane/plugin/multipart/README.md
+<div align="center">
 # hyperlane-plugin-multipart
-Bounded, traversal-proof RFC 7578 `multipart/form-data` upload parser and guard for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
-## Features
-- Enforces `max_total_bytes`, `max_parts`, `max_files`, `max_file_bytes`, and `max_field_bytes`.
-- Strips directory traversal (`../`, `\`, control characters) from client-supplied filenames.
-- Magic-byte MIME sniffing (`PNG`, `JPEG`, `GIF`, `WEBP`, `PDF`, `ZIP`, `GZIP`) with MIME allowlist enforcement.
-- Stores validated `ParsedMultipart` in `Context`; zero-overhead bypass for non-multipart requests (`#[hyperlane::request_middleware(-76)]`).
+**Bounded Traversal-Proof RFC 7578 Multipart Upload Parser & Guard Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-multipart)](https://crates.io/crates/hyperlane-plugin-multipart)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-multipart/latest/)
+</div>
 # Path: hyperlane/plugin/multipart/tests/mod.rs
 ```rust
 mod multipart;
@@ -78162,8 +77856,8 @@ use {
 # Path: hyperlane/constant/README.md
 <div align="center">
 # http-constant
-**Shared HTTP Protocol Constants**
-[![crates.io](https://flat.badgen.net/crates/v/http-constant)](https://crates.io/crates/http-constant)
+**Zero-Dependency Canonical HTTP Protocol Constants**
+[![Crates.io Version](https://flat.badgen.net/crates/v/http-constant)](https://crates.io/crates/http-constant)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/http-constant/latest/)
 </div>
 # Path: hyperlane/constant/tests/mod.rs
@@ -86002,8 +85696,8 @@ pub use r#const::*;
 # Path: hyperlane/core/README.md
 <div align="center">
 # hyperlane-core
-**Multi-Protocol Async HTTP Server Core**
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-core)](https://crates.io/crates/hyperlane-core)
+**Multi-Protocol Async HTTP/1.x, HTTP/2 & HTTP/3 Server Engine**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-core)](https://crates.io/crates/hyperlane-core)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/hyperlane-core/latest/)
 </div>
 # Path: hyperlane/core/tests/mod.rs
