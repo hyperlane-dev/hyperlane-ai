@@ -1,4 +1,4 @@
-<!--2026-12-04 07:38:28-->
+<!--2026-12-05 06:50:27-->
 # Path: hyperlane/AGENTS.md
 # AGENTS.md — Hyperlane Architecture & Standards
 Mandatory architectural, engineering, formatting, verification, and documentation governance rules for all contributors and AI coding agents working in `hyperlane`.
@@ -32,38 +32,74 @@ cargo add hyperlane
 ```
 Replace `src/main.rs` with:
 ```rust
-use hyperlane::{Context, Server, ServerConfig, ServerError, ServerHook, Status, Stream, tokio};
+use hyperlane::*;
 const ADDRESS: &str = "127.0.0.1:3000";
 const ROOT_PATH: &str = "/";
+const GREET_PATH: &str = "/hello/{name}";
 const GREETING: &str = "Hello from Hyperlane!\n";
+#[request_middleware]
+struct ServerHeader;
+impl ServerHook for ServerHeader {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[prologue_macros(response_header(SERVER => HYPERLANE))]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+#[route(ROOT_PATH)]
 struct Hello;
 impl ServerHook for Hello {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
-    #[hyperlane::send]
+    #[prologue_macros(
+        is_get_method,
+        response_status_code(200),
+        response_header(CONTENT_TYPE => TEXT_PLAIN),
+        response_body(GREETING)
+    )]
+    #[epilogue_macros(try_send)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        ctx.get_mut_response().set_body(GREETING);
         Status::Reject
     }
 }
+#[route(GREET_PATH)]
+struct Greet;
+impl ServerHook for Greet {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[prologue_macros(
+        is_get_method,
+        route_param("name" => name),
+        response_status_code(200),
+        response_header(CONTENT_TYPE => TEXT_PLAIN),
+        response_body(&format!("Hello, {name}!\n"))
+    )]
+    #[epilogue_macros(try_send)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Status::Reject
+    }
+}
+#[hyperlane(server: Server, config: ServerConfig)]
 #[tokio::main]
 async fn main() -> Result<(), Box<ServerError>> {
-    let mut config: ServerConfig = ServerConfig::default();
     config.set_address(ADDRESS);
-    let mut server: Server = Server::default();
-    server.server_config(config).route::<Hello>(ROOT_PATH);
-    let control = server.run().await?;
+    server.server_config(config);
+    let control: ServerControlHook = server.run().await?;
     println!("Listening on http://{ADDRESS}");
     control.wait().await;
     Ok(())
 }
 ```
-Run `cargo run` and query the endpoint:
+Run `cargo run` and query the endpoints:
 ```sh
 curl -fsS http://127.0.0.1:3000/
+curl -fsS http://127.0.0.1:3000/hello/hyperlane
 ```
-`#[hyperlane::send]` serializes and flushes the response built by the hook; `Status::Reject` stops the remaining pipeline so downstream hooks do not send a duplicate response.
+`#[request_middleware]` and `#[route]` register hooks automatically via inventory; `#[hyperlane(server: Server, config: ServerConfig)]` initializes `server` with every discovered hook and constructs `config`; `#[prologue_macros(...)]` and `#[epilogue_macros(try_send)]` guard HTTP methods, extract route parameters, populate status/headers/body, and flush the response without manual boilerplate.
 ## Benchmarks
 The [performance workflow][perf] runs [`hyperlane-performance`](./performance/README.md) in a CPU-pinned Docker harness comparing baseline and candidate revisions in the same measurement window across `h1`, `h1-tls`, `h2c`, `h2-tls`, `h3`, and deterministic `alloc-count`.
 ## Contact
@@ -515,7 +551,7 @@ pub(crate) use compress::{
 };
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     collections::HashMap,
     fmt,
     mem::{MaybeUninit, size_of},
@@ -756,7 +792,7 @@ pub(crate) const CONTENT_ENCODING_GZIP: &str = "gzip";
 pub(crate) const CONTENT_ENCODING_X_GZIP: &str = "x-gzip";
 pub(crate) const CONTENT_ENCODING_DEFLATE: &str = "deflate";
 pub(crate) const CONTENT_ENCODING_BROTLI: &str = "br";
-pub(crate) const BROTLI_DEFAULT_QUALITY: u32 = 5;
+pub(crate) const BROTLI_DEFAULT_QUALITY: u32 = 4;
 pub(crate) const BROTLI_DEFAULT_WINDOW_BITS: u32 = 22;
 pub(crate) const ACCEPT_ENCODING_SEPARATOR: char = ',';
 pub(crate) const PARAMETER_SEPARATOR: char = ';';
@@ -782,13 +818,14 @@ use super::*;
 ```rust
 use super::*;
 thread_local! {
-    pub(crate) static DEFLATE_COMPRESSOR: RefCell<flate2::Compress> = RefCell::new(flate2::Compress::new(Compression::default(), false));
+    pub(crate) static DEFLATE_COMPRESSOR: RefCell<flate2::Compress> = RefCell::new(flate2::Compress::new(Compression::new(DEFLATE_DEFAULT_LEVEL), false));
     pub(crate) static DEFLATE_DECOMPRESSOR: RefCell<Decompress> = RefCell::new(Decompress::new(false));
 }
 ```
 # Path: hyperlane/compress/src/deflate/const.rs
 ```rust
 pub(crate) const DEFLATE_MIN_RESERVE: usize = 4096;
+pub(crate) const DEFLATE_DEFAULT_LEVEL: u32 = 4;
 pub(crate) const DEFLATE_MAX_GROW_STEP: usize = 1024 * 1024;
 ```
 # Path: hyperlane/compress/src/deflate/mod.rs
@@ -835,7 +872,7 @@ pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) -> bool {
             compress_raw_with_state(&mut compressor, data, out)
         } else {
             let mut compressor: flate2::Compress =
-                flate2::Compress::new(Compression::default(), false);
+                flate2::Compress::new(Compression::new(DEFLATE_DEFAULT_LEVEL), false);
             compress_raw_with_state(&mut compressor, data, out)
         }
     })
@@ -1385,6 +1422,8 @@ impl Allocator<HuffmanCode> for BrotliTlAlloc {
 use super::*;
 thread_local! {
     pub(crate) static BROTLI_BUFFER_POOL: RefCell<BrotliBufferPool> = RefCell::new(BrotliBufferPool::default());
+    pub(crate) static BROTLI_ENCODE_SCRATCH: RefCell<[u8; BROTLI_ENCODE_SCRATCH_LEN]> = const { RefCell::new([0u8; BROTLI_ENCODE_SCRATCH_LEN]) };
+    pub(crate) static BROTLI_DECODE_SCRATCH: RefCell<[u8; BROTLI_DECODE_SCRATCH_LEN]> = const { RefCell::new([0u8; BROTLI_DECODE_SCRATCH_LEN]) };
 }
 ```
 # Path: hyperlane/compress/src/brotli/const.rs
@@ -1519,35 +1558,46 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     let mut available_in: usize = data.len();
     let mut input_offset: usize = 0;
     let mut total_out: Option<usize> = Some(0);
-    let mut scratch: [u8; BROTLI_ENCODE_SCRATCH_LEN] = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
-    loop {
-        let mut available_out: usize = scratch.len();
-        let mut output_offset: usize = 0;
-        let ok: bool = state.compress_stream(
-            BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
-            &mut available_in,
-            data,
-            &mut input_offset,
-            &mut available_out,
-            &mut scratch,
-            &mut output_offset,
-            &mut total_out,
-            &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
-                  _: &mut [StaticCommand],
-                  _: InputPair<'_>,
-                  _: &mut BrotliTlAlloc| {},
-        );
-        if !ok {
-            out.truncate(start_len);
-            return false;
+    BROTLI_ENCODE_SCRATCH.with(|cell: &RefCell<[u8; BROTLI_ENCODE_SCRATCH_LEN]>| {
+        let mut fallback: [u8; BROTLI_ENCODE_SCRATCH_LEN];
+        let mut borrowed: Option<RefMut<'_, [u8; BROTLI_ENCODE_SCRATCH_LEN]>> =
+            cell.try_borrow_mut().ok();
+        let scratch: &mut [u8] = match borrowed.as_deref_mut() {
+            Some(buf) => buf.as_mut_slice(),
+            None => {
+                fallback = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
+                fallback.as_mut_slice()
+            }
+        };
+        loop {
+            let mut available_out: usize = scratch.len();
+            let mut output_offset: usize = 0;
+            let ok: bool = state.compress_stream(
+                BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                &mut available_in,
+                data,
+                &mut input_offset,
+                &mut available_out,
+                scratch,
+                &mut output_offset,
+                &mut total_out,
+                &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
+                      _: &mut [StaticCommand],
+                      _: InputPair<'_>,
+                      _: &mut BrotliTlAlloc| {},
+            );
+            if !ok {
+                out.truncate(start_len);
+                return false;
+            }
+            if output_offset > 0 {
+                out.extend_from_slice(&scratch[..output_offset]);
+            }
+            if state.is_finished() {
+                return true;
+            }
         }
-        if output_offset > 0 {
-            out.extend_from_slice(&scratch[..output_offset]);
-        }
-        if state.is_finished() {
-            return true;
-        }
-    }
+    })
 }
 pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let lgwin: u32 = data
@@ -1569,44 +1619,59 @@ pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let mut available_in: usize = data.len();
     let mut input_offset: usize = 0;
     let mut total_out: Option<usize> = Some(0);
-    let mut scratch: [u8; BROTLI_ENCODE_SCRATCH_LEN] = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
     let mut out: Vec<u8> = Vec::new();
-    loop {
-        let mut available_out: usize = scratch.len();
-        let mut output_offset: usize = 0;
-        let ok: bool = state.compress_stream(
-            BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
-            &mut available_in,
-            data,
-            &mut input_offset,
-            &mut available_out,
-            &mut scratch,
-            &mut output_offset,
-            &mut total_out,
-            &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
-                  _: &mut [StaticCommand],
-                  _: InputPair<'_>,
-                  _: &mut BrotliTlAlloc| {},
-        );
-        if !ok {
-            return Cow::Owned(Vec::new());
-        }
-        if state.is_finished() && out.is_empty() {
-            return Cow::Owned(scratch[..output_offset].to_vec());
-        }
-        if output_offset > 0 {
-            if out.is_empty() {
-                let initial_capacity: usize = data
-                    .len()
-                    .min(buffer_size.max(output_offset))
-                    .max(output_offset);
-                out.reserve(initial_capacity);
+    let ok: bool = BROTLI_ENCODE_SCRATCH.with(|cell: &RefCell<[u8; BROTLI_ENCODE_SCRATCH_LEN]>| {
+        let mut fallback: [u8; BROTLI_ENCODE_SCRATCH_LEN];
+        let mut borrowed: Option<RefMut<'_, [u8; BROTLI_ENCODE_SCRATCH_LEN]>> =
+            cell.try_borrow_mut().ok();
+        let scratch: &mut [u8] = match borrowed.as_deref_mut() {
+            Some(buf) => buf.as_mut_slice(),
+            None => {
+                fallback = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
+                fallback.as_mut_slice()
             }
-            out.extend_from_slice(&scratch[..output_offset]);
+        };
+        loop {
+            let mut available_out: usize = scratch.len();
+            let mut output_offset: usize = 0;
+            let ok: bool = state.compress_stream(
+                BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                &mut available_in,
+                data,
+                &mut input_offset,
+                &mut available_out,
+                scratch,
+                &mut output_offset,
+                &mut total_out,
+                &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
+                      _: &mut [StaticCommand],
+                      _: InputPair<'_>,
+                      _: &mut BrotliTlAlloc| {},
+            );
+            if !ok {
+                return false;
+            }
+            if state.is_finished() && out.is_empty() {
+                out = scratch[..output_offset].to_vec();
+                return true;
+            }
+            if output_offset > 0 {
+                if out.is_empty() {
+                    let initial_capacity: usize = data
+                        .len()
+                        .min(buffer_size.max(output_offset))
+                        .max(output_offset);
+                    out.reserve(initial_capacity);
+                }
+                out.extend_from_slice(&scratch[..output_offset]);
+            }
+            if state.is_finished() {
+                return true;
+            }
         }
-        if state.is_finished() {
-            break;
-        }
+    });
+    if !ok {
+        return Cow::Owned(Vec::new());
     }
     Cow::Owned(out)
 }
@@ -1619,53 +1684,67 @@ pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let mut available_in: usize = data.len();
     let mut input_offset: usize = 0;
     let mut total_out: usize = 0;
-    let mut scratch: [u8; BROTLI_DECODE_SCRATCH_LEN] = [0u8; BROTLI_DECODE_SCRATCH_LEN];
     let mut out: Vec<u8> = Vec::new();
-    loop {
-        let mut available_out: usize = scratch.len();
-        let mut output_offset: usize = 0;
-        let result: BrotliResult = BrotliDecompressStream(
-            &mut available_in,
-            &mut input_offset,
-            data,
-            &mut available_out,
-            &mut output_offset,
-            &mut scratch,
-            &mut total_out,
-            &mut state,
-        );
-        if out.len().saturating_add(output_offset) > MAX_DECOMPRESSED_BYTES {
-            return Cow::Owned(Vec::new());
-        }
-        match result {
-            BrotliResult::ResultSuccess => {
-                if out.is_empty() {
-                    return Cow::Owned(scratch[..output_offset].to_vec());
-                }
-                if output_offset > 0 {
-                    out.extend_from_slice(&scratch[..output_offset]);
-                }
-                return Cow::Owned(out);
+    let ok: bool = BROTLI_DECODE_SCRATCH.with(|cell: &RefCell<[u8; BROTLI_DECODE_SCRATCH_LEN]>| {
+        let mut fallback: [u8; BROTLI_DECODE_SCRATCH_LEN];
+        let mut borrowed: Option<RefMut<'_, [u8; BROTLI_DECODE_SCRATCH_LEN]>> =
+            cell.try_borrow_mut().ok();
+        let scratch: &mut [u8] = match borrowed.as_deref_mut() {
+            Some(buf) => buf.as_mut_slice(),
+            None => {
+                fallback = [0u8; BROTLI_DECODE_SCRATCH_LEN];
+                fallback.as_mut_slice()
             }
-            BrotliResult::NeedsMoreOutput => {
-                if output_offset > 0 {
+        };
+        loop {
+            let mut available_out: usize = scratch.len();
+            let mut output_offset: usize = 0;
+            let result: BrotliResult = BrotliDecompressStream(
+                &mut available_in,
+                &mut input_offset,
+                data,
+                &mut available_out,
+                &mut output_offset,
+                scratch,
+                &mut total_out,
+                &mut state,
+            );
+            if out.len().saturating_add(output_offset) > MAX_DECOMPRESSED_BYTES {
+                return false;
+            }
+            match result {
+                BrotliResult::ResultSuccess => {
                     if out.is_empty() {
-                        let initial_capacity: usize = data
-                            .len()
-                            .saturating_mul(4)
-                            .max(output_offset.saturating_mul(2))
-                            .min(buffer_size.max(output_offset.saturating_mul(2)))
-                            .min(MAX_DECOMPRESSED_BYTES);
-                        out.reserve(initial_capacity);
+                        out = scratch[..output_offset].to_vec();
+                    } else if output_offset > 0 {
+                        out.extend_from_slice(&scratch[..output_offset]);
                     }
-                    out.extend_from_slice(&scratch[..output_offset]);
+                    return true;
+                }
+                BrotliResult::NeedsMoreOutput => {
+                    if output_offset > 0 {
+                        if out.is_empty() {
+                            let initial_capacity: usize = data
+                                .len()
+                                .saturating_mul(4)
+                                .max(output_offset.saturating_mul(2))
+                                .min(buffer_size.max(output_offset.saturating_mul(2)))
+                                .min(MAX_DECOMPRESSED_BYTES);
+                            out.reserve(initial_capacity);
+                        }
+                        out.extend_from_slice(&scratch[..output_offset]);
+                    }
+                }
+                BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => {
+                    return false;
                 }
             }
-            BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => {
-                return Cow::Owned(Vec::new());
-            }
         }
+    });
+    if !ok {
+        return Cow::Owned(Vec::new());
     }
+    Cow::Owned(out)
 }
 ```
 # Path: hyperlane/compress/src/xx_hash3_64/impl.rs
@@ -1815,9 +1894,14 @@ impl core::hash::Hasher for XxHash3_64 {
         match inner {
             Some(hasher) => hasher.finish(),
             None => {
-                let initialized: &[u8] =
-                    unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), *prefix_len) };
-                xxhash3_64::Hasher::oneshot(initialized)
+                let len: usize = *prefix_len;
+                let base_ptr: *const u8 = prefix.as_ptr().cast::<u8>();
+                if len <= XXH3_SHORT_LIMIT {
+                    unsafe { hash_short_prefix(base_ptr, len) }
+                } else {
+                    let initialized: &[u8] = unsafe { slice::from_raw_parts(base_ptr, len) };
+                    hash_medium_prefix(initialized)
+                }
             }
         }
     }
@@ -1825,15 +1909,26 @@ impl core::hash::Hasher for XxHash3_64 {
 ```
 # Path: hyperlane/compress/src/xx_hash3_64/const.rs
 ```rust
+pub(crate) const XXH3_PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+pub(crate) const XXH3_PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+pub(crate) const XXH3_PRIME_MX1: u64 = 0x1656_6791_9E37_79F9;
+pub(crate) const XXH3_PRIME_MX2: u64 = 0x9FB2_1C65_1E98_DF25;
+pub(crate) const XXH3_EMPTY_HASH: u64 = 0x2D06_8005_38D3_94C2;
+pub(crate) const XXH3_SECRET_1_3: u64 = 0x0000_0000_8727_5A9B;
+pub(crate) const XXH3_SECRET_4_8: u64 = 0xC73A_B174_C5EC_D5A2;
+pub(crate) const XXH3_SHORT_LIMIT: usize = 16;
+pub(crate) const XXH3_SECRET_9_16_HI: u64 = 0xAF56_BC3B_0996_523A;
+pub(crate) const XXH3_SECRET_9_16_LO: u64 = 0x6782_737B_EA42_39B9;
 pub(crate) const HASH_PREFIX_CAPACITY: usize = 128;
 ```
 # Path: hyperlane/compress/src/xx_hash3_64/mod.rs
 ```rust
 mod r#const;
+mod r#fn;
 mod r#impl;
 mod r#struct;
 pub use r#struct::*;
-pub(super) use r#const::*;
+pub(crate) use {r#const::*, r#fn::*};
 use super::*;
 ```
 # Path: hyperlane/compress/src/xx_hash3_64/struct.rs
@@ -1843,6 +1938,68 @@ pub struct XxHash3_64 {
     pub(super) inner: Option<Box<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>>>,
     pub(super) prefix: [MaybeUninit<u8>; HASH_PREFIX_CAPACITY],
     pub(super) prefix_len: usize,
+}
+```
+# Path: hyperlane/compress/src/xx_hash3_64/fn.rs
+```rust
+use super::*;
+#[inline(always)]
+fn avalanche_xxh64(mut value: u64) -> u64 {
+    value ^= value >> 33;
+    value = value.wrapping_mul(XXH3_PRIME64_2);
+    value ^= value >> 29;
+    value = value.wrapping_mul(XXH3_PRIME64_3);
+    value ^= value >> 32;
+    value
+}
+#[inline(always)]
+fn avalanche_xxh3(mut value: u64) -> u64 {
+    value ^= value >> 37;
+    value = value.wrapping_mul(XXH3_PRIME_MX1);
+    value ^= value >> 32;
+    value
+}
+#[inline(always)]
+pub(crate) unsafe fn hash_short_prefix(input_ptr: *const u8, len: usize) -> u64 {
+    if len > 8 {
+        let first: u64 = unsafe { u64::from_le(ptr::read_unaligned(input_ptr.cast::<u64>())) };
+        let last: u64 =
+            unsafe { u64::from_le(ptr::read_unaligned(input_ptr.add(len - 8).cast::<u64>())) };
+        let low: u64 = XXH3_SECRET_9_16_LO ^ first;
+        let high: u64 = XXH3_SECRET_9_16_HI ^ last;
+        let mul_result: u128 = (low as u128).wrapping_mul(high as u128);
+        let acc: u64 = (len as u64)
+            .wrapping_add(low.swap_bytes())
+            .wrapping_add(high)
+            .wrapping_add((mul_result as u64) ^ ((mul_result >> 64) as u64));
+        return avalanche_xxh3(acc);
+    }
+    if len >= 4 {
+        let first: u32 = unsafe { u32::from_le(ptr::read_unaligned(input_ptr.cast::<u32>())) };
+        let last: u32 =
+            unsafe { u32::from_le(ptr::read_unaligned(input_ptr.add(len - 4).cast::<u32>())) };
+        let combined: u64 = (last as u64) | ((first as u64) << 32);
+        let mut value: u64 = XXH3_SECRET_4_8 ^ combined;
+        value ^= value.rotate_left(49) ^ value.rotate_left(24);
+        value = value.wrapping_mul(XXH3_PRIME_MX2);
+        value ^= (value >> 35).wrapping_add(len as u64);
+        value = value.wrapping_mul(XXH3_PRIME_MX2);
+        value ^= value >> 28;
+        return value;
+    }
+    if len > 0 {
+        let b0: u32 = unsafe { *input_ptr } as u32;
+        let b_mid: u32 = unsafe { *input_ptr.add(len >> 1) } as u32;
+        let b_last: u32 = unsafe { *input_ptr.add(len - 1) } as u32;
+        let combined: u32 = b_last | ((len as u32) << 8) | (b0 << 16) | (b_mid << 24);
+        return avalanche_xxh64(XXH3_SECRET_1_3 ^ (combined as u64));
+    }
+    XXH3_EMPTY_HASH
+}
+#[cold]
+#[inline(never)]
+pub(crate) fn hash_medium_prefix(bytes: &[u8]) -> u64 {
+    xxhash3_64::Hasher::oneshot(bytes)
 }
 ```
 # Path: hyperlane/performance/README.md
@@ -6933,9 +7090,7 @@ pub(crate) fn send_macro(attr: TokenStream, item: TokenStream, position: Positio
             }
             None => {
                 quote! {
-                    if #context.try_send_response(#stream).await.is_err() {
-                        #stream.send(b"\0").await;
-                    }
+                    let _: () = #context.try_send_response(#stream).await.unwrap();
                 }
             }
         },
@@ -7468,15 +7623,74 @@ fn apply_macro(macro_meta: &Meta, item_stream: TokenStream, position: Position) 
         .to_compile_error()
         .into()
 }
+fn try_parse_set_response_header(meta: &Meta) -> Option<(Expr, Expr)> {
+    let Meta::List(meta_list) = meta else {
+        return None;
+    };
+    let ident: &Ident = meta_list.path.get_ident()?;
+    if ident != INJECTABLE_MACRO_NAME_RESPONSE_HEADER {
+        return None;
+    }
+    let header_data: ResponseHeaderData = parse2(meta_list.tokens.clone()).ok()?;
+    if !matches!(header_data.operation, HeaderOperation::Set) {
+        return None;
+    }
+    Some((header_data.key, header_data.value))
+}
+fn apply_response_header_batch(
+    pairs: &[(Expr, Expr)],
+    item_stream: TokenStream,
+    position: Position,
+) -> TokenStream {
+    inject(position, item_stream, |context: &Ident, _: &Ident| {
+        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
+        let pair_tokens: Vec<proc_macro2::TokenStream> = pairs
+            .iter()
+            .map(|(key, value): &(Expr, Expr)| {
+                quote! {
+                    (
+                        ::core::convert::AsRef::<str>::as_ref(&#key),
+                        ::core::convert::AsRef::<str>::as_ref(&#value),
+                    )
+                }
+            })
+            .collect();
+        quote! {
+            #new_context.get_mut_response().set_headers_batch(&[#(#pair_tokens),*]);
+        }
+    })
+}
 pub(crate) fn prologue_macros_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
     let metas: Punctuated<Meta, Comma> =
         match Punctuated::<Meta, Token![,]>::parse_terminated.parse(attr) {
             Ok(metas) => metas,
             Err(error) => return error.to_compile_error().into(),
         };
+    let meta_list: Vec<&Meta> = metas.iter().collect();
     let mut current_stream: TokenStream = item;
-    for meta in metas.iter().rev() {
-        current_stream = apply_macro(meta, current_stream, Position::Prologue);
+    let mut idx: usize = meta_list.len();
+    while idx > 0 {
+        if let Some(pair) = try_parse_set_response_header(meta_list[idx - 1]) {
+            let mut batch: Vec<(Expr, Expr)> = vec![pair];
+            let mut run_start: usize = idx - 1;
+            while run_start > 0 {
+                if let Some(prev_pair) = try_parse_set_response_header(meta_list[run_start - 1]) {
+                    batch.push(prev_pair);
+                    run_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if batch.len() >= 2 {
+                batch.reverse();
+                current_stream =
+                    apply_response_header_batch(&batch, current_stream, Position::Prologue);
+                idx = run_start;
+                continue;
+            }
+        }
+        idx -= 1;
+        current_stream = apply_macro(meta_list[idx], current_stream, Position::Prologue);
     }
     current_stream
 }
@@ -7486,9 +7700,30 @@ pub(crate) fn epilogue_macros_macro(attr: TokenStream, item: TokenStream) -> Tok
             Ok(metas) => metas,
             Err(error) => return error.to_compile_error().into(),
         };
+    let meta_list: Vec<&Meta> = metas.iter().collect();
     let mut current_stream: TokenStream = item;
-    for meta in metas.iter() {
-        current_stream = apply_macro(meta, current_stream, Position::Epilogue);
+    let mut idx: usize = 0;
+    while idx < meta_list.len() {
+        if let Some(pair) = try_parse_set_response_header(meta_list[idx]) {
+            let mut batch: Vec<(Expr, Expr)> = vec![pair];
+            let mut run_end: usize = idx + 1;
+            while run_end < meta_list.len() {
+                if let Some(next_pair) = try_parse_set_response_header(meta_list[run_end]) {
+                    batch.push(next_pair);
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if batch.len() >= 2 {
+                current_stream =
+                    apply_response_header_batch(&batch, current_stream, Position::Epilogue);
+                idx = run_end;
+                continue;
+            }
+        }
+        current_stream = apply_macro(meta_list[idx], current_stream, Position::Epilogue);
+        idx += 1;
     }
     current_stream
 }
@@ -7527,8 +7762,7 @@ pub(crate) fn generate_http_stream(
         }
         None => {
             quote! {
-                while let Ok(_request) = #stream.#method_ident().await {
-                    #context.set_request(_request);
+                while #stream.try_fill_http_request(#context.get_mut_request()).await.is_ok() {
                     #(#stmts)*
                 }
                 ::hyperlane::Status::Continue
@@ -8157,13 +8391,21 @@ where
             Ok(stream) => {
                 let after_code: proc_macro2::TokenStream = after_fn(&context, &stream);
                 let stmts: &Vec<Stmt> = &block.stmts;
-                let (leading_stmts, tail_expr) = if let Some((last, leading)) = stmts.split_last() {
+                let (leading_stmts, tail_expr, tail_is_trivial): (
+                    &[Stmt],
+                    Option<proc_macro2::TokenStream>,
+                    bool,
+                ) = if let Some((last, leading)) = stmts.split_last() {
                     match last {
-                        Stmt::Expr(expr, None) => (leading, Some(quote! { #expr })),
-                        _ => (stmts.as_slice(), None),
+                        Stmt::Expr(expr, None) => {
+                            let trivial: bool = matches!(expr, Expr::Lit(_))
+                                || matches!(expr, Expr::Path(path) if path.path.segments.len() >= 2);
+                            (leading, Some(quote! { #expr }), trivial)
+                        }
+                        _ => (stmts.as_slice(), None, false),
                     }
                 } else {
-                    (stmts.as_slice(), None)
+                    (stmts.as_slice(), None, false)
                 };
                 let normalized_leading: Vec<proc_macro2::TokenStream> = leading_stmts
                     .iter()
@@ -8179,6 +8421,14 @@ where
                             #(#normalized_leading)*
                             #expr;
                             #after_code
+                        }
+                    },
+                    Some(expr) if tail_is_trivial => quote! {
+                        #(#attrs)*
+                        #vis #sig {
+                            #(#normalized_leading)*
+                            #after_code
+                            #expr
                         }
                     },
                     Some(expr) => quote! {
@@ -8368,9 +8618,12 @@ pub(crate) fn create_protocol_check(
 ) -> impl FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream {
     let upgrade_type_str: String = upgrade_type.to_string();
     move |context: &Ident, _: &Ident| {
-        let check_fn: Ident = Ident::new(&format!("is_{upgrade_type_str}"), context.span());
+        let check_fn: Ident = Ident::new(
+            &format!("is_{upgrade_type_str}_upgrade_type"),
+            context.span(),
+        );
         quote! {
-            if !#context.get_request().get_upgrade_type().#check_fn() {
+            if !#context.get_request().#check_fn() {
                 return ::hyperlane::Status::Continue;
             }
         }
@@ -8427,38 +8680,27 @@ pub(crate) fn methods_macro(
     position: Position,
 ) -> TokenStream {
     let methods: RequestMethods = parse_macro_input!(attr as RequestMethods);
-    let input_fn: ItemFn = parse_macro_input!(item as ItemFn);
-    let sig: &Signature = &input_fn.sig;
-    match parse_context_from_signature(sig) {
-        Ok(context) => {
-            let method_checks: Vec<proc_macro2::TokenStream> = methods
-                .methods
-                .iter()
-                .map(|method: &Ident| {
-                    let method_str: String = method.to_string();
-                    let check_fn: Ident = Ident::new(&format!("is_{method_str}"), method.span());
-                    quote! {
-                        __hyperlane_method.#check_fn()
-                    }
-                })
-                .collect();
-            inject(
-                position,
-                TokenStream::from(quote! { #input_fn }),
-                |_: &Ident, _: &Ident| {
-                    quote! {
-                        if {
-                            let __hyperlane_method: &::hyperlane::Method = #context.get_request().get_method();
-                            !(#(#method_checks)||*)
-                        } {
-                            return ::hyperlane::Status::Continue;
-                        }
-                    }
-                },
-            )
+    let method_checks: Vec<proc_macro2::TokenStream> = methods
+        .methods
+        .iter()
+        .map(|method: &Ident| {
+            let method_str: String = method.to_string();
+            let check_fn: Ident = Ident::new(&format!("is_{method_str}"), method.span());
+            quote! {
+                __hyperlane_method.#check_fn()
+            }
+        })
+        .collect();
+    inject(position, item, |context: &Ident, _: &Ident| {
+        quote! {
+            if {
+                let __hyperlane_method: &::hyperlane::Method = #context.get_request().get_method();
+                !(#(#method_checks)||*)
+            } {
+                return ::hyperlane::Status::Continue;
+            }
         }
-        Err(err) => err.to_compile_error().into(),
-    }
+    })
 }
 macro_rules! impl_http_method_macro {
     ($name:ident, $submit_name:ident, $method:ident) => {
@@ -9063,6 +9305,34 @@ pub(crate) fn request_body_json_macro(
         }
     })
 }
+fn try_preformat_external_attr_key(key_expr: &Expr) -> Option<String> {
+    let Expr::Lit(expr_lit) = key_expr else {
+        return None;
+    };
+    let Lit::Str(lit_str) = &expr_lit.lit else {
+        return None;
+    };
+    let raw: String = lit_str.value();
+    if raw.starts_with("__") {
+        return None;
+    }
+    if !raw
+        .bytes()
+        .all(|b: u8| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+    {
+        return None;
+    }
+    Some(format!("External(\"{raw}\")"))
+}
+fn lower_header_key_tokens(key_expr: &Expr) -> proc_macro2::TokenStream {
+    if let Expr::Lit(expr_lit) = key_expr
+        && let Lit::Str(lit_str) = &expr_lit.lit
+    {
+        let lowered: String = lit_str.value().to_ascii_lowercase();
+        return quote! { #lowered };
+    }
+    quote! { #key_expr }
+}
 pub(crate) fn try_get_attribute_macro(
     attr: TokenStream,
     item: TokenStream,
@@ -9074,8 +9344,20 @@ pub(crate) fn try_get_attribute_macro(
             .params
             .iter()
             .map(|(key_name, variable, type_name): &(Expr, Ident, Type)| {
-                quote! {
-                    let #variable: Option<#type_name> = #context.try_get_attribute(&#key_name);
+                if let Some(preformatted) = try_preformat_external_attr_key(key_name) {
+                    quote! {
+                        let #variable: Option<#type_name> = #context
+                            .get_attributes()
+                            .get(#preformatted)
+                            .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
+                                __hyperlane_attr.downcast_ref::<#type_name>()
+                            })
+                            .cloned();
+                    }
+                } else {
+                    quote! {
+                        let #variable: Option<#type_name> = #context.try_get_attribute(&#key_name);
+                    }
                 }
             })
             .collect();
@@ -9095,8 +9377,21 @@ pub(crate) fn attribute_macro(
             .params
             .iter()
             .map(|(key_name, variable, type_name): &(Expr, Ident, Type)| {
-                quote! {
-                    let #variable: #type_name = #context.get_attribute(&#key_name);
+                if let Some(preformatted) = try_preformat_external_attr_key(key_name) {
+                    quote! {
+                        let #variable: #type_name = #context
+                            .get_attributes()
+                            .get(#preformatted)
+                            .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
+                                __hyperlane_attr.downcast_ref::<#type_name>()
+                            })
+                            .cloned()
+                            .unwrap();
+                    }
+                } else {
+                    quote! {
+                        let #variable: #type_name = #context.get_attribute(&#key_name);
+                    }
                 }
             })
             .collect();
@@ -9322,11 +9617,16 @@ pub(crate) fn try_get_request_header_macro(
 ) -> TokenStream {
     let multi_header: MultiHeaderData = parse_macro_input!(attr as MultiHeaderData);
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_header.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#key_name);
-            }
-        }).collect();
+        let statements: Vec<proc_macro2::TokenStream> = multi_header
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                let lowered: proc_macro2::TokenStream = lower_header_key_tokens(key_name);
+                quote! {
+                    let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#lowered);
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }
@@ -9339,11 +9639,16 @@ pub(crate) fn request_header_macro(
 ) -> TokenStream {
     let multi_header: MultiHeaderData = parse_macro_input!(attr as MultiHeaderData);
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_header.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: ::std::string::String = #context.get_request().get_header_back(#key_name);
-            }
-        }).collect();
+        let statements: Vec<proc_macro2::TokenStream> = multi_header
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                let lowered: proc_macro2::TokenStream = lower_header_key_tokens(key_name);
+                quote! {
+                    let #variable: ::std::string::String = #context.get_request().get_header_back(#lowered);
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }
@@ -9374,11 +9679,45 @@ pub(crate) fn try_get_request_cookie_macro(
 ) -> TokenStream {
     let multi_cookie: MultiCookieData = parse_macro_input!(attr as MultiCookieData);
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_cookie.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: Option<::std::string::String> = #context.get_request().try_get_cookie(#key_name);
-            }
-        }).collect();
+        if multi_cookie.params.len() >= 2 {
+            let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+                .params
+                .iter()
+                .map(|(key_name, variable): &(Expr, Ident)| {
+                    quote! {
+                        let #variable: Option<::std::string::String> =
+                            __hyperlane_cookie_values.and_then(
+                                |__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| {
+                                    let __hyperlane_key: &str =
+                                        ::core::convert::AsRef::<str>::as_ref(&#key_name);
+                                    for __hyperlane_hdr in __hyperlane_vals {
+                                        if let Some(__hyperlane_found) =
+                                            ::hyperlane::Cookie::find_value(__hyperlane_hdr, __hyperlane_key)
+                                        {
+                                            return Some(::std::borrow::ToOwned::to_owned(__hyperlane_found));
+                                        }
+                                    }
+                                    None
+                                },
+                            );
+                    }
+                })
+                .collect();
+            return quote! {
+                let __hyperlane_cookie_values: Option<&::std::collections::VecDeque<::std::string::String>> =
+                    #context.get_request().get_headers().get(::hyperlane::COOKIE);
+                #(#statements)*
+            };
+        }
+        let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                quote! {
+                    let #variable: Option<::std::string::String> = #context.get_request().try_get_cookie(#key_name);
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }
@@ -9391,11 +9730,47 @@ pub(crate) fn request_cookie_macro(
 ) -> TokenStream {
     let multi_cookie: MultiCookieData = parse_macro_input!(attr as MultiCookieData);
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_cookie.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: ::std::string::String = #context.get_request().get_cookie(#key_name);
-            }
-        }).collect();
+        if multi_cookie.params.len() >= 2 {
+            let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+                .params
+                .iter()
+                .map(|(key_name, variable): &(Expr, Ident)| {
+                    quote! {
+                        let #variable: ::std::string::String =
+                            __hyperlane_cookie_values
+                                .and_then(
+                                    |__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| {
+                                        let __hyperlane_key: &str =
+                                            ::core::convert::AsRef::<str>::as_ref(&#key_name);
+                                        for __hyperlane_hdr in __hyperlane_vals {
+                                            if let Some(__hyperlane_found) =
+                                                ::hyperlane::Cookie::find_value(__hyperlane_hdr, __hyperlane_key)
+                                            {
+                                                return Some(::std::borrow::ToOwned::to_owned(__hyperlane_found));
+                                            }
+                                        }
+                                        None
+                                    },
+                                )
+                                .unwrap();
+                    }
+                })
+                .collect();
+            return quote! {
+                let __hyperlane_cookie_values: Option<&::std::collections::VecDeque<::std::string::String>> =
+                    #context.get_request().get_headers().get(::hyperlane::COOKIE);
+                #(#statements)*
+            };
+        }
+        let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                quote! {
+                    let #variable: ::std::string::String = #context.get_request().get_cookie(#key_name);
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }
@@ -12503,7 +12878,7 @@ use std::{
     cell::{RefCell, RefMut},
     future::poll_fn,
     mem::MaybeUninit,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     slice,
     str::from_utf8_unchecked,
     sync::{
@@ -13789,25 +14164,10 @@ pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
             .all(|byte: &u8| HEADER_NAME_TOKEN_TABLE[usize::from(*byte)])
 }
 #[inline(always)]
-pub(crate) fn validate_header_name_lower(name: &[u8]) -> Option<bool> {
-    if name.is_empty() {
-        return None;
-    }
-    let mut has_upper: bool = false;
-    for &byte in name {
-        if !HEADER_NAME_TOKEN_TABLE[usize::from(byte)] {
-            return None;
-        }
-        if byte.is_ascii_uppercase() {
-            has_upper = true;
-        }
-    }
-    Some(!has_upper)
-}
-#[inline(always)]
-pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
+pub(crate) fn validate_header_value_ascii(value: &[u8]) -> Option<bool> {
     let len: usize = value.len();
     let mut idx: usize = 0;
+    let mut high_or: u8 = 0;
     if len >= 8 {
         while idx + 8 <= len {
             let chunk: [u8; 8] = [
@@ -13828,8 +14188,9 @@ pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
             if non_printable != 0 {
                 for &byte in &chunk {
                     if byte.is_ascii_control() && byte != TAB_U8 {
-                        return false;
+                        return None;
                     }
+                    high_or |= byte;
                 }
             }
             idx += 8;
@@ -13838,11 +14199,16 @@ pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
     while idx < len {
         let byte: u8 = value[idx];
         if byte.is_ascii_control() && byte != TAB_U8 {
-            return false;
+            return None;
         }
+        high_or |= byte;
         idx += 1;
     }
-    true
+    Some((high_or & 0x80) == 0)
+}
+#[inline(always)]
+pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
+    validate_header_value_ascii(value).is_some()
 }
 pub(crate) fn validate_request_headers(
     headers: &HashMap<String, String>,
@@ -14108,18 +14474,28 @@ pub(crate) fn parse_final_response_head(
         if line.is_empty() {
             break;
         }
-        let separator: usize = line
-            .iter()
-            .position(|byte: &u8| *byte == COLON_U8)
-            .ok_or_else(|| RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()))?;
-        let name: &[u8] = &line[..separator];
-        let raw_value: &[u8] = &line[separator + 1..];
-        let Some(already_lower) = validate_header_name_lower(name) else {
-            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
-        };
-        if !is_valid_header_value(raw_value) {
+        let mut separator: usize = line.len();
+        let mut has_upper: bool = false;
+        for (scan_idx, &byte) in line.iter().enumerate() {
+            if byte == COLON_U8 {
+                separator = scan_idx;
+                break;
+            }
+            if !HEADER_NAME_TOKEN_TABLE[usize::from(byte)] {
+                return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+            }
+            if byte.is_ascii_uppercase() {
+                has_upper = true;
+            }
+        }
+        if separator == 0 || separator == line.len() {
             return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
         }
+        let name: &[u8] = &line[..separator];
+        let raw_value: &[u8] = &line[separator + 1..];
+        let Some(is_ascii_val) = validate_header_value_ascii(raw_value) else {
+            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        };
         let trimmed_value: &[u8] = raw_value.trim_ascii();
         match name.len() {
             14 if !is_head && name.eq_ignore_ascii_case(cl_name) => {
@@ -14152,23 +14528,27 @@ pub(crate) fn parse_final_response_head(
             }
             _ => {}
         }
-        if !is_interim
-            && separator > 0
-            && separator + 1 < line.len()
-            && let (Ok(key_str), Ok(val_str)) = (from_utf8(name), from_utf8(trimmed_value))
-        {
-            let key_owned: String = if already_lower {
-                key_str.to_owned()
+        if !is_interim && separator + 1 < line.len() {
+            let val_opt: Option<&str> = if is_ascii_val {
+                Some(unsafe { from_utf8_unchecked(trimmed_value) })
             } else {
-                key_str.to_ascii_lowercase()
+                from_utf8(trimmed_value).ok()
             };
-            if key_owned == SET_COOKIE
-                && let Some(existing) = headers.get_mut(SET_COOKIE)
-            {
-                existing.push(SET_COOKIE_DELIMITER);
-                existing.push_str(val_str);
-            } else {
-                headers.insert(key_owned, val_str.to_owned());
+            if let Some(val_str) = val_opt {
+                let key_str: &str = unsafe { from_utf8_unchecked(name) };
+                let key_owned: String = if !has_upper {
+                    key_str.to_owned()
+                } else {
+                    key_str.to_ascii_lowercase()
+                };
+                if key_owned == SET_COOKIE
+                    && let Some(existing) = headers.get_mut(SET_COOKIE)
+                {
+                    existing.push(SET_COOKIE_DELIMITER);
+                    existing.push_str(val_str);
+                } else {
+                    headers.insert(key_owned, val_str.to_owned());
+                }
             }
         }
         if end == headers_bytes.len() {
@@ -14957,6 +15337,9 @@ pub struct RequestBuilder {
 use super::*;
 pub(crate) type ReadOnceResult =
     Result<(HttpResponse, Option<Vec<u8>>, bool), (RequestError, usize)>;
+pub(crate) type FastReadSuccess = (HttpResponse, Option<Vec<u8>>, bool);
+pub(crate) type FastReadFallback = (Option<Vec<u8>>, Option<RequestError>);
+pub(crate) type FastReadOutcome = Result<Option<FastReadSuccess>, FastReadFallback>;
 ```
 # Path: hyperlane/request/src/request/http_request/impl.rs
 ```rust
@@ -15729,10 +16112,16 @@ impl HttpRequest {
                 )
             };
             let write_res: Result<(), RequestError> = match stream.write_all(request_bytes).await {
-                Ok(()) => stream
-                    .flush()
-                    .await
-                    .map_err(|e: io::Error| RequestError::Request(e.to_string())),
+                Ok(()) => {
+                    if matches!(stream, AsyncClientTransport::Tcp(_)) {
+                        Ok(())
+                    } else {
+                        stream
+                            .flush()
+                            .await
+                            .map_err(|e: io::Error| RequestError::Request(e.to_string()))
+                    }
+                }
                 Err(error) => Err(RequestError::Request(error.to_string())),
             };
             if let Err(error) = write_res {
@@ -15770,7 +16159,16 @@ impl HttpRequest {
         let clean_host: &str = Self::strip_ipv6_brackets(host);
         let connect_ms: u64 = self.effective_connect_timeout_ms();
         let io_timeout_ms: u64 = self.get_config().get_timeout();
-        let tcp: TcpStream = if connect_ms > 0 {
+        let tcp: TcpStream = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            let addr: SocketAddr = SocketAddr::new(ip, port);
+            if connect_ms > 0 {
+                TcpStream::connect_timeout(&addr, Duration::from_millis(connect_ms))
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            } else {
+                TcpStream::connect(addr)
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            }
+        } else if connect_ms > 0 {
             let connect_dur: Duration = Duration::from_millis(connect_ms);
             let addrs: Vec<SocketAddr> = (clean_host, port)
                 .to_socket_addrs()
@@ -15818,20 +16216,38 @@ impl HttpRequest {
         host: &str,
         port: u16,
     ) -> Result<tokio::net::TcpStream, RequestError> {
-        let clean_host: String = Self::strip_ipv6_brackets(host).to_owned();
+        let clean_host: &str = Self::strip_ipv6_brackets(host);
         let connect_ms: u64 = self.effective_connect_timeout_ms();
-        let tcp: tokio::net::TcpStream = if connect_ms > 0 {
-            tokio::time::timeout(
-                Duration::from_millis(connect_ms),
-                tokio::net::TcpStream::connect((clean_host, port)),
-            )
-            .await
-            .map_err(|_| RequestError::ReadTimeout(HttpStatus::RequestTimeout))?
-            .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
-        } else {
-            tokio::net::TcpStream::connect((clean_host, port))
+        let tcp: tokio::net::TcpStream = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            let addr: SocketAddr = SocketAddr::new(ip, port);
+            if connect_ms > 0 {
+                tokio::time::timeout(
+                    Duration::from_millis(connect_ms),
+                    tokio::net::TcpStream::connect(addr),
+                )
                 .await
+                .map_err(|_| RequestError::ReadTimeout(HttpStatus::RequestTimeout))?
                 .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            } else {
+                tokio::net::TcpStream::connect(addr)
+                    .await
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            }
+        } else {
+            let owned_host: String = clean_host.to_owned();
+            if connect_ms > 0 {
+                tokio::time::timeout(
+                    Duration::from_millis(connect_ms),
+                    tokio::net::TcpStream::connect((owned_host, port)),
+                )
+                .await
+                .map_err(|_| RequestError::ReadTimeout(HttpStatus::RequestTimeout))?
+                .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            } else {
+                tokio::net::TcpStream::connect((owned_host, port))
+                    .await
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            }
         };
         let _: Result<(), io::Error> = tcp.set_nodelay(true);
         Ok(tcp)
@@ -16199,13 +16615,120 @@ impl HttpRequest {
         disable_keep_alive: bool,
     ) -> ReadOnceResult {
         let buffer_size: usize = self.effective_buffer_size();
-        let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
+        let fast_outcome: FastReadOutcome = poll_fn(|cx: &mut Context<'_>| {
+            let mut stack: [MaybeUninit<u8>; ASYNC_READ_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; ASYNC_READ_STACK_CAP];
+            let mut read_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack);
+            match Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    Poll::Ready(Err((None, Some(RequestError::Request(error.to_string())))))
+                }
+                Poll::Ready(Ok(())) => {
+                    let filled: &[u8] = read_buf.filled();
+                    let first_n: usize = filled.len();
+                    if first_n == 0 {
+                        return Poll::Ready(Ok(None));
+                    }
+                    if let Some(pos) = find_double_crlf(filled, 0) {
+                        let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
+                        if head_end <= MAX_RESPONSE_HEAD_BYTES
+                            && let Ok(Some(parsed_head)) =
+                                parse_final_response_head(&filled[..head_end], head_end, is_head)
+                            && let ResponseFraming::Fixed(len) = parsed_head.framing
+                            && first_n >= head_end + len
+                        {
+                            let body_slice: &[u8] = &filled[head_end..first_n];
+                            let has_trailing: bool = body_slice.len() != len;
+                            let body: Vec<u8> = if len == 0 {
+                                Vec::new()
+                            } else {
+                                body_slice[..len].to_vec()
+                            };
+                            let reusable: bool = !disable_keep_alive
+                                && !has_trailing
+                                && parsed_head.allows_keep_alive;
+                            let response: HttpResponse = HttpResponse {
+                                version: parsed_head.version,
+                                status_code: parsed_head.status_code,
+                                reason_phrase: parsed_head.reason_phrase,
+                                headers: parsed_head.headers,
+                                body,
+                            };
+                            return Poll::Ready(Ok(Some((
+                                response,
+                                parsed_head.redirect_url,
+                                reusable,
+                            ))));
+                        }
+                    }
+                    let mut spill: Vec<u8> = take_client_buffer(buffer_size.max(8192).max(first_n));
+                    spill.extend_from_slice(filled);
+                    Poll::Ready(Err((Some(spill), None)))
+                }
+            }
+        })
+        .await;
+        let mut response_bytes: Vec<u8> = match fast_outcome {
+            Ok(Some(done)) => return Ok(done),
+            Ok(None) => {
+                return Err((
+                    RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                    0,
+                ));
+            }
+            Err((None, Some(err))) => return Err((err, 0)),
+            Err((Some(spill), _)) => spill,
+            Err((None, None)) => take_client_buffer(buffer_size.max(8192)),
+        };
         let mut head: Option<ParsedFinalHead> = None;
         let mut chunked: Option<ChunkedDecoder> = None;
         let mut interim_count: usize = 0;
-        let mut total_read: usize = 0;
+        let mut total_read: usize = response_bytes.len();
         let mut read_error: Option<RequestError> = None;
-        loop {
+        match find_parsed_final_head(&mut response_bytes, 0, is_head, &mut interim_count) {
+            Ok(found) => {
+                if let Some(ref parsed) = found
+                    && parsed.framing == ResponseFraming::Chunked
+                {
+                    chunked = Some(ChunkedDecoder::new());
+                }
+                head = found;
+            }
+            Err(error) => read_error = Some(error),
+        }
+        let mut already_done: bool = false;
+        if read_error.is_none()
+            && let Some(ref parsed) = head
+        {
+            let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+            match parsed.framing {
+                ResponseFraming::Fixed(length) => {
+                    if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                        read_error =
+                            Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                    } else if body_slice.len() >= length {
+                        already_done = true;
+                    }
+                }
+                ResponseFraming::Chunked => {
+                    if let Some(ref mut decoder) = chunked {
+                        match decoder.advance(body_slice) {
+                            Ok(true) => already_done = true,
+                            Ok(false) => {}
+                            Err(error) => read_error = Some(error),
+                        }
+                    }
+                }
+                ResponseFraming::Close => {
+                    if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                        read_error =
+                            Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                    }
+                }
+            }
+        }
+        while read_error.is_none() && !already_done {
             if response_bytes.capacity() - response_bytes.len() < buffer_size.min(4096) {
                 let new_cap: usize = calculate_buffer_capacity(
                     &response_bytes,
@@ -17770,7 +18293,7 @@ async fn run_h2_request_on_sender(
             }
             if body.is_empty() && recv_stream.is_end_stream() {
                 let release_len: usize = chunk.len();
-                body = chunk.to_vec();
+                body = Vec::from(chunk);
                 let _: Result<(), h2::Error> =
                     recv_stream.flow_control().release_capacity(release_len);
                 break;
@@ -18027,7 +18550,9 @@ impl<T> H1PoolStripe<T> {
 impl<T> StripedH1Pool<T> {
     pub(crate) fn new() -> Self {
         Self {
-            stripes: array::from_fn(|_: usize| Mutex::new(H1PoolStripe::new())),
+            stripes: array::from_fn(|_: usize| CachePaddedStripe {
+                lock: Mutex::new(H1PoolStripe::new()),
+            }),
             non_empty_mask: AtomicU64::new(0),
         }
     }
@@ -18037,7 +18562,7 @@ impl<T> StripedH1Pool<T> {
             stripes,
             non_empty_mask,
         } = self;
-        let Ok(mut stripe) = stripes[stripe_idx].lock() else {
+        let Ok(mut stripe) = stripes[stripe_idx].lock.lock() else {
             return None;
         };
         if stripe.total == 0 {
@@ -18111,7 +18636,7 @@ impl<T> StripedH1Pool<T> {
         let mut locked: Option<MutexGuard<'_, H1PoolStripe<T>>> = None;
         for probe in 0..H1_POOL_PROBE_ATTEMPTS {
             let idx: usize = (pref + probe) & (H1_POOL_STRIPES - 1);
-            if let Ok(guard) = stripes[idx].try_lock() {
+            if let Ok(guard) = stripes[idx].lock.try_lock() {
                 chosen_idx = idx;
                 locked = Some(guard);
                 break;
@@ -18119,7 +18644,7 @@ impl<T> StripedH1Pool<T> {
         }
         let mut stripe: MutexGuard<'_, H1PoolStripe<T>> = match locked {
             Some(guard) => guard,
-            None => match stripes[pref].lock() {
+            None => match stripes[pref].lock.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
             },
@@ -18175,13 +18700,16 @@ impl<T> StripedH1Pool<T> {
             idle_since: now,
         });
         *total += 1;
-        non_empty_mask.fetch_or(1u64 << chosen_idx, Ordering::Release);
+        let bit: u64 = 1u64 << chosen_idx;
+        if (non_empty_mask.load(Ordering::Relaxed) & bit) == 0 {
+            non_empty_mask.fetch_or(bit, Ordering::Release);
+        }
     }
     #[cfg(test)]
     pub(crate) fn contains_port(&self, port: u16) -> bool {
         let Self { stripes, .. } = self;
         for stripe_lock in stripes {
-            if let Ok(stripe) = stripe_lock.lock()
+            if let Ok(stripe) = stripe_lock.lock.lock()
                 && stripe
                     .entries
                     .iter()
@@ -18198,7 +18726,7 @@ impl<T> StripedH1Pool<T> {
             stripes,
             non_empty_mask,
         } = self;
-        if let Ok(mut stripe) = stripes[0].lock() {
+        if let Ok(mut stripe) = stripes[0].lock.lock() {
             let mut queue: VecDeque<PooledConn<T>> = VecDeque::new();
             queue.push_back(conn);
             stripe.entries.push((key, queue));
@@ -18228,24 +18756,29 @@ use super::*;
 pub(crate) static ASYNC_H1_POOL: OnceLock<StripedH1Pool<AsyncClientTransport>> = OnceLock::new();
 pub(crate) static SYNC_H1_POOL: OnceLock<StripedH1Pool<SyncClientTransport>> = OnceLock::new();
 pub(crate) static ASYNC_H2_POOL: OnceLock<RwLock<H2PoolList>> = OnceLock::new();
+pub(crate) static H2_POOL_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static NEXT_H1_STRIPE_ID: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     pub(crate) static WORKER_H1_STRIPE: usize =
         NEXT_H1_STRIPE_ID.fetch_add(1, Ordering::Relaxed) & (H1_POOL_STRIPES - 1);
     pub(crate) static CLIENT_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     pub(crate) static SYNC_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static H2_LOCAL_CACHE: RefCell<(u64, H2PoolList)> =
+        const { RefCell::new((0, Vec::new())) };
 }
 ```
 # Path: hyperlane/request/src/pool/const.rs
 ```rust
 pub(crate) const H1_POOL_STRIPES: usize = 16;
-pub(crate) const POOL_MAX_IDLE_PER_STRIPE_HOST: usize = 16;
-pub(crate) const POOL_MAX_IDLE_PER_STRIPE: usize = 64;
-pub(crate) const POOL_MAX_IDLE_TOTAL: usize = 1024;
-pub(crate) const H1_POOL_PROBE_ATTEMPTS: usize = 4;
 pub(crate) const POOL_IDLE_TTL_SECS: u64 = 60;
+pub(crate) const POOL_MAX_IDLE_TOTAL: usize = 1024;
+pub(crate) const ASYNC_READ_STACK_CAP: usize = 4 * 1024;
+pub(crate) const H1_POOL_PROBE_ATTEMPTS: usize = 4;
+pub(crate) const POOL_MAX_IDLE_PER_STRIPE: usize = 64;
 pub(crate) const CLIENT_MAX_POOLED_BUFFERS: usize = 32;
+pub(crate) const H2_LOCAL_CACHE_MAX_ENTRIES: usize = 32;
 pub(crate) const CLIENT_MAX_POOLED_BUFFER_CAP: usize = 64 * 1024;
+pub(crate) const POOL_MAX_IDLE_PER_STRIPE_HOST: usize = 16;
 ```
 # Path: hyperlane/request/src/pool/mod.rs
 ```rust
@@ -18297,8 +18830,12 @@ pub(crate) struct H1PoolStripe<T> {
     pub(crate) entries: Vec<H1StripeEntry<T>>,
     pub(crate) total: usize,
 }
+#[repr(align(64))]
+pub(crate) struct CachePaddedStripe<T> {
+    pub(crate) lock: Mutex<H1PoolStripe<T>>,
+}
 pub(crate) struct StripedH1Pool<T> {
-    pub(crate) stripes: [Mutex<H1PoolStripe<T>>; H1_POOL_STRIPES],
+    pub(crate) stripes: [CachePaddedStripe<T>; H1_POOL_STRIPES],
     pub(crate) non_empty_mask: AtomicU64,
 }
 ```
@@ -18454,11 +18991,39 @@ pub(crate) fn put_sync_h1_conn(
 }
 #[inline(always)]
 pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>> {
+    let generation: u64 = H2_POOL_GEN.load(Ordering::Acquire);
+    let local_hit: Option<SendRequest<Bytes>> =
+        H2_LOCAL_CACHE.with(|cache: &RefCell<(u64, H2PoolList)>| {
+            let mut guard: RefMut<'_, (u64, H2PoolList)> = cache.borrow_mut();
+            if guard.0 != generation {
+                guard.0 = generation;
+                guard.1.clear();
+                return None;
+            }
+            guard
+                .1
+                .iter()
+                .find(|(k, _): &&(PoolKey, SendRequest<Bytes>)| {
+                    pool_key_matches(
+                        k,
+                        lookup.is_https,
+                        lookup.host,
+                        lookup.port,
+                        lookup.proxy,
+                        lookup.root_fp,
+                        0,
+                    )
+                })
+                .map(|(_, sender): &(PoolKey, SendRequest<Bytes>)| sender.clone())
+        });
+    if local_hit.is_some() {
+        return local_hit;
+    }
     let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
     let Ok(entries) = lock.read() else {
         return None;
     };
-    entries
+    let found: Option<(PoolKey, SendRequest<Bytes>)> = entries
         .iter()
         .find(|(k, _): &&(PoolKey, SendRequest<Bytes>)| {
             pool_key_matches(
@@ -18471,7 +19036,21 @@ pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>
                 0,
             )
         })
-        .map(|(_, sender): &(PoolKey, SendRequest<Bytes>)| sender.clone())
+        .map(|(k, sender): &(PoolKey, SendRequest<Bytes>)| (k.clone(), sender.clone()));
+    drop(entries);
+    if let Some((key, sender)) = found {
+        H2_LOCAL_CACHE.with(|cache: &RefCell<(u64, H2PoolList)>| {
+            let mut guard: RefMut<'_, (u64, H2PoolList)> = cache.borrow_mut();
+            if guard.0 == generation {
+                if guard.1.len() >= H2_LOCAL_CACHE_MAX_ENTRIES {
+                    guard.1.clear();
+                }
+                guard.1.push((key, sender.clone()));
+            }
+        });
+        return Some(sender);
+    }
+    None
 }
 pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) {
     let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
@@ -18494,6 +19073,7 @@ pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) 
             })
     {
         *existing = sender;
+        H2_POOL_GEN.fetch_add(1, Ordering::Release);
         return;
     }
     if entries.len() >= POOL_MAX_IDLE_TOTAL {
@@ -18508,6 +19088,7 @@ pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) 
         0,
     );
     entries.push((key, sender));
+    H2_POOL_GEN.fetch_add(1, Ordering::Release);
 }
 pub(crate) fn remove_h2_sender(lookup: PoolLookup<'_>) {
     let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
@@ -18527,6 +19108,7 @@ pub(crate) fn remove_h2_sender(lookup: PoolLookup<'_>) {
             })
     {
         let _: (PoolKey, SendRequest<Bytes>) = entries.swap_remove(pos);
+        H2_POOL_GEN.fetch_add(1, Ordering::Release);
     }
 }
 #[inline(always)]
@@ -25359,10 +25941,25 @@ impl Response {
     }
     #[inline(always)]
     fn push_header(response_bytes: &mut Vec<u8>, key: &str, value: &str) {
-        response_bytes.extend_from_slice(key.as_bytes());
-        response_bytes.extend_from_slice(COLON.as_bytes());
-        response_bytes.extend_from_slice(value.as_bytes());
-        response_bytes.extend_from_slice(HTTP_BR.as_bytes());
+        let key_bytes: &[u8] = key.as_bytes();
+        let val_bytes: &[u8] = value.as_bytes();
+        let key_len: usize = key_bytes.len();
+        let val_len: usize = val_bytes.len();
+        let total: usize = key_len + 1 + val_len + 2;
+        let base: usize = response_bytes.len();
+        response_bytes.reserve(total);
+        unsafe {
+            let mut dst: *mut u8 = response_bytes.as_mut_ptr().add(base);
+            ptr::copy_nonoverlapping(key_bytes.as_ptr(), dst, key_len);
+            dst = dst.add(key_len);
+            dst.write(COLON_U8);
+            dst = dst.add(1);
+            ptr::copy_nonoverlapping(val_bytes.as_ptr(), dst, val_len);
+            dst = dst.add(val_len);
+            dst.write(b'\r');
+            dst.add(1).write(b'\n');
+            response_bytes.set_len(base + total);
+        }
     }
     #[inline(always)]
     pub fn try_get_header<K>(&self, key: K) -> Option<VecDeque<String>>
@@ -26141,6 +26738,9 @@ impl Response {
     #[inline(always)]
     fn populate_default_headers_batch(&mut self, content_type: &str, rendered_len: &str) {
         let headers: &mut ResponseHeaders = self.get_mut_headers();
+        if headers.capacity() < 3 {
+            headers.reserve(3);
+        }
         let pairs: [(&str, &str); 3] = [
             (CONNECTION, KEEP_ALIVE),
             (CONTENT_TYPE, content_type),
@@ -26196,21 +26796,32 @@ pub enum ResponseError {
 ```
 # Path: hyperlane/type/src/response/const.rs
 ```rust
-pub(crate) const FAST_HTTP11_200_LINE: &[u8] = b"HTTP/1.1 200 OK\r\n";
+pub(crate) const DIGITS_200: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+pub(crate) const FAST_CL_PREFIX: &[u8] = b"\r\ncontent-length:";
 pub(crate) const FAST_HTTP2_200_LINE: &[u8] = b"HTTP/2 200 OK\r\n";
 pub(crate) const FAST_HTTP3_200_LINE: &[u8] = b"HTTP/3 200 OK\r\n";
-pub(crate) const FAST_HTTP11_200_CL_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length:";
+pub(crate) const FAST_HTTP11_200_LINE: &[u8] = b"HTTP/1.1 200 OK\r\n";
 pub(crate) const FAST_HTTP2_200_CL_PREFIX: &[u8] = b"HTTP/2 200 OK\r\ncontent-length:";
 pub(crate) const FAST_HTTP3_200_CL_PREFIX: &[u8] = b"HTTP/3 200 OK\r\ncontent-length:";
-pub(crate) const FAST_CONNECTION_KEEP_ALIVE_LINE: &[u8] = b"connection:keep-alive\r\n";
-pub(crate) const FAST_DEFAULT_CONTENT_TYPE_LINE: &[u8] =
-    b"content-type:text/html; charset=utf-8\r\n";
+pub(crate) const FAST_HTTP11_200_CL_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length:";
+pub(crate) const DEFAULT_CONTENT_TYPE_VALUE: &str = "text/html; charset=utf-8";
 pub(crate) const FAST_CONTENT_LENGTH_PREFIX: &[u8] = b"content-length:";
-pub(crate) const FAST_CONTENT_LENGTH_ZERO_LINE: &[u8] = b"content-length:0\r\n";
 pub(crate) const FAST_DEFAULT_HEADERS_SUFFIX: &[u8] =
     b"\r\nconnection:keep-alive\r\ncontent-type:text/html; charset=utf-8\r\n\r\n";
-pub(crate) const FAST_CL_PREFIX: &[u8] = b"\r\ncontent-length:";
-pub(crate) const DEFAULT_CONTENT_TYPE_VALUE: &str = "text/html; charset=utf-8";
+pub(crate) const FAST_CONTENT_LENGTH_ZERO_LINE: &[u8] = b"content-length:0\r\n";
+pub(crate) const FAST_DEFAULT_CONTENT_TYPE_LINE: &[u8] =
+    b"content-type:text/html; charset=utf-8\r\n";
+pub(crate) const FAST_CONNECTION_KEEP_ALIVE_LINE: &[u8] = b"connection:keep-alive\r\n";
 ```
 # Path: hyperlane/type/src/response/mod.rs
 ```rust
@@ -26250,13 +26861,33 @@ pub(crate) fn default_content_type() -> &'static str {
 pub(crate) fn render_length(length: usize, buffer: &mut [u8]) -> &str {
     let mut cursor: usize = buffer.len();
     let mut remaining: usize = length;
-    loop {
+    if remaining < 10 {
         cursor -= 1;
-        buffer[cursor] = (B_48 + remaining % B_10) as u8;
-        remaining /= B_10;
-        if remaining == 0 {
-            break;
-        }
+        buffer[cursor] = (B_48 + remaining) as u8;
+        return unsafe { from_utf8_unchecked(&buffer[cursor..]) };
+    }
+    if remaining < 100 {
+        let pair: usize = remaining * 2;
+        cursor -= 2;
+        buffer[cursor] = DIGITS_200[pair];
+        buffer[cursor + 1] = DIGITS_200[pair + 1];
+        return unsafe { from_utf8_unchecked(&buffer[cursor..]) };
+    }
+    while remaining >= 100 {
+        let pair: usize = (remaining % 100) * 2;
+        remaining /= 100;
+        cursor -= 2;
+        buffer[cursor] = DIGITS_200[pair];
+        buffer[cursor + 1] = DIGITS_200[pair + 1];
+    }
+    if remaining < 10 {
+        cursor -= 1;
+        buffer[cursor] = (B_48 + remaining) as u8;
+    } else {
+        let pair: usize = remaining * 2;
+        cursor -= 2;
+        buffer[cursor] = DIGITS_200[pair];
+        buffer[cursor + 1] = DIGITS_200[pair + 1];
     }
     unsafe { from_utf8_unchecked(&buffer[cursor..]) }
 }
@@ -26349,12 +26980,12 @@ impl CookieBuilder {
         C: AsRef<str>,
     {
         let mut cookie_builder: Self = Self::default();
-        let mut parts: Split<'_, &str> = cookie.as_ref().split(SEMICOLON);
+        let mut parts: Split<'_, char> = cookie.as_ref().split(SEMICOLON_U8 as char);
         let Some(first_part) = parts.next() else {
             return cookie_builder;
         };
         let name_value_pair: &str = first_part.trim();
-        if let Some((name, value)) = name_value_pair.split_once(EQUAL) {
+        if let Some((name, value)) = name_value_pair.split_once(EQUAL_U8 as char) {
             let name: &str = name.trim();
             let value: &str = value.trim();
             if is_cookie_name_valid(name) && !value.bytes().any(is_control_byte) {
@@ -26367,7 +26998,7 @@ impl CookieBuilder {
             if part.is_empty() {
                 continue;
             }
-            if let Some((key, value)) = part.split_once(EQUAL) {
+            if let Some((key, value)) = part.split_once(EQUAL_U8 as char) {
                 let key: &str = key.trim();
                 let value: &str = value.trim();
                 if !is_cookie_attribute_valid(value) {
@@ -26570,12 +27201,12 @@ impl Cookie {
         if target_name.is_empty() || !is_cookie_name_valid(target_name) {
             return None;
         }
-        for part in cookie.split(SEMICOLON) {
+        for part in cookie.split(SEMICOLON_U8 as char) {
             let trimmed: &str = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((name, value)) = trimmed.split_once(EQUAL) {
+            if let Some((name, value)) = trimmed.split_once(EQUAL_U8 as char) {
                 let name: &str = name.trim();
                 if name == target_name {
                     let value: &str = value.trim();
@@ -26603,12 +27234,12 @@ impl Cookie {
             + 1;
         let mut cookies: HashMapXxHash3_64<String, String> =
             HashMap::with_capacity_and_hasher(estimated, BuildHasherDefault::default());
-        for part in cookie_ref.split(SEMICOLON) {
+        for part in cookie_ref.split(SEMICOLON_U8 as char) {
             let part: &str = part.trim();
             if part.is_empty() {
                 continue;
             }
-            if let Some((name, value)) = part.split_once(EQUAL) {
+            if let Some((name, value)) = part.split_once(EQUAL_U8 as char) {
                 let name: &str = name.trim();
                 let value: &str = value.trim();
                 if is_cookie_name_valid(name)
@@ -27137,7 +27768,11 @@ impl Stream {
                 return_read_buffer(buffer);
             }
             self.flush_write_buffer_io().await?;
-            let read_cap: usize = buffer_size.clamp(1, STACK_READ_BUF_SIZE);
+            let read_cap: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
+                STACK_READ_BUF_SIZE
+            } else {
+                buffer_size.clamp(1, STACK_READ_BUF_SIZE)
+            };
             let fast_outcome: FastHttpRead = {
                 let Stream {
                     stream,
@@ -27307,7 +27942,91 @@ impl Stream {
                     start += consumed;
                     pre_parsed_framing = Some(RequestFraming::Chunked);
                 }
-                None => {}
+                None => {
+                    self.flush_write_buffer_io().await?;
+                    if start > 0 {
+                        buffer.copy_within(start..end, 0);
+                        end -= start;
+                        start = 0;
+                    }
+                    let target_len: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
+                        STACK_READ_BUF_SIZE
+                    } else {
+                        buffer_size.max(1)
+                    };
+                    if buffer.len() < target_len {
+                        buffer.resize(target_len, 0);
+                    }
+                    if end < buffer.len() {
+                        let stream_ref: &mut Box<dyn Transport> = self.get_mut_stream();
+                        let filled_delta: usize = future::poll_fn(|cx: &mut Context<'_>| {
+                            let mut read_buf: ReadBuf<'_> = ReadBuf::new(&mut buffer[end..]);
+                            match Pin::new(&mut **stream_ref).poll_read(cx, &mut read_buf) {
+                                Poll::Pending => Poll::Pending,
+                                Poll::Ready(Err(error)) => {
+                                    Poll::Ready(Err(RequestError::from(error)))
+                                }
+                                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                            }
+                        })
+                        .await?;
+                        if filled_delta > 0 {
+                            end += filled_delta;
+                            let Stream {
+                                line_buffer,
+                                line_target_start,
+                                line_target_end,
+                                ..
+                            } = self;
+                            line_buffer.clear();
+                            *line_target_start = 0;
+                            *line_target_end = 0;
+                            match request.parse_http_head_from_slice(
+                                &buffer[..end],
+                                &config,
+                                line_buffer,
+                            )? {
+                                Some((
+                                    RequestFraming::Fixed(content_size),
+                                    consumed,
+                                    t_start,
+                                    t_end,
+                                )) => {
+                                    *line_target_start = t_start;
+                                    *line_target_end = t_end;
+                                    let avail: usize = end - consumed;
+                                    if content_size <= avail {
+                                        if content_size > 0 {
+                                            let body: &mut Vec<u8> = request.get_mut_body();
+                                            body.clear();
+                                            body.extend_from_slice(
+                                                &buffer[consumed..consumed + content_size],
+                                            );
+                                        }
+                                        let next_start: usize = consumed + content_size;
+                                        if next_start < end {
+                                            self.set_leftover(buffer);
+                                            self.set_leftover_start(next_start);
+                                            self.set_leftover_end(end);
+                                        } else {
+                                            return_read_buffer(buffer);
+                                        }
+                                        return Ok(());
+                                    }
+                                    start = consumed;
+                                    pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
+                                }
+                                Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
+                                    *line_target_start = t_start;
+                                    *line_target_end = t_end;
+                                    start = consumed;
+                                    pre_parsed_framing = Some(RequestFraming::Chunked);
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
             }
         }
         self.flush_write_buffer_io().await?;
@@ -27439,12 +28158,68 @@ impl Stream {
         self.set_leftover_end(pending_end);
         Ok(())
     }
+    #[inline(always)]
+    fn try_fill_http_from_leftover(
+        &mut self,
+        request: &mut Request,
+    ) -> Option<Result<(), RequestError>> {
+        let start: usize = self.get_leftover_start();
+        let end: usize = self.get_leftover_end();
+        if start >= end {
+            return None;
+        }
+        request.reset();
+        let config: RequestConfig = *self.get_request_config();
+        let Stream {
+            leftover,
+            leftover_start,
+            leftover_end,
+            line_buffer,
+            line_target_start,
+            line_target_end,
+            ..
+        } = self;
+        line_buffer.clear();
+        *line_target_start = 0;
+        *line_target_end = 0;
+        let slice: &[u8] = &leftover[start..end];
+        match request.parse_http_head_from_slice(slice, &config, line_buffer) {
+            Err(error) => Some(Err(error)),
+            Ok(Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end))) => {
+                let body_start: usize = start + consumed;
+                let avail: usize = end - body_start;
+                if content_size > avail {
+                    return None;
+                }
+                *line_target_start = t_start;
+                *line_target_end = t_end;
+                if content_size > 0 {
+                    let body: &mut Vec<u8> = request.get_mut_body();
+                    body.clear();
+                    body.extend_from_slice(&leftover[body_start..body_start + content_size]);
+                }
+                let next_start: usize = body_start + content_size;
+                if next_start < end {
+                    *leftover_start = next_start;
+                } else {
+                    *leftover_start = 0;
+                    *leftover_end = 0;
+                    return_read_buffer(mem::take(leftover));
+                }
+                Some(Ok(()))
+            }
+            Ok(Some((RequestFraming::Chunked, _, _, _))) | Ok(None) => None,
+        }
+    }
     pub async fn try_fill_http_request(
         &mut self,
         request: &mut Request,
     ) -> Result<(), RequestError> {
         if self.get_closed() {
             return Err(RequestError::ServerClosedConnection(HttpStatus::BadRequest));
+        }
+        if let Some(result) = self.try_fill_http_from_leftover(request) {
+            return result;
         }
         let timeout_ms: u64 = self.get_request_config().get_read_timeout_ms();
         if timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
@@ -27782,6 +28557,21 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
+        if self.get_write_buffer().is_empty() && self.get_stream().supports_direct_response() {
+            let direct: Option<io::Result<()>> = future::poll_fn(|cx: &mut Context<'_>| {
+                match Pin::new(&mut **self.get_mut_stream())
+                    .poll_write_response(cx, response, false)
+                {
+                    Some(Poll::Ready(res)) => Poll::Ready(Some(res)),
+                    Some(Poll::Pending) => Poll::Pending,
+                    None => Poll::Ready(None),
+                }
+            })
+            .await;
+            if let Some(res) = direct {
+                return Ok(res?);
+            }
+        }
         response.build_into(self.get_mut_write_buffer());
         let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
         if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
@@ -27796,6 +28586,20 @@ impl Stream {
     ) -> Result<(), ResponseError> {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
+        }
+        if self.get_write_buffer().is_empty() && self.get_stream().supports_direct_response() {
+            let direct: Option<io::Result<()>> = future::poll_fn(|cx: &mut Context<'_>| {
+                match Pin::new(&mut **self.get_mut_stream()).poll_write_response(cx, response, true)
+                {
+                    Some(Poll::Ready(res)) => Poll::Ready(Some(res)),
+                    Some(Poll::Pending) => Poll::Pending,
+                    None => Poll::Ready(None),
+                }
+            })
+            .await;
+            if let Some(res) = direct {
+                return Ok(res?);
+            }
         }
         response.build_head_into(self.get_mut_write_buffer());
         let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
@@ -27889,7 +28693,7 @@ pub(super) const HTTP_CONTINUE_RESPONSE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n
 pub(crate) const MAX_POOLED_HEADER_ENTRIES: usize = B_128;
 pub(crate) const MAX_POOLED_HEADER_STRING_CAPACITY: usize = 4 * 1024;
 pub(crate) const MAX_POOLED_HEADER_VALUE_CAPACITY: usize = B_4;
-pub(crate) const STACK_READ_BUF_SIZE: usize = DEFAULT_BUFFER_SIZE;
+pub(crate) const STACK_READ_BUF_SIZE: usize = DEFAULT_BUFFER_SIZE * 2;
 pub(crate) const PIPELINED_WRITE_FLUSH_THRESHOLD: usize = 16 * 1024;
 pub(crate) const WS_HEARTBEAT_BUCKETS: usize = 16;
 pub(crate) const WS_HEARTBEAT_MIN_WHEEL_MS: u64 = 1_000;
@@ -28138,10 +28942,11 @@ where
 {
     HEADER_ENTRY_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
         let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+        let mut remaining: usize = MAX_POOLED_HEADER_ENTRIES.saturating_sub(pool.len());
+        if remaining == 0 {
+            return;
+        }
         for entry in entries {
-            if pool.len() >= MAX_POOLED_HEADER_ENTRIES {
-                break;
-            }
             if entry.0.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY
                 || entry.1.capacity() > MAX_POOLED_HEADER_VALUE_CAPACITY
             {
@@ -28159,6 +28964,10 @@ where
                 continue;
             }
             pool.push(entry);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
         }
     });
 }
@@ -28503,6 +29312,26 @@ use super::*;
 pub trait Transport: AsyncRead + AsyncWrite + Debug + Unpin + Send + Sync {
     fn peer_addr(&self) -> Result<SocketAddr, io::Error>;
     fn local_addr(&self) -> Result<SocketAddr, io::Error>;
+    #[doc(hidden)]
+    #[inline(always)]
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
+    #[doc(hidden)]
+    #[inline(always)]
+    fn supports_direct_response(&self) -> bool {
+        false
+    }
+    #[doc(hidden)]
+    #[inline(always)]
+    fn poll_write_response(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _response: &mut Response,
+        _is_head: bool,
+    ) -> Option<Poll<io::Result<()>>> {
+        None
+    }
 }
 ```
 # Path: hyperlane/type/src/status/impl.rs
@@ -29301,24 +30130,29 @@ impl Request {
         }
     }
     #[inline(always)]
-    pub(crate) fn fill_http_querys(
+    fn fill_http_querys_from_pool(
         query: &str,
         querys: &mut RequestQuerys,
+        pool: &mut Vec<(String, VecDeque<String>)>,
         max_count: usize,
     ) -> Result<(), RequestError> {
         if query.is_empty() {
             return Ok(());
         }
+        if querys.capacity() == 0 {
+            querys.reserve(4);
+        }
         let mut count: usize = 0;
-        for pair in query.split(AND) {
-            if let Some((key, value)) = pair.split_once(EQUAL) {
+        for pair in query.split(AND_U8 as char) {
+            if let Some((key, value)) = pair.split_once(EQUAL_U8 as char) {
                 if !key.is_empty() {
                     count += 1;
                     if count > max_count {
                         return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
                     }
-                    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
-                        take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
+                    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
+                        .pop()
+                        .unwrap_or_else(|| (String::new(), VecDeque::new()));
                     pooled_key.clear();
                     pooled_key.push_str(key);
                     match querys.entry(pooled_key) {
@@ -29328,6 +30162,11 @@ impl Request {
                             val_slot.clear();
                             val_slot.push_str(value);
                             occupied.get_mut().push_back(val_slot);
+                            if pooled_values.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
+                                && pool.len() < MAX_POOLED_HEADER_ENTRIES
+                            {
+                                pool.push((String::new(), pooled_values));
+                            }
                         }
                         Entry::Vacant(vacant) => {
                             if pooled_values.len() == 1 {
@@ -29357,8 +30196,9 @@ impl Request {
                 if count > max_count {
                     return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
                 }
-                let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
-                    take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
+                let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
+                    .pop()
+                    .unwrap_or_else(|| (String::new(), VecDeque::new()));
                 pooled_key.clear();
                 pooled_key.push_str(pair);
                 pooled_values.clear();
@@ -29366,6 +30206,22 @@ impl Request {
             }
         }
         Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn fill_http_querys(
+        query: &str,
+        querys: &mut RequestQuerys,
+        max_count: usize,
+    ) -> Result<(), RequestError> {
+        if query.is_empty() {
+            return Ok(());
+        }
+        HEADER_ENTRY_POOL.with(
+            |pool: &RefCell<Vec<(String, VecDeque<String>)>>| -> Result<(), RequestError> {
+                let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+                Self::fill_http_querys_from_pool(query, querys, &mut pool, max_count)
+            },
+        )
     }
     #[inline(always)]
     pub(crate) fn check_http_header_count(
@@ -29457,12 +30313,12 @@ impl Request {
         } else {
             HTTP_MAX_QUERY_PARAM_COUNT
         };
-        Self::fill_http_querys(query, self.get_mut_querys(), max_query_count)?;
         let path_slice: &str = Self::get_http_path(full_path, query_index, hash_index);
         self.get_mut_path().push_str(path_slice);
         self.set_version(version);
         self.set_method(method);
         let Request {
+            querys,
             headers,
             host,
             version,
@@ -29479,9 +30335,15 @@ impl Request {
         let mut host_seen: bool = false;
         let mut pos: usize = first_line_end;
         let mut incomplete_head: bool = false;
+        if headers.capacity() == 0 {
+            headers.reserve(8);
+        }
         let header_result: Result<(), RequestError> = HEADER_ENTRY_POOL.with(
             |pool: &RefCell<Vec<(String, VecDeque<String>)>>| -> Result<(), RequestError> {
                 let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+                if !query.is_empty() {
+                    Self::fill_http_querys_from_pool(query, querys, &mut pool, max_query_count)?;
+                }
                 loop {
                     let rest: &[u8] = &buffer[pos..];
                     let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
@@ -29750,9 +30612,20 @@ impl Request {
             .pop()
             .unwrap_or_else(|| (String::new(), VecDeque::new()));
         name.clear();
-        name.push_str(key);
         if has_upper {
-            name.make_ascii_lowercase();
+            let bytes: &[u8] = key.as_bytes();
+            let len: usize = bytes.len();
+            let name_vec: &mut Vec<u8> = unsafe { name.as_mut_vec() };
+            name_vec.reserve(len);
+            let dst: *mut u8 = name_vec.as_mut_ptr();
+            unsafe {
+                for (idx, &byte) in bytes.iter().enumerate() {
+                    dst.add(idx).write(byte.to_ascii_lowercase());
+                }
+                name_vec.set_len(len);
+            }
+        } else {
+            name.push_str(key);
         }
         match headers.entry(name) {
             Entry::Occupied(mut occupied) => {
@@ -30142,7 +31015,10 @@ impl Request {
     }
     #[inline(always)]
     pub fn is_ws_upgrade_type(&self) -> bool {
-        self.get_upgrade_type().is_ws()
+        self.get_headers()
+            .get(UPGRADE)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .is_some_and(|value: &String| value.eq_ignore_ascii_case(WEBSOCKET))
     }
     #[inline(always)]
     pub fn is_multipart_form_data(&self) -> bool {
@@ -30216,26 +31092,51 @@ impl Request {
     }
     #[inline(always)]
     pub fn is_h2c_upgrade_type(&self) -> bool {
-        self.get_upgrade_type().is_h2c()
+        self.get_headers()
+            .get(UPGRADE)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .is_some_and(|value: &String| value.eq_ignore_ascii_case(H2C_LOWERCASE))
     }
     #[inline(always)]
     pub fn is_tls_upgrade_type(&self) -> bool {
-        self.get_upgrade_type().is_tls()
+        self.get_headers()
+            .get(UPGRADE)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .is_some_and(|value: &String| {
+                value.len() >= TLS_LOWERCASE.len()
+                    && value.as_bytes()[..TLS_LOWERCASE.len()]
+                        .eq_ignore_ascii_case(TLS_LOWERCASE.as_bytes())
+            })
     }
     #[inline(always)]
     pub fn is_unknown_upgrade_type(&self) -> bool {
-        self.get_upgrade_type().is_unknown()
+        let Some(value) = self
+            .get_headers()
+            .get(UPGRADE)
+            .and_then(|values: &VecDeque<String>| values.back())
+        else {
+            return true;
+        };
+        if value.eq_ignore_ascii_case(WEBSOCKET) || value.eq_ignore_ascii_case(H2C_LOWERCASE) {
+            return false;
+        }
+        !(value.len() >= TLS_LOWERCASE.len()
+            && value.as_bytes()[..TLS_LOWERCASE.len()]
+                .eq_ignore_ascii_case(TLS_LOWERCASE.as_bytes()))
     }
     #[inline(always)]
     pub fn is_enable_keep_alive(&self) -> bool {
-        if let Some(values) = self.get_headers().get(CONNECTION) {
+        let headers: &RequestHeaders = self.get_headers();
+        if !headers.is_empty()
+            && let Some(values) = headers.get(CONNECTION)
+        {
             let mut has_keep_alive: bool = false;
             for header_value in values {
                 if header_value == KEEP_ALIVE {
                     has_keep_alive = true;
                     continue;
                 }
-                for token in header_value.split(COMMA) {
+                for token in header_value.split(COMMA_U8 as char) {
                     let token: &str = token.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
                     if token.eq_ignore_ascii_case(CLOSE) {
                         return self.is_ws_upgrade_type();
@@ -30481,7 +31382,7 @@ pub(super) fn parse_transfer_encoding(
     let mut chunked: bool = false;
     let mut unsupported: bool = false;
     for value in values {
-        for item in value.split(COMMA) {
+        for item in value.split(COMMA_U8 as char) {
             let coding: &str = item.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
             if coding.is_empty() {
                 continue;
@@ -30518,7 +31419,30 @@ where
     R: AsyncBufReadExt + Unpin,
 {
     out.clear();
-    let mut raw: Vec<u8> = Vec::new();
+    let available: &[u8] = reader.fill_buf().await?;
+    if available.is_empty() {
+        return Ok(0);
+    }
+    let scan_len: usize = available.len().min(max_len);
+    if let Some(newline) = find_byte_swar(&available[..scan_len], BR_U8) {
+        let consumed: usize = newline + 1;
+        let line_bytes: &[u8] = &available[..consumed];
+        let text: &str = if line_bytes.is_ascii() {
+            unsafe { from_utf8_unchecked(line_bytes) }
+        } else {
+            from_utf8(line_bytes)
+                .map_err(|_| RequestError::ReadConnection(HttpStatus::BadRequest))?
+        };
+        out.push_str(text);
+        reader.consume(consumed);
+        return Ok(consumed);
+    }
+    if scan_len >= max_len && max_len != usize::MAX {
+        return Err(overflow_error);
+    }
+    let mut raw: Vec<u8> = Vec::with_capacity(scan_len.saturating_add(64));
+    raw.extend_from_slice(&available[..scan_len]);
+    reader.consume(scan_len);
     loop {
         let available: &[u8] = reader.fill_buf().await?;
         if available.is_empty() {
@@ -30529,9 +31453,7 @@ where
             return Err(overflow_error);
         }
         let scan_len: usize = available.len().min(budget);
-        let newline: Option<usize> = available[..scan_len]
-            .iter()
-            .position(|byte: &u8| *byte == BR_U8);
+        let newline: Option<usize> = find_byte_swar(&available[..scan_len], BR_U8);
         let consumed: usize = newline.map_or(scan_len, |index: usize| index + 1);
         raw.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
@@ -35008,12 +35930,30 @@ impl TimeoutPlugin {
         }
         base_ms
     }
+    #[inline(always)]
+    pub(crate) fn put_deadline(ctx: &mut Context, deadline: RequestDeadline) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_REQUEST_DEADLINE_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
+            {
+                *existing = deadline;
+                return;
+            }
+            *slot = Arc::new(deadline);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_REQUEST_DEADLINE_MAP_KEY.to_owned(), Arc::new(deadline));
+    }
     pub fn apply_timeout_response(&self, response: &mut Response) {
         let Self { config, .. } = self;
         response
             .set_status_code(config.get_timeout_status().code())
             .set_header(CONTENT_TYPE, config.get_timeout_content_type())
-            .set_body(config.get_timeout_body().clone());
+            .set_body(config.get_timeout_body().as_slice());
     }
 }
 impl ServerHook for TimeoutRequestHook {
@@ -35022,17 +35962,21 @@ impl ServerHook for TimeoutRequestHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = TimeoutPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         let budget_ms: u64 = plugin.resolve_budget_ms(ctx.get_request());
         if budget_ms > 0 {
             let deadline: RequestDeadline =
                 RequestDeadline::from_instant(Instant::now(), budget_ms);
-            ctx.set_attribute(ATTR_REQUEST_DEADLINE, deadline);
+            TimeoutPlugin::put_deadline(ctx, deadline);
         }
-        Status::Continue
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 impl ServerHook for TimeoutResponseHook {
@@ -35041,18 +35985,27 @@ impl ServerHook for TimeoutResponseHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = TimeoutPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
-        let Some(deadline) = ctx.try_get_attribute_ref::<RequestDeadline, _>(ATTR_REQUEST_DEADLINE)
+        let Some(deadline) = ctx
+            .get_attributes()
+            .get(ATTR_REQUEST_DEADLINE_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RequestDeadline>())
+            .copied()
         else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
-        if deadline.is_expired() {
+        let now: Instant = Instant::now();
+        if now >= deadline.get_deadline() {
             plugin.apply_timeout_response(ctx.get_mut_response());
         } else if plugin.get_config().get_expose_remaining_header() {
-            let mut rem_ms: u64 = deadline.remaining().as_millis().min(u64::MAX as u128) as u64;
+            let mut rem_ms: u64 = deadline
+                .get_deadline()
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
             let mut buf: [u8; 20] = [0u8; 20];
             let mut pos: usize = buf.len();
             if rem_ms == 0 {
@@ -35070,7 +36023,11 @@ impl ServerHook for TimeoutResponseHook {
                     .set_header(HEADER_TIMEOUT_REMAINING_MS, rem_str);
             }
         }
-        Status::Continue
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -35097,6 +36054,8 @@ pub const DEFAULT_TIMEOUT_BODY: &[u8] =
     br#"{"error":"gateway_timeout","message":"request deadline exceeded"}"#;
 pub(crate) const ERR_DEADLINE_EXCEEDED: &str = "request deadline exceeded";
 pub(crate) const ROOT_SLASH: &str = "/";
+pub(crate) const ATTR_REQUEST_DEADLINE_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_timeout.deadline\")";
 ```
 # Path: hyperlane/plugin/timeout/src/struct.rs
 ```rust
@@ -35218,13 +36177,13 @@ use std::{
     fmt::{self, Display, Formatter},
     future::Future,
     str::from_utf8,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HttpStatus, Request, Response, ServerHook, Status, Stream,
-        tokio::time::timeout,
+        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, Response, ServerHook, Status,
+        Stream, tokio::time::timeout,
     },
     lombok_macros::*,
 };
@@ -35496,6 +36455,18 @@ impl MetricsConfig {
         self.bearer_token.as_deref()
     }
 }
+impl BuiltinMetricsShard {
+    pub(crate) fn new() -> Self {
+        Self {
+            status_class_counts: from_fn(|_: usize| AtomicU64::new(0)),
+            in_flight: AtomicI64::new(0),
+            response_bytes_total: AtomicU64::new(0),
+            duration_buckets: from_fn(|_: usize| AtomicU64::new(0)),
+            duration_count: AtomicU64::new(0),
+            duration_nanos_sum: AtomicU64::new(0),
+        }
+    }
+}
 impl Default for MetricsRegistry {
     fn default() -> Self {
         Self::new(DEFAULT_METRICS_NAMESPACE)
@@ -35507,7 +36478,6 @@ impl MetricsRegistry {
         N: Into<String>,
     {
         let ns: String = namespace.into();
-        let duration_seconds: Histogram = Histogram::new(&DEFAULT_LATENCY_BUCKETS);
         let prom_req_header: String = format!(
             "# HELP {ns}_http_requests_total Total HTTP requests partitioned by status class.\n# TYPE {ns}_http_requests_total counter\n"
         );
@@ -35526,10 +36496,9 @@ impl MetricsRegistry {
         let dur_name: String = format!("{ns}_http_request_duration_seconds");
         let prom_dur_header: String =
             format!("# HELP {dur_name} {HELP_HTTP_DURATION}\n# TYPE {dur_name} histogram\n");
-        let prom_dur_bucket_prefixes: Box<[String]> = duration_seconds
-            .bound_labels
+        let prom_dur_bucket_prefixes: Box<[String]> = DEFAULT_LATENCY_BUCKETS
             .iter()
-            .map(|label: &String| format!("{dur_name}_bucket{{le=\"{label}\"}} "))
+            .map(|bound: &f64| format!("{dur_name}_bucket{{le=\"{bound}\"}} "))
             .collect::<Vec<String>>()
             .into_boxed_slice();
         let prom_dur_inf_prefix: String = format!("{dur_name}_bucket{{le=\"+Inf\"}} ");
@@ -35554,6 +36523,8 @@ impl MetricsRegistry {
         for bucket_prefix in prom_dur_bucket_prefixes.iter() {
             builtin_est_bytes += bucket_prefix.len() + PROM_EST_DIGITS_PER_LINE;
         }
+        let builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| BuiltinMetricsShard::new()));
         Self {
             inner: Arc::new(MetricsRegistryInner {
                 builtin_est_bytes,
@@ -35566,17 +36537,8 @@ impl MetricsRegistry {
                 prom_dur_inf_prefix,
                 prom_dur_sum_prefix,
                 prom_dur_count_prefix,
-                status_class_counts: [
-                    Counter::new(),
-                    Counter::new(),
-                    Counter::new(),
-                    Counter::new(),
-                    Counter::new(),
-                    Counter::new(),
-                ],
-                in_flight: Gauge::new(),
-                response_bytes_total: Counter::new(),
-                duration_seconds,
+                builtin_shards,
+                duration_extra_sum_bits: AtomicU64::new(0.0_f64.to_bits()),
                 custom_counter_count: AtomicUsize::new(0),
                 custom_gauge_count: AtomicUsize::new(0),
                 custom_histogram_count: AtomicUsize::new(0),
@@ -35720,7 +36682,41 @@ impl MetricsRegistry {
     #[inline(always)]
     pub fn record_request_start(&self) {
         let Self { inner } = self;
-        inner.in_flight.inc();
+        inner.builtin_shards[worker_metrics_shard_index()]
+            .in_flight
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    #[inline]
+    pub(crate) fn record_request_finish_nanos(
+        &self,
+        status_code: usize,
+        response_bytes: usize,
+        duration_ns: u64,
+    ) {
+        let Self { inner } = self;
+        let shard: &BuiltinMetricsShard = &inner.builtin_shards[worker_metrics_shard_index()];
+        shard.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let class_idx: usize = match status_code / 100 {
+            2 => 1,
+            4 => 3,
+            3 => 2,
+            5 => 4,
+            1 => 0,
+            _ => 5,
+        };
+        shard.status_class_counts[class_idx].fetch_add(1, Ordering::Relaxed);
+        shard
+            .response_bytes_total
+            .fetch_add(response_bytes as u64, Ordering::Relaxed);
+        let mut bucket_idx: usize = 0;
+        for &bound_ns in &DEFAULT_LATENCY_BUCKETS_NS {
+            bucket_idx += usize::from(bound_ns < duration_ns);
+        }
+        shard.duration_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
+        shard.duration_count.fetch_add(1, Ordering::Relaxed);
+        shard
+            .duration_nanos_sum
+            .fetch_add(duration_ns, Ordering::Relaxed);
     }
     #[inline]
     pub fn record_request_finish(
@@ -35730,7 +36726,8 @@ impl MetricsRegistry {
         duration_secs: f64,
     ) {
         let Self { inner } = self;
-        inner.in_flight.dec();
+        let shard: &BuiltinMetricsShard = &inner.builtin_shards[worker_metrics_shard_index()];
+        shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         let class_idx: usize = match status_code / 100 {
             2 => 1,
             4 => 3,
@@ -35739,41 +36736,123 @@ impl MetricsRegistry {
             1 => 0,
             _ => 5,
         };
-        inner.status_class_counts[class_idx].inc();
-        inner.response_bytes_total.inc_by(response_bytes as u64);
-        inner.duration_seconds.observe(duration_secs);
+        shard.status_class_counts[class_idx].fetch_add(1, Ordering::Relaxed);
+        shard
+            .response_bytes_total
+            .fetch_add(response_bytes as u64, Ordering::Relaxed);
+        if duration_secs.is_finite() {
+            let mut bucket_idx: usize = 0;
+            for &bound in &DEFAULT_LATENCY_BUCKETS {
+                bucket_idx += usize::from(bound < duration_secs);
+            }
+            shard.duration_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
+            shard.duration_count.fetch_add(1, Ordering::Relaxed);
+            if (0.0..MAX_SHARD_DURATION_SECS).contains(&duration_secs) {
+                let nanos: u64 = (duration_secs * NANOS_PER_SEC_F64) as u64;
+                shard.duration_nanos_sum.fetch_add(nanos, Ordering::Relaxed);
+            } else {
+                atomic_f64_add(&inner.duration_extra_sum_bits, duration_secs);
+            }
+        }
     }
     #[inline]
     pub fn total_http_requests(&self) -> u64 {
         let Self { inner } = self;
-        inner.status_class_counts.iter().map(Counter::get).sum()
+        let mut total: u64 = 0;
+        for shard in inner.builtin_shards.iter() {
+            for counter in &shard.status_class_counts {
+                total = total.wrapping_add(counter.load(Ordering::Relaxed));
+            }
+        }
+        total
     }
     pub fn render_prometheus(&self) -> String {
         let Self { inner } = self;
         let capacity: usize =
             inner.builtin_est_bytes + inner.custom_est_bytes.load(Ordering::Relaxed);
         let mut out: String = String::with_capacity(capacity);
+        let mut status_totals: [u64; 6] = [0; 6];
+        let mut in_flight_total: i64 = 0;
+        let mut resp_bytes_total: u64 = 0;
+        let mut bucket_totals: [u64; 12] = [0; 12];
+        let mut dur_count_total: u64 = 0;
+        let mut dur_nanos_total: u128 = 0;
+        for shard in inner.builtin_shards.iter() {
+            for idx in 0..6 {
+                status_totals[idx] = status_totals[idx]
+                    .wrapping_add(shard.status_class_counts[idx].load(Ordering::Relaxed));
+            }
+            in_flight_total = in_flight_total.wrapping_add(shard.in_flight.load(Ordering::Relaxed));
+            resp_bytes_total =
+                resp_bytes_total.wrapping_add(shard.response_bytes_total.load(Ordering::Relaxed));
+            for idx in 0..12 {
+                bucket_totals[idx] = bucket_totals[idx]
+                    .wrapping_add(shard.duration_buckets[idx].load(Ordering::Relaxed));
+            }
+            dur_count_total =
+                dur_count_total.wrapping_add(shard.duration_count.load(Ordering::Relaxed));
+            dur_nanos_total = dur_nanos_total
+                .wrapping_add(u128::from(shard.duration_nanos_sum.load(Ordering::Relaxed)));
+        }
+        let dur_sum_secs: f64 = ((dur_nanos_total as f64) / NANOS_PER_SEC_F64)
+            + f64::from_bits(inner.duration_extra_sum_bits.load(Ordering::Relaxed));
         out.push_str(&inner.prom_req_header);
-        for (line_prefix, counter) in inner
-            .prom_req_lines
-            .iter()
-            .zip(inner.status_class_counts.iter())
-        {
+        for (line_prefix, count) in inner.prom_req_lines.iter().zip(status_totals.iter()) {
             out.push_str(line_prefix);
-            push_u64_nl(counter.get(), &mut out);
+            push_u64_nl(*count, &mut out);
         }
         out.push_str(&inner.prom_in_flight_prefix);
-        push_i64_nl(inner.in_flight.get(), &mut out);
+        push_i64_nl(in_flight_total, &mut out);
         out.push_str(&inner.prom_resp_bytes_prefix);
-        push_u64_nl(inner.response_bytes_total.get(), &mut out);
-        inner.duration_seconds.write_prometheus_preformatted(
-            &inner.prom_dur_header,
-            &inner.prom_dur_bucket_prefixes,
-            &inner.prom_dur_inf_prefix,
-            &inner.prom_dur_sum_prefix,
-            &inner.prom_dur_count_prefix,
-            &mut out,
-        );
+        push_u64_nl(resp_bytes_total, &mut out);
+        out.push_str(&inner.prom_dur_header);
+        let mut cumulative: u64 = 0;
+        let mut num_buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+        let mut num_start: usize = INT_STACK_BUF_LEN;
+        let mut formatted_val: u64 = 0;
+        for (bucket_prefix, bucket_count) in inner
+            .prom_dur_bucket_prefixes
+            .iter()
+            .zip(bucket_totals.iter())
+        {
+            cumulative = cumulative.wrapping_add(*bucket_count);
+            out.push_str(bucket_prefix);
+            if cumulative < 100 {
+                out.push_str(PROM_DEC_0_99_NL[cumulative as usize]);
+            } else {
+                if cumulative != formatted_val {
+                    num_start = format_u64_nl_into(cumulative, &mut num_buf);
+                    formatted_val = cumulative;
+                }
+                if let Ok(text) = from_utf8(&num_buf[num_start..]) {
+                    out.push_str(text);
+                }
+            }
+        }
+        out.push_str(&inner.prom_dur_inf_prefix);
+        if dur_count_total < 100 {
+            let total_str: &str = PROM_DEC_0_99_NL[dur_count_total as usize];
+            out.push_str(total_str);
+            out.push_str(&inner.prom_dur_sum_prefix);
+            push_f64_nl(dur_sum_secs, &mut out);
+            out.push_str(&inner.prom_dur_count_prefix);
+            out.push_str(total_str);
+        } else {
+            if dur_count_total != formatted_val {
+                num_start = format_u64_nl_into(dur_count_total, &mut num_buf);
+            }
+            if let Ok(text) = from_utf8(&num_buf[num_start..]) {
+                out.push_str(text);
+                out.push_str(&inner.prom_dur_sum_prefix);
+                push_f64_nl(dur_sum_secs, &mut out);
+                out.push_str(&inner.prom_dur_count_prefix);
+                out.push_str(text);
+            } else {
+                out.push_str(&inner.prom_dur_sum_prefix);
+                push_f64_nl(dur_sum_secs, &mut out);
+                out.push_str(&inner.prom_dur_count_prefix);
+            }
+        }
         if inner.custom_counter_count.load(Ordering::Acquire) != 0
             && let Ok(counters) = inner.custom_counters.read()
         {
@@ -35833,6 +36912,18 @@ impl ServerHook for MetricsRequestHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = MetricsPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_path() == plugin.get_config().get_endpoint() {
+            return None;
+        }
+        plugin.get_registry().record_request_start();
+        put_metrics_started_at(ctx, Instant::now());
+        Some(Status::Continue)
+    }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = MetricsPlugin::get() else {
             return Status::Continue;
@@ -35859,7 +36950,7 @@ impl ServerHook for MetricsRequestHook {
             return Status::Reject;
         }
         plugin.get_registry().record_request_start();
-        ctx.set_attribute(ATTR_METRICS_STARTED_AT, Instant::now());
+        put_metrics_started_at(ctx, Instant::now());
         Status::Continue
     }
 }
@@ -35868,21 +36959,24 @@ impl ServerHook for MetricsResponseHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = MetricsPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
-        let Some(started_at) = ctx.try_get_attribute_ref::<Instant, _>(ATTR_METRICS_STARTED_AT)
-        else {
-            return Status::Continue;
+        let Some(started_at) = get_metrics_started_at(ctx) else {
+            return Some(Status::Continue);
         };
         let status: usize = ctx.get_response().get_status_code();
         let bytes: usize = ctx.get_response().get_body().len();
-        let duration_secs: f64 = started_at.elapsed().as_secs_f64();
+        let duration_ns: u64 = started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         plugin
             .get_registry()
-            .record_request_finish(status, bytes, duration_secs);
-        Status::Continue
+            .record_request_finish_nanos(status, bytes, duration_ns);
+        Some(Status::Continue)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -35890,6 +36984,10 @@ impl ServerHook for MetricsResponseHook {
 ```rust
 use super::*;
 pub(crate) static METRICS_PLUGIN: OnceLock<MetricsPlugin> = OnceLock::new();
+pub(crate) static METRICS_NEXT_SHARD_ID: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    pub(crate) static WORKER_METRICS_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+}
 ```
 # Path: hyperlane/plugin/metrics/src/const.rs
 ```rust
@@ -35915,7 +37013,26 @@ pub(crate) const PROM_DEC_0_99_NL: [&str; 100] = [
 pub(crate) const PROM_EST_DIGITS_PER_LINE: usize = 16;
 pub(crate) const LINEAR_SCAN_BUCKET_LIMIT: usize = 16;
 pub(crate) const STATUS_CLASS_LABELS: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "other"];
-pub(crate) const ATTR_METRICS_STARTED_AT: &str = "hyperlane_plugin_metrics_started_at";
+pub(crate) const ATTR_METRICS_STARTED_AT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_metrics_started_at\")";
+pub(crate) const METRICS_SHARD_COUNT: usize = 16;
+pub(crate) const METRICS_SHARD_MASK: usize = METRICS_SHARD_COUNT - 1;
+pub(crate) const DEFAULT_LATENCY_BUCKETS_NS: [u64; 12] = [
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
+];
+pub(crate) const NANOS_PER_SEC_F64: f64 = 1_000_000_000.0;
+pub(crate) const MAX_SHARD_DURATION_SECS: f64 = 1_000_000_000.0;
 pub(crate) const CACHE_CONTROL_NO_STORE: &str = "no-store";
 pub(crate) const PREFIX_BEARER: &str = "bearer ";
 pub(crate) const HELP_HTTP_DURATION: &str = "HTTP request latency distribution in seconds.";
@@ -35963,6 +37080,15 @@ pub struct MetricsConfig {
     #[get(type(clone))]
     pub(crate) bearer_token: Option<String>,
 }
+#[repr(align(64))]
+pub(crate) struct BuiltinMetricsShard {
+    pub(crate) status_class_counts: [AtomicU64; 6],
+    pub(crate) in_flight: AtomicI64,
+    pub(crate) response_bytes_total: AtomicU64,
+    pub(crate) duration_buckets: [AtomicU64; 13],
+    pub(crate) duration_count: AtomicU64,
+    pub(crate) duration_nanos_sum: AtomicU64,
+}
 pub(crate) struct MetricsRegistryInner {
     pub(crate) builtin_est_bytes: usize,
     pub(crate) prom_req_header: String,
@@ -35974,10 +37100,8 @@ pub(crate) struct MetricsRegistryInner {
     pub(crate) prom_dur_inf_prefix: String,
     pub(crate) prom_dur_sum_prefix: String,
     pub(crate) prom_dur_count_prefix: String,
-    pub(crate) status_class_counts: [Counter; 6],
-    pub(crate) in_flight: Gauge,
-    pub(crate) response_bytes_total: Counter,
-    pub(crate) duration_seconds: Histogram,
+    pub(crate) builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]>,
+    pub(crate) duration_extra_sum_bits: AtomicU64,
     pub(crate) custom_counter_count: AtomicUsize,
     pub(crate) custom_gauge_count: AtomicUsize,
     pub(crate) custom_histogram_count: AtomicUsize,
@@ -36110,6 +37234,46 @@ pub(crate) fn atomic_f64_add(target: &AtomicU64, delta: f64) {
         }
     }
 }
+#[inline(always)]
+pub(crate) fn worker_metrics_shard_index() -> usize {
+    WORKER_METRICS_SHARD.with(|slot: &Cell<usize>| {
+        let current: usize = slot.get();
+        if current != usize::MAX {
+            return current;
+        }
+        let assigned: usize =
+            METRICS_NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed) & METRICS_SHARD_MASK;
+        slot.set(assigned);
+        assigned
+    })
+}
+#[inline(always)]
+pub(crate) fn put_metrics_started_at(ctx: &mut Context, started: Instant) {
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_METRICS_STARTED_AT_MAP_KEY)
+    {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Instant>()
+        {
+            *existing = started;
+            return;
+        }
+        *slot = Arc::new(started);
+        return;
+    }
+    ctx.get_mut_attributes().insert(
+        ATTR_METRICS_STARTED_AT_MAP_KEY.to_owned(),
+        Arc::new(started),
+    );
+}
+#[inline(always)]
+pub(crate) fn get_metrics_started_at(ctx: &Context) -> Option<Instant> {
+    ctx.get_attributes()
+        .get(ATTR_METRICS_STARTED_AT_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
+        .copied()
+}
 ```
 # Path: hyperlane/plugin/metrics/src/lib.rs
 ```rust
@@ -36125,6 +37289,7 @@ pub use {r#const::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*};
 use std::{
     array::from_fn,
+    cell::Cell,
     collections::VecDeque,
     fmt::{self, Write},
     str::from_utf8,
@@ -36136,8 +37301,8 @@ use std::{
 };
 use {
     hyperlane::{
-        AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus,
-        Request, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        AUTHORIZATION, ArcAnySendSync, CACHE_CONTROL, CONTENT_TYPE, Context, HashMapXxHash3_64,
+        HttpStatus, Request, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };
@@ -36511,7 +37676,9 @@ impl AuditPlugin {
         } = self;
         let request: &Request = ctx.get_request();
         let latency_us: u64 = ctx
-            .try_get_attribute_ref::<Instant, _>(ATTR_AUDIT_START)
+            .get_attributes()
+            .get(ATTR_AUDIT_START_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
             .map(|started: &Instant| started.elapsed().as_micros() as u64)
             .unwrap_or(0);
         let actor_ref: &str = ctx
@@ -36602,6 +37769,21 @@ impl AuditPlugin {
         sink.record(record.clone());
         record
     }
+    #[inline(always)]
+    pub(crate) fn put_audit_start(ctx: &mut Context, started: Instant) {
+        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_AUDIT_START_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<Instant>()
+            {
+                *existing = started;
+                return;
+            }
+            *slot = Arc::new(started);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_AUDIT_START_MAP_KEY.to_owned(), Arc::new(started));
+    }
     #[inline]
     pub(crate) fn record_context_hook(&self, ctx: &Context) {
         let Self { sink, .. } = self;
@@ -36615,14 +37797,18 @@ impl ServerHook for AuditRequestHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = AuditPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         if plugin.should_audit(ctx.get_request()) {
-            ctx.set_attribute(ATTR_AUDIT_START, Instant::now());
+            AuditPlugin::put_audit_start(ctx, Instant::now());
         }
-        Status::Continue
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 impl ServerHook for AuditResponseHook {
@@ -36631,14 +37817,18 @@ impl ServerHook for AuditResponseHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = AuditPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         if plugin.should_audit(ctx.get_request()) {
             plugin.record_context_hook(ctx);
         }
-        Status::Continue
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -36659,6 +37849,7 @@ pub const REDACTED_VALUE: &str = "[REDACTED]";
 pub const ANONYMOUS_ACTOR: &str = "anonymous";
 pub const DEFAULT_REQUEST_ID_HEADER: &str = "x-request-id";
 pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const ATTR_AUDIT_START_MAP_KEY: &str = "External(\"hyperlane_plugin_audit.start\")";
 pub(crate) const SHA256_H0: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -37015,7 +38206,9 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use {
-    hyperlane::{AUTHORIZATION, COOKIE, Context, Method, Request, ServerHook, Status, Stream},
+    hyperlane::{
+        AUTHORIZATION, ArcAnySendSync, COOKIE, Context, Method, Request, ServerHook, Status, Stream,
+    },
     lombok_macros::*,
     serde::{Deserialize, Serialize},
 };
@@ -37117,13 +38310,54 @@ impl CronMask {
             && ((*weekdays & (1u8 << u32::from(dow))) != 0)
     }
     pub fn next_unix_secs_after(&self, unix_secs: i64) -> Option<i64> {
-        let mut candidate: i64 = (unix_secs.div_euclid(60) + 1) * 60;
-        let max_steps: usize = 527_040;
-        for _ in 0..max_steps {
-            if self.matches_unix_secs(candidate) {
-                return Some(candidate);
+        let Self {
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+        } = self;
+        if *minutes == 0 || *hours == 0 || *days == 0 || *months == 0 || *weekdays == 0 {
+            return None;
+        }
+        let start: i64 = (unix_secs.div_euclid(60) + 1) * 60;
+        let limit: i64 = start + 527_040 * 60;
+        let mut candidate: i64 = start;
+        while candidate < limit {
+            let epoch_days: i64 = candidate.div_euclid(86_400);
+            let (_, month, day): (i32, u8, u8) = civil_from_days(epoch_days);
+            let dow: u8 = (epoch_days + 4).rem_euclid(7) as u8;
+            if ((*months & (1u16 << u32::from(month))) == 0)
+                || ((*days & (1u32 << u32::from(day))) == 0)
+                || ((*weekdays & (1u8 << u32::from(dow))) == 0)
+            {
+                candidate = (epoch_days + 1) * 86_400;
+                continue;
             }
-            candidate += 60;
+            let sod: u32 = candidate.rem_euclid(86_400) as u32;
+            let hour: u32 = sod / 3600;
+            let minute: u32 = (sod % 3600) / 60;
+            let remaining_hours: u32 = *hours >> hour;
+            if remaining_hours == 0 {
+                candidate = (epoch_days + 1) * 86_400;
+                continue;
+            }
+            let hour_delta: u32 = remaining_hours.trailing_zeros();
+            let eff_hour: u32 = hour + hour_delta;
+            let eff_min: u32 = if hour_delta > 0 { 0 } else { minute };
+            let remaining_mins: u64 = *minutes >> eff_min;
+            if remaining_mins == 0 {
+                candidate = epoch_days * 86_400 + i64::from(eff_hour + 1) * 3600;
+                continue;
+            }
+            let min_delta: u32 = remaining_mins.trailing_zeros();
+            let final_ts: i64 = epoch_days * 86_400
+                + i64::from(eff_hour) * 3600
+                + i64::from(eff_min + min_delta) * 60;
+            if final_ts < limit {
+                return Some(final_ts);
+            }
+            return None;
         }
         None
     }
@@ -37591,7 +38825,12 @@ impl SessionHandle {
         inner
             .state
             .lock()
-            .map(|guard: MutexGuard<'_, SessionState>| guard.id.clone())
+            .map(|mut guard: MutexGuard<'_, SessionState>| {
+                if guard.id.is_empty() {
+                    guard.id = generate_session_id();
+                }
+                guard.id.clone()
+            })
             .unwrap_or_default()
     }
     pub fn get(&self, key: &str) -> Option<String> {
@@ -37609,6 +38848,9 @@ impl SessionHandle {
     {
         let Self { inner } = self;
         if let Ok(mut guard) = inner.state.lock() {
+            if guard.id.is_empty() {
+                guard.id = generate_session_id();
+            }
             Arc::make_mut(&mut guard.values).insert(key.into(), value.into());
             guard.dirty = true;
             guard.destroyed = false;
@@ -38076,12 +39318,14 @@ impl SessionPlugin {
         );
         handle
     }
-    pub async fn load_into_context(&self, ctx: &mut Context) -> SessionHandle {
+    #[inline]
+    fn load_into_context_sync(
+        &self,
+        ctx: &mut Context,
+        mem_store: &InMemorySessionStore,
+    ) -> SessionHandle {
         let Self {
-            config,
-            store,
-            compiled,
-            fast_store,
+            config, compiled, ..
         } = self;
         let mut sid_stack: [u8; SID_STACK_CAP] = [0u8; SID_STACK_CAP];
         let mut sid_len: usize = 0;
@@ -38109,38 +39353,165 @@ impl SessionPlugin {
                     }
                 }
             };
-            if let Some(sid) = verified_sid {
-                let maybe_values: Option<Arc<HashMap<String, String>>> =
-                    if let Some(mem_store) = fast_store {
-                        mem_store.load_sync_shared(sid)
-                    } else {
-                        store.load(sid).await.map(Arc::new)
-                    };
-                if let Some(values) = maybe_values {
-                    let sid_bytes: &[u8] = sid.as_bytes();
-                    if sid_bytes.len() <= SID_STACK_CAP {
-                        sid_stack[..sid_bytes.len()].copy_from_slice(sid_bytes);
-                        sid_len = sid_bytes.len();
-                    } else {
-                        owned_sid = Some(sid.to_owned());
-                    }
-                    loaded_values = Some(values);
+            if let Some(sid) = verified_sid
+                && let Some(values) = mem_store.load_sync_shared(sid)
+            {
+                let sid_bytes: &[u8] = sid.as_bytes();
+                if sid_bytes.len() <= SID_STACK_CAP {
+                    sid_stack[..sid_bytes.len()].copy_from_slice(sid_bytes);
+                    sid_len = sid_bytes.len();
+                } else {
+                    owned_sid = Some(sid.to_owned());
                 }
+                loaded_values = Some(values);
             }
         }
         if let Some(values) = loaded_values {
             let sid_ref: &str = from_utf8(&sid_stack[..sid_len]).unwrap_or_default();
             return Self::install_handle(ctx, sid_ref, owned_sid, values, true);
         }
-        let fresh_id: [u8; 32] = generate_session_id_bytes();
-        let fresh_str: &str = from_utf8(&fresh_id).unwrap_or_default();
-        Self::install_handle(
-            ctx,
-            fresh_str,
-            None,
-            Arc::clone(empty_session_values()),
-            false,
-        )
+        Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false)
+    }
+    #[inline(always)]
+    pub(crate) fn try_load_sync(&self, ctx: &mut Context) -> bool {
+        let Self { fast_store, .. } = self;
+        let Some(mem_store) = fast_store else {
+            return false;
+        };
+        let _: SessionHandle = self.load_into_context_sync(ctx, mem_store);
+        true
+    }
+    pub async fn load_into_context(&self, ctx: &mut Context) -> SessionHandle {
+        let Self {
+            config,
+            store,
+            compiled,
+            fast_store,
+        } = self;
+        if let Some(mem_store) = fast_store {
+            return self.load_into_context_sync(ctx, mem_store);
+        }
+        let mut sid_stack: [u8; SID_STACK_CAP] = [0u8; SID_STACK_CAP];
+        let mut sid_len: usize = 0;
+        let mut owned_sid: Option<String> = None;
+        let mut loaded_values: Option<Arc<HashMap<String, String>>> = None;
+        if let Some(raw_cookie) = ctx
+            .get_request()
+            .get_headers()
+            .get(COOKIE)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .map(String::as_str)
+            && let Some(raw_val) = find_cookie_value_trusted(
+                raw_cookie,
+                config.get_cookie_name(),
+                compiled.valid_cookie_name,
+            )
+        {
+            let verified_sid: Option<&str> = match &compiled.hmac_key {
+                Some(key) => verify_session_cookie_with_key(raw_val, key),
+                None => {
+                    if raw_val.is_empty() {
+                        None
+                    } else {
+                        Some(raw_val)
+                    }
+                }
+            };
+            if let Some(sid) = verified_sid
+                && let Some(values) = store.load(sid).await.map(Arc::new)
+            {
+                let sid_bytes: &[u8] = sid.as_bytes();
+                if sid_bytes.len() <= SID_STACK_CAP {
+                    sid_stack[..sid_bytes.len()].copy_from_slice(sid_bytes);
+                    sid_len = sid_bytes.len();
+                } else {
+                    owned_sid = Some(sid.to_owned());
+                }
+                loaded_values = Some(values);
+            }
+        }
+        if let Some(values) = loaded_values {
+            let sid_ref: &str = from_utf8(&sid_stack[..sid_len]).unwrap_or_default();
+            return Self::install_handle(ctx, sid_ref, owned_sid, values, true);
+        }
+        Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false)
+    }
+    #[inline]
+    fn persist_from_context_sync(&self, ctx: &mut Context, mem_store: &InMemorySessionStore) {
+        let Self {
+            config, compiled, ..
+        } = self;
+        let Some(handle) = ctx
+            .get_attributes()
+            .get(ATTR_SESSION_HANDLE_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SessionHandle>())
+        else {
+            return;
+        };
+        if !handle.inner.dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let mut cookie_buf: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
+        let mut cookie_len: Option<usize> = None;
+        let mut cookie_fallback: Option<String> = None;
+        let mut emit_clear: bool = false;
+        {
+            let Ok(mut guard) = handle.inner.state.lock() else {
+                return;
+            };
+            if !guard.dirty {
+                return;
+            }
+            if let Some(old_id) = guard.previous_id.as_deref() {
+                let _: bool = mem_store.delete_sync(old_id);
+            }
+            if guard.destroyed {
+                if !guard.id.is_empty() {
+                    let _: bool = mem_store.delete_sync(&guard.id);
+                }
+                emit_clear = compiled.valid_cookie_config;
+            } else {
+                if guard.id.is_empty() {
+                    guard.id = generate_session_id();
+                }
+                mem_store.save_sync_shared(
+                    &guard.id,
+                    Arc::clone(&guard.values),
+                    config.get_ttl_secs(),
+                );
+                if let Some(cookie_str) =
+                    self.format_live_set_cookie_stack(&guard.id, &mut cookie_buf)
+                {
+                    cookie_len = Some(cookie_str.len());
+                } else {
+                    cookie_fallback = Some(self.build_set_cookie(&guard.id, false));
+                }
+            }
+        }
+        if emit_clear {
+            ctx.get_mut_response()
+                .add_header(SET_COOKIE, &compiled.clear_cookie);
+        } else if let Some(len) = cookie_len {
+            if let Ok(cookie_str) = from_utf8(&cookie_buf[..len]) {
+                ctx.get_mut_response().add_header(SET_COOKIE, cookie_str);
+            }
+        } else if let Some(set_cookie) = cookie_fallback {
+            ctx.get_mut_response().add_header(SET_COOKIE, set_cookie);
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn try_persist_sync(&self, ctx: &mut Context) -> bool {
+        let Self { fast_store, .. } = self;
+        if let Some(mem_store) = fast_store {
+            self.persist_from_context_sync(ctx, mem_store);
+            return true;
+        }
+        let is_dirty: bool = ctx
+            .get_attributes()
+            .get(ATTR_SESSION_HANDLE_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SessionHandle>())
+            .is_some_and(SessionHandle::is_dirty);
+        !is_dirty
     }
     pub async fn persist_from_context(&self, ctx: &mut Context) {
         let Self {
@@ -38150,61 +39521,10 @@ impl SessionPlugin {
             fast_store,
         } = self;
         if let Some(mem_store) = fast_store {
-            let mut cookie_buf: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
-            let mut cookie_len: Option<usize> = None;
-            let mut cookie_fallback: Option<String> = None;
-            let mut emit_clear: bool = false;
-            {
-                let Some(handle) = ctx
-                    .get_attributes()
-                    .get(ATTR_SESSION_HANDLE_MAP_KEY)
-                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SessionHandle>())
-                else {
-                    return;
-                };
-                if !handle.inner.dirty.load(Ordering::Acquire) {
-                    return;
-                }
-                let Ok(guard) = handle.inner.state.lock() else {
-                    return;
-                };
-                if !guard.dirty {
-                    return;
-                }
-                if let Some(old_id) = guard.previous_id.as_deref() {
-                    let _: bool = mem_store.delete_sync(old_id);
-                }
-                if guard.destroyed {
-                    let _: bool = mem_store.delete_sync(&guard.id);
-                    emit_clear = compiled.valid_cookie_config;
-                } else {
-                    mem_store.save_sync_shared(
-                        &guard.id,
-                        Arc::clone(&guard.values),
-                        config.get_ttl_secs(),
-                    );
-                    if let Some(cookie_str) =
-                        self.format_live_set_cookie_stack(&guard.id, &mut cookie_buf)
-                    {
-                        cookie_len = Some(cookie_str.len());
-                    } else {
-                        cookie_fallback = Some(self.build_set_cookie(&guard.id, false));
-                    }
-                }
-            }
-            if emit_clear {
-                ctx.get_mut_response()
-                    .add_header(SET_COOKIE, &compiled.clear_cookie);
-            } else if let Some(len) = cookie_len {
-                if let Ok(cookie_str) = from_utf8(&cookie_buf[..len]) {
-                    ctx.get_mut_response().add_header(SET_COOKIE, cookie_str);
-                }
-            } else if let Some(set_cookie) = cookie_fallback {
-                ctx.get_mut_response().add_header(SET_COOKIE, set_cookie);
-            }
+            self.persist_from_context_sync(ctx, mem_store);
             return;
         }
-        let Some(state) = ctx
+        let Some(mut state) = ctx
             .get_attributes()
             .get(ATTR_SESSION_HANDLE_MAP_KEY)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SessionHandle>())
@@ -38216,12 +39536,17 @@ impl SessionPlugin {
             let _: bool = store.delete(&old_id).await;
         }
         if state.destroyed {
-            let _: bool = store.delete(&state.id).await;
+            if !state.id.is_empty() {
+                let _: bool = store.delete(&state.id).await;
+            }
             if compiled.valid_cookie_config {
                 ctx.get_mut_response()
                     .add_header(SET_COOKIE, &compiled.clear_cookie);
             }
             return;
+        }
+        if state.id.is_empty() {
+            state.id = generate_session_id();
         }
         let mut cookie_buf: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
         let stack_len: Option<usize> = self
@@ -38250,6 +39575,16 @@ impl ServerHook for SessionRequestHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = SessionPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.try_load_sync(ctx) {
+            return Some(Status::Continue);
+        }
+        None
+    }
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = SessionPlugin::get() else {
             return Status::Continue;
@@ -38261,6 +39596,16 @@ impl ServerHook for SessionRequestHook {
 impl ServerHook for SessionResponseHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = SessionPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.try_persist_sync(ctx) {
+            return Some(Status::Continue);
+        }
+        None
     }
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = SessionPlugin::get() else {
@@ -39236,22 +40581,33 @@ impl TracingPlugin {
             .map(str::to_owned);
         let emit_tp: bool = config.get_emit_traceparent();
         let emit_req: bool = config.get_emit_request_id();
-        if emit_tp || emit_req {
+        if emit_tp && emit_req {
+            let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
+            let req_str: &str = incoming_req_id
+                .as_deref()
+                .unwrap_or_else(|| from_utf8(&trace_bytes).unwrap_or_default());
             let response: &mut Response = ctx.get_mut_response();
-            if emit_tp {
-                let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
-                if let Some(tp_str) =
-                    format_traceparent_stack(&trace_bytes, &span_bytes, sampled, &mut tp_buf)
-                {
-                    response.set_header(HEADER_TRACEPARENT, tp_str);
-                }
-            }
-            if emit_req {
-                let req_str: &str = incoming_req_id
-                    .as_deref()
-                    .unwrap_or_else(|| from_utf8(&trace_bytes).unwrap_or_default());
+            if let Some(tp_str) =
+                format_traceparent_stack(&trace_bytes, &span_bytes, sampled, &mut tp_buf)
+            {
+                response
+                    .set_headers_batch(&[(HEADER_TRACEPARENT, tp_str), (X_REQUEST_ID, req_str)]);
+            } else {
                 response.set_header(X_REQUEST_ID, req_str);
             }
+        } else if emit_tp {
+            let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
+            if let Some(tp_str) =
+                format_traceparent_stack(&trace_bytes, &span_bytes, sampled, &mut tp_buf)
+            {
+                ctx.get_mut_response()
+                    .set_header(HEADER_TRACEPARENT, tp_str);
+            }
+        } else if emit_req {
+            let req_str: &str = incoming_req_id
+                .as_deref()
+                .unwrap_or_else(|| from_utf8(&trace_bytes).unwrap_or_default());
+            ctx.get_mut_response().set_header(X_REQUEST_ID, req_str);
         }
         PreparedTraceStart {
             trace_bytes,
@@ -39354,7 +40710,7 @@ impl TracingPlugin {
             prepared.tracestate,
         );
         if config.get_emit_server_timing() || !exporters.is_empty() {
-            ctx.set_attribute(ATTR_TRACE_STARTED_AT, Instant::now());
+            Self::put_preformatted_attr(ctx, ATTR_TRACE_STARTED_AT_MAP_KEY, Instant::now());
         }
     }
     pub fn start_request(&self, ctx: &mut Context) -> TraceContext {
@@ -39410,51 +40766,63 @@ impl TracingPlugin {
         if !need_tp && !need_req_id && !need_timing && !has_exporters {
             return;
         }
-        let has_trace_ctx: bool = ctx
-            .get_attributes()
-            .get(ATTR_TRACE_CONTEXT_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<TraceContext>())
-            .is_some();
-        if !has_trace_ctx {
-            return;
-        }
-        let duration_us: u64 = if need_timing || has_exporters {
-            ctx.get_attributes()
-                .get(ATTR_TRACE_STARTED_AT_MAP_KEY)
-                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
-                .map(|started: &Instant| started.elapsed().as_micros().min(u64::MAX as u128) as u64)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        if need_tp || need_req_id {
-            let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
-            let mut tp_fallback: Option<String> = None;
-            let mut tp_stack_ok: bool = false;
-            let mut req_id_copy: Option<String> = None;
-            if let Some(trace_ctx) = ctx
-                .get_attributes()
+        let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
+        let mut tp_fallback: Option<String> = None;
+        let mut tp_stack_ok: bool = false;
+        let mut req_id_copy: Option<String> = None;
+        let mut export_record: Option<SpanRecord> = None;
+        let duration_us: u64 = {
+            let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+            let Some(trace_ctx) = attrs
                 .get(ATTR_TRACE_CONTEXT_MAP_KEY)
                 .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<TraceContext>())
-            {
-                if need_tp {
-                    if format_traceparent_stack(
-                        trace_ctx.get_trace_id().as_bytes(),
-                        trace_ctx.get_span_id().as_bytes(),
-                        trace_ctx.get_sampled(),
-                        &mut tp_buf,
-                    )
-                    .is_some()
-                    {
-                        tp_stack_ok = true;
-                    } else {
-                        tp_fallback = Some(trace_ctx.to_traceparent());
-                    }
-                }
-                if need_req_id {
-                    req_id_copy = Some(trace_ctx.get_request_id().clone());
+            else {
+                return;
+            };
+            let elapsed_us: u64 = if need_timing || has_exporters {
+                attrs
+                    .get(ATTR_TRACE_STARTED_AT_MAP_KEY)
+                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
+                    .map(|started: &Instant| {
+                        started.elapsed().as_micros().min(u64::MAX as u128) as u64
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if need_tp {
+                if format_traceparent_stack(
+                    trace_ctx.get_trace_id().as_bytes(),
+                    trace_ctx.get_span_id().as_bytes(),
+                    trace_ctx.get_sampled(),
+                    &mut tp_buf,
+                )
+                .is_some()
+                {
+                    tp_stack_ok = true;
+                } else {
+                    tp_fallback = Some(trace_ctx.to_traceparent());
                 }
             }
+            if need_req_id {
+                req_id_copy = Some(trace_ctx.get_request_id().clone());
+            }
+            if has_exporters {
+                export_record = Some(SpanRecord {
+                    trace_id: trace_ctx.get_trace_id().clone(),
+                    span_id: trace_ctx.get_span_id().clone(),
+                    parent_span_id: trace_ctx.get_parent_span_id(),
+                    request_id: trace_ctx.get_request_id().clone(),
+                    method: ctx.get_request().get_method().to_string(),
+                    path: ctx.get_request().get_path().clone(),
+                    status_code: ctx.get_response().get_status_code(),
+                    duration_us: elapsed_us,
+                    sampled: trace_ctx.get_sampled(),
+                });
+            }
+            elapsed_us
+        };
+        if need_tp || need_req_id {
             let response: &mut Response = ctx.get_mut_response();
             if need_tp {
                 if tp_stack_ok {
@@ -39485,23 +40853,7 @@ impl TracingPlugin {
                 response.set_header(SERVER_TIMING, &header_val);
             }
         }
-        if has_exporters
-            && let Some(trace_ctx) = ctx
-                .get_attributes()
-                .get(ATTR_TRACE_CONTEXT_MAP_KEY)
-                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<TraceContext>())
-        {
-            let record: SpanRecord = SpanRecord {
-                trace_id: trace_ctx.get_trace_id().clone(),
-                span_id: trace_ctx.get_span_id().clone(),
-                parent_span_id: trace_ctx.get_parent_span_id(),
-                request_id: trace_ctx.get_request_id().clone(),
-                method: ctx.get_request().get_method().to_string(),
-                path: ctx.get_request().get_path().clone(),
-                status_code: ctx.get_response().get_status_code(),
-                duration_us,
-                sampled: trace_ctx.get_sampled(),
-            };
+        if let Some(record) = export_record {
             for exporter in exporters.iter() {
                 exporter.export(&record);
             }
@@ -39512,24 +40864,32 @@ impl ServerHook for TracingRequestHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = TracingPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         plugin.start_request_hook(ctx);
-        Status::Continue
+        Some(Status::Continue)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 impl ServerHook for TracingResponseHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = TracingPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         plugin.finish_request(ctx);
-        Status::Continue
+        Some(Status::Continue)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -39550,7 +40910,6 @@ pub const HEADER_TRACESTATE: &str = "tracestate";
 pub const ATTR_TRACE_CONTEXT: &str = "hyperlane_plugin_tracing_context";
 pub(crate) const ATTR_TRACE_CONTEXT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_context\")";
-pub(crate) const ATTR_TRACE_STARTED_AT: &str = "hyperlane_plugin_tracing_started_at";
 pub(crate) const ATTR_TRACE_STARTED_AT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_started_at\")";
 pub(crate) const TRACEPARENT_VERSION: &str = "00";
@@ -40021,7 +41380,7 @@ pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*};
 pub(crate) use r#static::*;
 use std::{
     cell::Cell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     process,
     str::from_utf8,
     sync::{
@@ -40399,6 +41758,24 @@ impl LoggerPlugin {
     {
         log::debug!("{}", data.as_ref());
     }
+    #[inline(always)]
+    pub(crate) fn put_started_at(ctx: &mut Context, started: Instant) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTRIBUTE_STARTED_AT_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<Instant>()
+            {
+                *existing = started;
+                return;
+            }
+            *slot = Arc::new(started);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTRIBUTE_STARTED_AT_MAP_KEY.to_owned(), Arc::new(started));
+    }
     pub fn log_trace<T>(data: T)
     where
         T: AsRef<str>,
@@ -40411,12 +41788,16 @@ impl ServerHook for RequestLogger {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
-            return Status::Continue;
+            return Some(Status::Continue);
         }
-        ctx.set_attribute(ATTRIBUTE_STARTED_AT, Instant::now());
-        Status::Continue
+        LoggerPlugin::put_started_at(ctx, Instant::now());
+        Some(Status::Continue)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 impl ServerHook for ResponseLogger {
@@ -40424,15 +41805,16 @@ impl ServerHook for ResponseLogger {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
-            return Status::Continue;
+            return Some(Status::Continue);
         }
-        let started_at: Option<&Instant> = ctx.try_get_attribute_ref(ATTRIBUTE_STARTED_AT);
-        let elapsed: u128 = match started_at {
-            Some(started_at) => started_at.elapsed().as_millis(),
-            None => 0,
-        };
+        let elapsed: u128 = ctx
+            .get_attributes()
+            .get(ATTRIBUTE_STARTED_AT_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
+            .map_or(0, |started_at: &Instant| started_at.elapsed().as_millis());
         let method_text: &str = request_method_str(ctx.get_request().get_method());
         let path: &str = ctx.get_request().get_path().as_str();
         let status: usize = ctx.get_response().get_status_code();
@@ -40443,7 +41825,10 @@ impl ServerHook for ResponseLogger {
             status,
             elapsed
         );
-        Status::Continue
+        Some(Status::Continue)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -40483,7 +41868,8 @@ pub(crate) const DEBUG_FIELD_CONSOLE: &str = "console";
 pub(crate) const DEBUG_FIELD_FORMAT: &str = "format";
 pub(crate) const DEBUG_FIELD_CHANNEL_CAPACITY: &str = "channel_capacity";
 pub(crate) const DEBUG_FIELD_HAS_SINK: &str = "has_sink";
-pub(crate) const ATTRIBUTE_STARTED_AT: &str = "hyperlane-plugin-logger-started-at";
+pub(crate) const ATTRIBUTE_STARTED_AT_MAP_KEY: &str =
+    "External(\"hyperlane-plugin-logger-started-at\")";
 pub(crate) const PATH_UNKNOWN: &str = "-";
 pub(crate) const METHOD_UNKNOWN: &str = "-";
 pub(crate) const ERROR_CONFIG_ALREADY_SET: &str = "the logger configuration was already set";
@@ -40848,8 +42234,8 @@ use std::{
 };
 use {
     hyperlane::{
-        CONNECT, Context, DELETE, GET, HEAD, Method, OPTIONS, PATCH, POST, PUT, ServerHook, Status,
-        Stream, TRACE,
+        ArcAnySendSync, CONNECT, Context, DELETE, GET, HEAD, Method, OPTIONS, PATCH, POST, PUT,
+        ServerHook, Status, Stream, TRACE,
     },
     log::{Level, Metadata, Record, SetLoggerError, log_enabled, set_logger, set_max_level},
 };
@@ -41128,6 +42514,16 @@ impl ServerHook for BodyLimitHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = BodyLimitPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        match plugin.evaluate(ctx.get_request()) {
+            BodyLimitDecision::Allow { .. } => Some(Status::Continue),
+            BodyLimitDecision::Reject { .. } => None,
+        }
     }
     #[inline(always)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
@@ -41902,18 +43298,20 @@ impl CompressionPlugin {
         if !config.get_decompress_requests() || request.get_body().is_empty() {
             return Ok(false);
         }
-        let encoding_raw: String = match request
-            .get_headers()
-            .get(CONTENT_ENCODING)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-        {
-            Some(v) => v.trim().to_owned(),
-            None => return Ok(false),
+        let codec: Compress = {
+            let Some(raw) = request
+                .get_headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+            else {
+                return Ok(false);
+            };
+            let trimmed: &str = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
+                return Ok(false);
+            }
+            trimmed.parse::<Compress>().unwrap_or_default()
         };
-        if encoding_raw.is_empty() || encoding_raw.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
-            return Ok(false);
-        }
-        let codec: Compress = encoding_raw.parse::<Compress>().unwrap_or_default();
         if codec.is_unknown() {
             if config.get_reject_unknown_encoding() {
                 return Err(HttpStatus::UnsupportedMediaType);
@@ -41997,6 +43395,16 @@ impl ServerHook for CompressionRequestHook {
         Self
     }
     #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CompressionPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.decompress_request(ctx.get_mut_request()).is_ok() {
+            return Some(Status::Continue);
+        }
+        None
+    }
+    #[inline(always)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = CompressionPlugin::get() else {
             return Status::Continue;
@@ -42024,12 +43432,16 @@ impl ServerHook for CompressionResponseHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = CompressionPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         let _: bool = plugin.apply_response_compression(ctx);
-        Status::Continue
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -42451,6 +43863,27 @@ impl ServerHook for OpenapiHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = OpenApiPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let OpenApiPlugin { config, .. } = plugin;
+        let method: &Method = ctx.get_request().get_method();
+        if !method.is_get() && !method.is_head() {
+            return Some(Status::Continue);
+        }
+        let path: &str = ctx.get_request().get_path();
+        if path == config.get_spec_path().as_str() {
+            return None;
+        }
+        if let Some(docs_path) = config.try_get_docs_path()
+            && path == docs_path.as_str()
+        {
+            return None;
+        }
+        Some(Status::Continue)
     }
     #[inline(always)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
@@ -43832,10 +45265,11 @@ impl Drop for SseSubscription {
 }
 impl SseStream {
     pub fn prepare(ctx: &mut Context) {
-        ctx.get_mut_response()
-            .set_header(CONTENT_TYPE, SSE_CONTENT_TYPE)
-            .set_header(CACHE_CONTROL, SSE_CACHE_CONTROL)
-            .set_header(SSE_ACCEL_BUFFERING_HEADER, SSE_ACCEL_BUFFERING_VALUE);
+        ctx.get_mut_response().set_headers_batch(&[
+            (CONTENT_TYPE, SSE_CONTENT_TYPE),
+            (CACHE_CONTROL, SSE_CACHE_CONTROL),
+            (SSE_ACCEL_BUFFERING_HEADER, SSE_ACCEL_BUFFERING_VALUE),
+        ]);
     }
     #[inline]
     pub async fn send_event(stream: &mut Stream, event: &SseEvent) -> Result<(), SseError> {
@@ -44661,8 +46095,21 @@ impl EnvPlugin {
             format!("{prefix}{key}")
         }
     }
+    #[inline]
     pub fn get_str(&self, key: &str) -> Option<&str> {
-        let Self { values, .. } = self;
+        let Self { prefix, values } = self;
+        if prefix.is_empty() {
+            return values.get(key).map(String::as_str);
+        }
+        let total: usize = prefix.len() + key.len();
+        if total <= ENV_KEY_STACK_CAP {
+            let mut stack: [u8; ENV_KEY_STACK_CAP] = [0u8; ENV_KEY_STACK_CAP];
+            stack[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            stack[prefix.len()..total].copy_from_slice(key.as_bytes());
+            if let Ok(resolved) = from_utf8(&stack[..total]) {
+                return values.get(resolved).map(String::as_str);
+            }
+        }
         let resolved: String = self.full_key(key);
         values.get(&resolved).map(String::as_str)
     }
@@ -44695,14 +46142,24 @@ impl EnvPlugin {
         let Some(raw) = self.get_str(key) else {
             return Ok(None);
         };
-        let lower: String = raw.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            BOOL_TRUE | "1" | "yes" | "on" => Ok(Some(true)),
-            BOOL_FALSE | "0" | "no" | "off" => Ok(Some(false)),
-            _ => Err(EnvError::Parse {
+        let trimmed: &str = raw.trim();
+        if trimmed.eq_ignore_ascii_case(BOOL_TRUE)
+            || trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            Ok(Some(true))
+        } else if trimmed.eq_ignore_ascii_case(BOOL_FALSE)
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            Ok(Some(false))
+        } else {
+            Err(EnvError::Parse {
                 key: self.full_key(key),
                 reason: ERR_INVALID_BOOL.to_owned(),
-            }),
+            })
         }
     }
     pub fn get_duration(&self, key: &str) -> Result<Option<Duration>, EnvError> {
@@ -44750,16 +46207,18 @@ impl EnvPlugin {
             cfg.set_ttl(Some(ttl_val));
         }
         if let Some(proto_raw) = self.get_str(KEY_PROTOCOL) {
-            let proto: ServerProtocol = match proto_raw.trim().to_ascii_lowercase().as_str() {
-                PROTO_HTTP1 => ServerProtocol::Http1,
-                PROTO_HTTP2 => ServerProtocol::Http2,
-                PROTO_HTTP3 => ServerProtocol::Http3,
-                _ => {
-                    return Err(EnvError::Parse {
-                        key: self.full_key(KEY_PROTOCOL),
-                        reason: ERR_INVALID_PROTOCOL.to_owned(),
-                    });
-                }
+            let trimmed: &str = proto_raw.trim();
+            let proto: ServerProtocol = if trimmed.eq_ignore_ascii_case(PROTO_HTTP1) {
+                ServerProtocol::Http1
+            } else if trimmed.eq_ignore_ascii_case(PROTO_HTTP2) {
+                ServerProtocol::Http2
+            } else if trimmed.eq_ignore_ascii_case(PROTO_HTTP3) {
+                ServerProtocol::Http3
+            } else {
+                return Err(EnvError::Parse {
+                    key: self.full_key(KEY_PROTOCOL),
+                    reason: ERR_INVALID_PROTOCOL.to_owned(),
+                });
             };
             cfg.set_protocol(proto);
         }
@@ -44822,6 +46281,7 @@ pub(crate) const ERR_INVALID_PROTOCOL: &str = "expected http1, http2, or http3";
 pub(crate) const ERR_MISSING_EQ: &str = "missing '=' separator";
 pub(crate) const ERR_INVALID_KEY: &str = "invalid variable name";
 pub(crate) const ERR_UNCLOSED_QUOTE: &str = "unterminated quoted value";
+pub(crate) const ENV_KEY_STACK_CAP: usize = 128;
 ```
 # Path: hyperlane/plugin/env/src/struct.rs
 ```rust
@@ -44976,7 +46436,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     fs, io,
     path::Path,
-    str::{Chars, FromStr},
+    str::{Chars, FromStr, from_utf8},
     sync::OnceLock,
     time::Duration,
 };
@@ -45247,6 +46707,132 @@ impl CanaryPlugin {
         })
     }
     #[inline]
+    pub(crate) fn evaluate_into_context(&self, ctx: &mut Context) {
+        let Self {
+            config,
+            rules,
+            sticky_header_lower,
+            override_header_lower,
+            ..
+        } = self;
+        let matched: Option<CanaryRuleMatch> = {
+            let request: &Request = ctx.get_request();
+            let path: &str = request.get_path();
+            if let Some((rule_idx, rule)) = rules
+                .iter()
+                .enumerate()
+                .find(|(_, r): &(usize, &CompiledExperiment)| path_matches_prefix(path, &r.prefix))
+            {
+                if let Some(ov_header) = override_header_lower
+                    && let Some(ov_val) = request
+                        .get_headers()
+                        .get(ov_header.as_str())
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                    && !ov_val.trim().is_empty()
+                {
+                    Some(CanaryRuleMatch {
+                        rule_idx,
+                        arm_idx: None,
+                        override_variant: Some(ov_val.trim().to_owned()),
+                        bucket: 0,
+                        overridden: true,
+                    })
+                } else {
+                    let subject: &str = if !sticky_header_lower.is_empty()
+                        && let Some(val) = request
+                            .get_headers()
+                            .get(sticky_header_lower.as_str())
+                            .and_then(|vals: &VecDeque<String>| vals.back())
+                    {
+                        val.trim()
+                    } else if let Some(cookie_name) = config.try_get_sticky_cookie()
+                        && let Some(raw_cookie) = request
+                            .get_headers()
+                            .get(COOKIE)
+                            .and_then(|vals: &VecDeque<String>| vals.back())
+                        && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
+                    {
+                        found
+                    } else {
+                        path
+                    };
+                    let bucket: u16 = bucket_basis_points(&rule.name, subject);
+                    let mut arm_idx: Option<usize> = None;
+                    for (idx, (upper, _)) in rule.cumulative.iter().enumerate() {
+                        if bucket < *upper {
+                            arm_idx = Some(idx);
+                            break;
+                        }
+                    }
+                    Some(CanaryRuleMatch {
+                        rule_idx,
+                        arm_idx,
+                        override_variant: None,
+                        bucket,
+                        overridden: false,
+                    })
+                }
+            } else {
+                None
+            }
+        };
+        let Some(CanaryRuleMatch {
+            rule_idx,
+            arm_idx,
+            override_variant,
+            bucket,
+            overridden,
+        }) = matched
+        else {
+            return;
+        };
+        let rule: &CompiledExperiment = &rules[rule_idx];
+        let rule_variant_ref: &str = if let Some(idx) = arm_idx {
+            rule.cumulative[idx].1.as_str()
+        } else {
+            rule.default_variant.as_str()
+        };
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_CANARY_DECISION_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<CanaryDecision>()
+            {
+                existing.experiment.clear();
+                existing.experiment.push_str(&rule.name);
+                if let Some(ov) = override_variant {
+                    existing.variant = ov;
+                } else {
+                    existing.variant.clear();
+                    existing.variant.push_str(rule_variant_ref);
+                }
+                existing.bucket = bucket;
+                existing.overridden = overridden;
+                return;
+            }
+            let variant_owned: String =
+                override_variant.unwrap_or_else(|| rule_variant_ref.to_owned());
+            *slot = Arc::new(CanaryDecision {
+                experiment: rule.name.clone(),
+                variant: variant_owned,
+                bucket,
+                overridden,
+            });
+            return;
+        }
+        let variant_owned: String = override_variant.unwrap_or_else(|| rule_variant_ref.to_owned());
+        ctx.get_mut_attributes().insert(
+            ATTR_CANARY_DECISION_MAP_KEY.to_owned(),
+            Arc::new(CanaryDecision {
+                experiment: rule.name.clone(),
+                variant: variant_owned,
+                bucket,
+                overridden,
+            }),
+        );
+    }
+    #[inline]
     pub fn apply_response_headers(&self, ctx: &mut Context) {
         let Self {
             config,
@@ -45257,16 +46843,45 @@ impl CanaryPlugin {
         if variant_header_lower.is_empty() {
             return;
         }
-        let Some(variant_copy): Option<String> = ctx
-            .try_get_attribute_ref::<CanaryDecision, _>(ATTR_CANARY_DECISION)
-            .map(|d: &CanaryDecision| d.get_variant().clone())
-        else {
+        let mut stack_buf: [u8; VARIANT_STACK_CAP] = [0u8; VARIANT_STACK_CAP];
+        let mut stack_len: Option<usize> = None;
+        let mut heap_copy: Option<String> = None;
+        {
+            let Some(decision) = ctx
+                .get_attributes()
+                .get(ATTR_CANARY_DECISION_MAP_KEY)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CanaryDecision>())
+            else {
+                return;
+            };
+            let var_bytes: &[u8] = decision.get_variant().as_bytes();
+            if var_bytes.len() <= VARIANT_STACK_CAP {
+                stack_buf[..var_bytes.len()].copy_from_slice(var_bytes);
+                stack_len = Some(var_bytes.len());
+            } else {
+                heap_copy = Some(decision.get_variant().clone());
+            }
+        }
+        let variant_str: &str = if let Some(len) = stack_len {
+            from_utf8(&stack_buf[..len]).unwrap_or_default()
+        } else if let Some(ref owned) = heap_copy {
+            owned.as_str()
+        } else {
             return;
         };
         let response: &mut Response = ctx.get_mut_response();
-        response.set_header(variant_header_lower.as_str(), variant_copy.as_str());
         if config.get_emit_vary() && !sticky_header_lower.is_empty() {
-            merge_vary_header(response, sticky_header_lower);
+            if !response.get_headers().contains_key(VARY) {
+                response.set_headers_batch(&[
+                    (variant_header_lower.as_str(), variant_str),
+                    (VARY, sticky_header_lower.as_str()),
+                ]);
+            } else {
+                response.set_header(variant_header_lower.as_str(), variant_str);
+                merge_vary_header(response, sticky_header_lower);
+            }
+        } else {
+            response.set_header(variant_header_lower.as_str(), variant_str);
         }
     }
 }
@@ -45276,14 +46891,16 @@ impl ServerHook for CanaryRequestHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = CanaryPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
-        if let Some(decision) = plugin.evaluate(ctx.get_request()) {
-            ctx.set_attribute(ATTR_CANARY_DECISION, decision);
-        }
-        Status::Continue
+        plugin.evaluate_into_context(ctx);
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 impl ServerHook for CanaryResponseHook {
@@ -45292,12 +46909,16 @@ impl ServerHook for CanaryResponseHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = CanaryPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         plugin.apply_response_headers(ctx);
-        Status::Continue
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -45314,6 +46935,9 @@ pub const DEFAULT_STICKY_HEADER: &str = "x-user-id";
 pub const DEFAULT_OVERRIDE_HEADER: &str = "x-canary-override";
 pub const DEFAULT_VARIANT_HEADER: &str = "x-variant";
 pub(crate) const ROOT_SLASH: &str = "/";
+pub(crate) const ATTR_CANARY_DECISION_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_canary.decision\")";
+pub(crate) const VARIANT_STACK_CAP: usize = 64;
 ```
 # Path: hyperlane/plugin/canary/src/struct.rs
 ```rust
@@ -45371,6 +46995,14 @@ pub struct CanaryRequestHook;
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::response_middleware(-68)]
 pub struct CanaryResponseHook;
+#[derive(Debug)]
+pub(crate) struct CanaryRuleMatch {
+    pub(crate) rule_idx: usize,
+    pub(crate) arm_idx: Option<usize>,
+    pub(crate) override_variant: Option<String>,
+    pub(crate) bucket: u16,
+    pub(crate) overridden: bool,
+}
 ```
 # Path: hyperlane/plugin/canary/src/fn.rs
 ```rust
@@ -45450,9 +47082,17 @@ mod r#struct;
 mod tests;
 pub use {r#const::*, r#fn::*, r#struct::*};
 pub(crate) use r#static::*;
-use std::{collections::VecDeque, hash::Hasher, sync::OnceLock};
+use std::{
+    collections::VecDeque,
+    hash::Hasher,
+    str::from_utf8,
+    sync::{Arc, OnceLock},
+};
 use {
-    hyperlane::{COOKIE, Context, Request, Response, ServerHook, Status, Stream, VARY, XxHash3_64},
+    hyperlane::{
+        ArcAnySendSync, COOKIE, Context, Request, Response, ServerHook, Status, Stream, VARY,
+        XxHash3_64,
+    },
     lombok_macros::*,
 };
 ```
@@ -46246,6 +47886,16 @@ impl ServerHook for GatewayHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = GatewayPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.get_runtime().match_route_for_ctx(ctx).is_none() {
+            return Some(Status::Continue);
+        }
+        None
+    }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = GatewayPlugin::get() else {
             return Status::Continue;
@@ -46988,6 +48638,17 @@ impl ServerHook for SecurityRequestHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = SecurityPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.inspect_request(ctx).is_err() {
+            return None;
+        }
+        plugin.apply_headers(ctx.get_mut_response());
+        Some(Status::Continue)
+    }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = SecurityPlugin::get() else {
             return Status::Continue;
@@ -47007,12 +48668,16 @@ impl ServerHook for SecurityResponseHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = SecurityPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         plugin.apply_headers(ctx.get_mut_response());
-        Status::Continue
+        Some(Status::Continue)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -47942,7 +49607,7 @@ impl MaintenancePlugin {
     #[inline(always)]
     pub fn current_mode(&self) -> MaintenanceMode {
         let Self { mode, .. } = self;
-        mode_from_u8(mode.load(Ordering::Acquire))
+        mode_from_u8(mode.load(Ordering::Relaxed))
     }
     #[inline(always)]
     pub fn set_mode(&self, next: MaintenanceMode) {
@@ -48037,6 +49702,16 @@ impl ServerHook for MaintenanceHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = MaintenancePlugin::get() else {
+            return Some(Status::Continue);
+        };
+        match plugin.evaluate(ctx.get_request()) {
+            MaintenanceDecision::Allow | MaintenanceDecision::Bypassed => Some(Status::Continue),
+            MaintenanceDecision::RejectReadOnly | MaintenanceDecision::RejectMaintenance => None,
+        }
     }
     #[inline(always)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
@@ -49335,6 +51010,16 @@ impl WebhookPlugin {
 impl ServerHook for WebhookHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = WebhookPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.get_verifier().verify_context_hook(ctx).is_ok() {
+            return Some(Status::Continue);
+        }
+        None
     }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = WebhookPlugin::get() else {
@@ -50806,6 +52491,17 @@ impl ServerHook for GrpcHook {
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if GrpcPlugin::get().is_none() {
+            return Some(Status::Continue);
+        }
+        let req: &Request = ctx.get_request();
+        if !request_header_back(req, CONTENT_TYPE).is_some_and(is_grpc_content_type) {
+            return Some(Status::Continue);
+        }
+        None
+    }
 }
 ```
 # Path: hyperlane/plugin/grpc/src/enum.rs
@@ -52141,6 +53837,16 @@ impl ServerHook for RpcHook {
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = RpcPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_path() != plugin.get_config().get_endpoint() {
+            return Some(Status::Continue);
+        }
+        None
+    }
 }
 ```
 # Path: hyperlane/plugin/rpc/src/enum.rs
@@ -53376,6 +55082,22 @@ impl CompiledBreaker {
         }
     }
     #[inline]
+    pub(crate) fn record_closed_outcome(&self, status_code: usize) {
+        let Self { state, rule, .. } = self;
+        let is_failure: bool = self.is_failure_status(status_code);
+        let current_slot: u64 = self.current_slot_fast();
+        self.record_window_sample_slot(current_slot, is_failure);
+        if is_failure && state.load(Ordering::Relaxed) == STATE_CLOSED {
+            let (total, failures): (u64, u64) = self.read_window_totals_for_slot(current_slot);
+            if total >= rule.get_minimum_requests() {
+                let ratio: f64 = (failures as f64) / (total as f64);
+                if ratio >= rule.get_failure_rate_threshold() {
+                    self.trip_open(STATE_CLOSED, self.now_ms());
+                }
+            }
+        }
+    }
+    #[inline]
     pub(crate) fn record_outcome(&self, permit: &BreakerPermit, status_code: usize) {
         let Self {
             state,
@@ -53383,23 +55105,12 @@ impl CompiledBreaker {
             half_open_successes,
             ..
         } = self;
-        let is_failure: bool = self.is_failure_status(status_code);
         match permit {
             BreakerPermit::Closed { .. } => {
-                let current_slot: u64 = self.current_slot_fast();
-                self.record_window_sample_slot(current_slot, is_failure);
-                if is_failure && state.load(Ordering::Relaxed) == STATE_CLOSED {
-                    let (total, failures): (u64, u64) =
-                        self.read_window_totals_for_slot(current_slot);
-                    if total >= rule.get_minimum_requests() {
-                        let ratio: f64 = (failures as f64) / (total as f64);
-                        if ratio >= rule.get_failure_rate_threshold() {
-                            self.trip_open(STATE_CLOSED, self.now_ms());
-                        }
-                    }
-                }
+                self.record_closed_outcome(status_code);
             }
             BreakerPermit::HalfOpenProbe(guard) => {
+                let is_failure: bool = self.is_failure_status(status_code);
                 if !guard.mark_completed() {
                     return;
                 }
@@ -53479,6 +55190,21 @@ impl CircuitBreakerEngine {
         }
         None
     }
+    #[inline(always)]
+    pub(crate) fn try_admit_closed_sync(&self, path: &str) -> bool {
+        let Self { breakers, .. } = self;
+        let Some(slot_idx) = self.match_slot(path) else {
+            return true;
+        };
+        breakers[slot_idx].state.load(Ordering::Relaxed) == STATE_CLOSED
+    }
+    #[inline]
+    pub(crate) fn record_closed_for_path(&self, path: &str, status_code: usize) {
+        let Self { breakers, .. } = self;
+        if let Some(slot_idx) = self.match_slot(path) {
+            breakers[slot_idx].record_closed_outcome(status_code);
+        }
+    }
     #[inline]
     pub fn before_request(&self, path: &str) -> Result<Option<BreakerPermit>, &Vec<u8>> {
         let Self { breakers, .. } = self;
@@ -53530,17 +55256,33 @@ impl ServerHook for CircuitBreakerRequestHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CircuitBreakerPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin
+            .get_engine()
+            .try_admit_closed_sync(ctx.get_request().get_path())
+        {
+            return Some(Status::Continue);
+        }
+        None
+    }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = CircuitBreakerPlugin::get() else {
             return Status::Continue;
         };
         let path: &str = ctx.get_request().get_path();
         match plugin.get_engine().before_request(path) {
+            Ok(Some(BreakerPermit::Closed { .. })) | Ok(None) => Status::Continue,
             Ok(Some(permit)) => {
-                ctx.set_attribute(ATTR_CIRCUIT_BREAKER_TOKEN, permit);
+                ctx.get_mut_attributes().insert(
+                    ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY.to_owned(),
+                    Arc::new(permit),
+                );
                 Status::Continue
             }
-            Ok(None) => Status::Continue,
             Err(prebuilt_wire) => {
                 let _: Result<(), ResponseError> = stream.try_send(prebuilt_wire).await;
                 Status::Reject
@@ -53552,18 +55294,27 @@ impl ServerHook for CircuitBreakerResponseHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = CircuitBreakerPlugin::get() else {
-            return Status::Continue;
-        };
-        let Some(permit) = ctx.try_get_attribute::<BreakerPermit, _>(ATTR_CIRCUIT_BREAKER_TOKEN)
-        else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         let status_code: usize = ctx.get_response().get_status_code();
-        plugin.get_engine().after_response(&permit, status_code);
-        ctx.remove_attribute(ATTR_CIRCUIT_BREAKER_TOKEN);
-        Status::Continue
+        let engine: &CircuitBreakerEngine = plugin.get_engine();
+        if !ctx.get_attributes().is_empty()
+            && let Some(raw_token) = ctx
+                .get_mut_attributes()
+                .remove(ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY)
+            && let Some(permit) = raw_token.downcast_ref::<BreakerPermit>()
+        {
+            engine.after_response(permit, status_code);
+            return Some(Status::Continue);
+        }
+        engine.record_closed_for_path(ctx.get_request().get_path(), status_code);
+        Some(Status::Continue)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -53604,6 +55355,8 @@ pub const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 pub const DEFAULT_OPEN_BODY: &[u8] = b"Circuit Open";
 pub const DEFAULT_OPEN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub(crate) const STATE_CLOSED: u8 = 0;
+pub(crate) const ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_circuit_breaker_token\")";
 pub(crate) const STATE_OPEN: u8 = 1;
 pub(crate) const STATE_HALF_OPEN: u8 = 2;
 pub(crate) const DEFAULT_FAILURE_STATUS_MIN: usize = 500;
@@ -53650,6 +55403,7 @@ pub(crate) struct FastDiv64 {
     pub(crate) magic: u64,
     pub(crate) shift: u32,
 }
+#[repr(align(64))]
 pub(crate) struct WindowBucket {
     pub(crate) epoch_slot: AtomicU64,
     pub(crate) total: AtomicU64,
@@ -54526,6 +56280,39 @@ impl RateLimitPlugin {
         *use_default_ip_fast_path
     }
     #[inline]
+    pub(crate) fn try_evaluate_key_sync(&self, key: &str, ctx: &mut Context) -> Option<bool> {
+        let Self {
+            policy,
+            fast_store,
+            preformatted_limit,
+            expected_limit,
+            ..
+        } = self;
+        let limiter: &ShardedRateLimiter = fast_store.as_ref()?;
+        let decision: RateLimitDecision = limiter.check_direct(key);
+        if !decision.get_allowed() {
+            return None;
+        }
+        if policy.get_include_headers() {
+            let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let limit_str: &str = if decision.get_limit() == *expected_limit {
+                preformatted_limit.as_str()
+            } else {
+                format_u64_stack(decision.get_limit(), &mut limit_buf)
+            };
+            let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
+            let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
+            ctx.get_mut_response().set_headers_batch(&[
+                (HEADER_RATE_LIMIT_LIMIT, limit_str),
+                (HEADER_RATE_LIMIT_REMAINING, rem_str),
+                (HEADER_RATE_LIMIT_RESET, reset_str),
+            ]);
+        }
+        Some(true)
+    }
+    #[inline]
     pub fn evaluate_key(&self, key: &str, ctx: &mut Context) -> RateLimitDecision {
         let Self {
             policy,
@@ -54551,10 +56338,11 @@ impl RateLimitPlugin {
             };
             let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
             let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
-            response
-                .set_header(HEADER_RATE_LIMIT_LIMIT, limit_str)
-                .set_header(HEADER_RATE_LIMIT_REMAINING, rem_str)
-                .set_header(HEADER_RATE_LIMIT_RESET, reset_str);
+            response.set_headers_batch(&[
+                (HEADER_RATE_LIMIT_LIMIT, limit_str),
+                (HEADER_RATE_LIMIT_REMAINING, rem_str),
+                (HEADER_RATE_LIMIT_RESET, reset_str),
+            ]);
         }
         if !decision.get_allowed() {
             let mut retry_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
@@ -54570,6 +56358,35 @@ impl RateLimitPlugin {
 impl ServerHook for RateLimitHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = RateLimitPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let exempt_paths: &Vec<String> = plugin.get_policy().get_exempt_paths();
+        if !exempt_paths.is_empty() {
+            let path: &str = ctx.get_request().get_path();
+            if exempt_paths.iter().any(|exempt: &String| exempt == path) {
+                return Some(Status::Continue);
+            }
+        }
+        let admitted: Option<bool> = if plugin.is_default_ip_fast_path() {
+            let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
+            let peer_key: &str = if let Ok(addr) = stream.get_peer_addr() {
+                format_ip_stack(addr.ip(), &mut ip_buf)
+            } else {
+                FALLBACK_CLIENT_KEY
+            };
+            plugin.try_evaluate_key_sync(peer_key, ctx)
+        } else {
+            let key: String = plugin.get_key_extractor().extract(stream, ctx);
+            plugin.try_evaluate_key_sync(&key, ctx)
+        };
+        if admitted.is_some() {
+            return Some(Status::Continue);
+        }
+        None
     }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = RateLimitPlugin::get() else {
@@ -55869,6 +57686,23 @@ impl ServerHook for IdempotencyRequestHook {
             }
         }
     }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = IdempotencyPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let req: &Request = ctx.get_request();
+        if !plugin.is_guarded_method(req.get_method()) {
+            return Some(Status::Continue);
+        }
+        let config: &IdempotencyConfig = plugin.get_config();
+        let raw_key: Option<&str> =
+            find_header_back_ref(req.get_headers(), config.get_header_name());
+        if raw_key.is_none() && !plugin.requires_key(req.get_path()) {
+            return Some(Status::Continue);
+        }
+        None
+    }
 }
 impl ServerHook for IdempotencyResponseHook {
     #[inline(always)]
@@ -55879,6 +57713,9 @@ impl ServerHook for IdempotencyResponseHook {
         let Some(plugin) = IdempotencyPlugin::get() else {
             return Status::Continue;
         };
+        if !plugin.is_guarded_method(ctx.get_request().get_method()) {
+            return Status::Continue;
+        }
         let Some(guard) =
             ctx.try_get_attribute::<IdempotencyInFlightGuard, _>(ATTR_IDEMPOTENCY_GUARD)
         else {
@@ -55915,6 +57752,22 @@ impl ServerHook for IdempotencyResponseHook {
             plugin.get_store().release(guard.storage_key()).await;
         }
         Status::Continue
+    }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = IdempotencyPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if !plugin.is_guarded_method(ctx.get_request().get_method()) {
+            return Some(Status::Continue);
+        }
+        if ctx
+            .try_get_attribute_ref::<IdempotencyInFlightGuard, _>(ATTR_IDEMPOTENCY_GUARD)
+            .is_none()
+        {
+            return Some(Status::Continue);
+        }
+        None
     }
 }
 ```
@@ -56648,7 +58501,22 @@ impl Hasher for FnvHasher {
     fn write(&mut self, bytes: &[u8]) {
         let Self { state } = self;
         let mut h: u64 = *state;
-        for &b in bytes {
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(FX_HASH_K);
+        }
+        let mut tail: &[u8] = rem;
+        if tail.len() >= 4 {
+            let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(FX_HASH_K);
+            tail = &tail[4..];
+        }
+        if tail.len() >= 2 {
+            let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+            h = (h.rotate_left(5) ^ u64::from(half)).wrapping_mul(FX_HASH_K);
+            tail = &tail[2..];
+        }
+        if let Some(&b) = tail.first() {
             h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_HASH_K);
         }
         *state = h;
@@ -58126,6 +59994,21 @@ impl ServerHook for HealthHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = HealthPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let config: &HealthConfig = plugin.get_config();
+        let path: &str = ctx.get_request().get_path();
+        if path != config.get_live_path()
+            && path != config.get_ready_path()
+            && path != config.get_health_path()
+        {
+            return Some(Status::Continue);
+        }
+        None
+    }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = HealthPlugin::get() else {
             return Status::Continue;
@@ -58518,6 +60401,17 @@ impl EtagPlugin {
     pub fn get() -> Option<&'static Self> {
         ETAG_PLUGIN.get()
     }
+    #[inline(always)]
+    pub(crate) fn is_if_match_bypassed(&self, request: &Request) -> bool {
+        let Self {
+            config, validator, ..
+        } = self;
+        if !config.get_enforce_if_match() || validator.is_none() {
+            return true;
+        }
+        let method: &Method = request.get_method();
+        method.is_get() || method.is_head() || method.is_options()
+    }
     #[inline]
     pub fn check_if_match(&self, request: &Request) -> bool {
         let Self {
@@ -58619,6 +60513,16 @@ impl ServerHook for EtagRequestHook {
         Self
     }
     #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = EtagPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.is_if_match_bypassed(ctx.get_request()) {
+            return Some(Status::Continue);
+        }
+        None
+    }
+    #[inline(always)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = EtagPlugin::get() else {
             return Status::Continue;
@@ -58640,12 +60544,16 @@ impl ServerHook for EtagResponseHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = EtagPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         let _: bool = plugin.apply_response(ctx);
-        Status::Continue
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -58997,7 +60905,38 @@ impl TenantPlugin {
             .collect::<Vec<String>>()
             .into_boxed_slice();
         let mut registry: HashMapXxHash3_64<String, TenantRecord> = hash_map_xx_hash3_64();
+        let mut prebuilt_contexts: HashMapXxHash3_64<String, [ArcAnySendSync; 4]> =
+            hash_map_xx_hash3_64();
         for rec in config.get_tenants() {
+            if rec.get_status() == TenantStatus::Active {
+                let tenant_id: &String = rec.get_id();
+                let plan: &String = rec.get_plan();
+                prebuilt_contexts.insert(
+                    tenant_id.clone(),
+                    [
+                        Arc::new(TenantContext {
+                            tenant_id: tenant_id.clone(),
+                            plan: plan.clone(),
+                            source: TenantSource::Header,
+                        }),
+                        Arc::new(TenantContext {
+                            tenant_id: tenant_id.clone(),
+                            plan: plan.clone(),
+                            source: TenantSource::Subdomain,
+                        }),
+                        Arc::new(TenantContext {
+                            tenant_id: tenant_id.clone(),
+                            plan: plan.clone(),
+                            source: TenantSource::PathPrefix,
+                        }),
+                        Arc::new(TenantContext {
+                            tenant_id: tenant_id.clone(),
+                            plan: plan.clone(),
+                            source: TenantSource::Default,
+                        }),
+                    ],
+                );
+            }
             registry.insert(rec.get_id().clone(), rec.clone());
         }
         let missing_wire: Vec<u8> =
@@ -59013,6 +60952,7 @@ impl TenantPlugin {
             normalized_path_prefix,
             exempt_prefixes,
             registry,
+            prebuilt_contexts,
             resolver,
             missing_wire,
             unknown_wire,
@@ -59031,6 +60971,103 @@ impl TenantPlugin {
     #[inline(always)]
     pub fn get() -> Option<&'static Self> {
         TENANT_PLUGIN.get()
+    }
+    #[inline(always)]
+    fn put_tenant_arc(ctx: &mut Context, arc: ArcAnySendSync) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
+        {
+            *slot = arc;
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), arc);
+    }
+    #[inline]
+    pub(crate) fn try_resolve_into_context_sync(&self, ctx: &mut Context) -> Option<Status> {
+        let Self {
+            config,
+            header_lower,
+            dot_base_domain,
+            normalized_path_prefix,
+            exempt_prefixes,
+            registry,
+            prebuilt_contexts,
+            resolver,
+            ..
+        } = self;
+        let outcome: Option<Result<Option<ArcAnySendSync>, TenantContext>> = {
+            let request: &Request = ctx.get_request();
+            let path: &str = request.get_path();
+            if exempt_prefixes
+                .iter()
+                .any(|p: &String| path_matches_prefix(path, p))
+            {
+                Some(Ok(None))
+            } else {
+                let extracted: Option<(&str, TenantSource)> = if !header_lower.is_empty()
+                    && let Some(val) = request
+                        .get_headers()
+                        .get(header_lower.as_str())
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                    && is_valid_tenant_id(val.trim())
+                {
+                    Some((val.trim(), TenantSource::Header))
+                } else if let Some(dot_base) = dot_base_domain
+                    && let Some(host_val) = request
+                        .get_headers()
+                        .get(HOST)
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                    && let Some(sub) = extract_subdomain(host_val, dot_base)
+                {
+                    Some((sub, TenantSource::Subdomain))
+                } else if let Some(prefix) = normalized_path_prefix
+                    && let Some(seg) = extract_path_tenant(path, prefix)
+                {
+                    Some((seg, TenantSource::PathPrefix))
+                } else if let Some(default_id) = config.try_get_default_tenant() {
+                    Some((default_id.as_str(), TenantSource::Default))
+                } else {
+                    None
+                };
+                if let Some((tenant_id, source)) = extracted {
+                    if let Some(arcs) = prebuilt_contexts.get(tenant_id) {
+                        let source_idx: usize = match source {
+                            TenantSource::Header => 0,
+                            TenantSource::Subdomain => 1,
+                            TenantSource::PathPrefix => 2,
+                            TenantSource::Default => 3,
+                        };
+                        Some(Ok(Some(Arc::clone(&arcs[source_idx]))))
+                    } else if registry.contains_key(tenant_id)
+                        || resolver.is_some()
+                        || config.get_require_known()
+                    {
+                        None
+                    } else {
+                        Some(Err(TenantContext {
+                            tenant_id: tenant_id.to_owned(),
+                            plan: String::new(),
+                            source,
+                        }))
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        match outcome? {
+            Ok(Some(arc)) => {
+                Self::put_tenant_arc(ctx, arc);
+                Some(Status::Continue)
+            }
+            Ok(None) => Some(Status::Continue),
+            Err(dynamic_ctx) => {
+                Self::put_tenant_arc(ctx, Arc::new(dynamic_ctx));
+                Some(Status::Continue)
+            }
+        }
     }
     #[inline]
     pub fn resolve(&self, request: &Request) -> TenantResolution {
@@ -59118,6 +61155,13 @@ impl ServerHook for TenantHook {
         Self
     }
     #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = TenantPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        plugin.try_resolve_into_context_sync(ctx)
+    }
+    #[inline(always)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = TenantPlugin::get() else {
             return Status::Continue;
@@ -59190,6 +61234,8 @@ pub const DEFAULT_UNKNOWN_TENANT_BODY: &[u8] =
 pub const DEFAULT_SUSPENDED_TENANT_BODY: &[u8] =
     br#"{"error":"tenant_suspended","message":"tenant account is suspended"}"#;
 pub(crate) const ROOT_SLASH: &str = "/";
+pub(crate) const ATTR_TENANT_CONTEXT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_tenant.context\")";
 ```
 # Path: hyperlane/plugin/tenant/src/struct.rs
 ```rust
@@ -59226,6 +61272,7 @@ pub struct TenantPlugin {
     pub(crate) normalized_path_prefix: Option<String>,
     pub(crate) exempt_prefixes: Box<[String]>,
     pub(crate) registry: HashMapXxHash3_64<String, TenantRecord>,
+    pub(crate) prebuilt_contexts: HashMapXxHash3_64<String, [ArcAnySendSync; 4]>,
     pub(crate) resolver: Option<Arc<dyn TenantResolver>>,
     pub(crate) missing_wire: Vec<u8>,
     pub(crate) unknown_wire: Vec<u8>,
@@ -59339,8 +61386,8 @@ use std::{
 };
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HOST, HashMapXxHash3_64, HttpStatus, Request, Response,
-        ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        ArcAnySendSync, CONTENT_TYPE, Context, HOST, HashMapXxHash3_64, HttpStatus, Request,
+        Response, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };
@@ -59479,10 +61526,12 @@ impl ProblemDetails {
             .set_body(self.to_json_bytes());
     }
     pub fn apply(&self, ctx: &mut Context) {
-        let mut owned: Self = self.clone();
-        if owned.try_get_instance().is_none() {
-            owned.set_instance(Some(ctx.get_request().get_path().to_owned()));
+        if self.try_get_instance().is_some() {
+            self.write_to_response(ctx.get_mut_response());
+            return;
         }
+        let mut owned: Self = self.clone();
+        owned.set_instance(Some(ctx.get_request().get_path().to_owned()));
         owned.write_to_response(ctx.get_mut_response());
     }
 }
@@ -59602,12 +61651,16 @@ impl ServerHook for ProblemDetailsHook {
         Self
     }
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = ProblemDetailsPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
         let _: bool = plugin.normalize_context(ctx);
-        Status::Continue
+        Some(Status::Continue)
+    }
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 ```
@@ -60573,7 +62626,9 @@ impl ServerHook for CorsRequestHook {
             return Status::Continue;
         };
         let compiled: &CompiledCors = plugin.get_compiled();
-        if compiled.try_send_fast_preflight(stream, ctx).await == Some(true) {
+        if ctx.get_request().get_method().is_options()
+            && compiled.try_send_fast_preflight(stream, ctx).await == Some(true)
+        {
             return Status::Reject;
         }
         if compiled.apply_request(ctx) {
@@ -60581,6 +62636,17 @@ impl ServerHook for CorsRequestHook {
             return Status::Reject;
         }
         Status::Continue
+    }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CorsPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_method().is_options() {
+            return None;
+        }
+        let _: bool = plugin.get_compiled().apply_request(ctx);
+        Some(Status::Continue)
     }
 }
 impl ServerHook for CorsResponseHook {
@@ -60594,6 +62660,14 @@ impl ServerHook for CorsResponseHook {
         };
         plugin.get_compiled().ensure_response_headers(ctx);
         Status::Continue
+    }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CorsPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        plugin.get_compiled().ensure_response_headers(ctx);
+        Some(Status::Continue)
     }
 }
 ```
@@ -61351,6 +63425,13 @@ impl StaticFilesRuntime {
         self.populate_response(ctx, &file, is_head);
         true
     }
+    #[inline(always)]
+    pub(crate) fn is_bypassed_sync(&self, request: &Request) -> bool {
+        if !request.get_method().is_get() && !request.get_method().is_head() {
+            return true;
+        }
+        self.strip_mount(request.get_path()).is_none()
+    }
     #[inline]
     pub(crate) async fn serve_and_send_hook(
         &self,
@@ -61408,6 +63489,16 @@ impl StaticFilesPlugin {
 impl ServerHook for StaticFilesHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = StaticFilesPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.get_runtime().is_bypassed_sync(ctx.get_request()) {
+            return Some(Status::Continue);
+        }
+        None
     }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = StaticFilesPlugin::get() else {
@@ -62649,14 +64740,6 @@ impl ServerHook for CacheRequestHook {
                             .copy_from_slice(&wire_parts.with_diag_suffix);
                         let _: Result<(), ResponseError> =
                             stream.try_send(&stack[..total_len]).await;
-                    } else if total_len <= CACHE_WIRE_STACK_CAP {
-                        let mut stack: [u8; CACHE_WIRE_STACK_CAP] = [0u8; CACHE_WIRE_STACK_CAP];
-                        stack[..prefix_len].copy_from_slice(&wire_parts.with_diag_prefix);
-                        stack[prefix_len..prefix_len + age_bytes.len()].copy_from_slice(age_bytes);
-                        stack[prefix_len + age_bytes.len()..total_len]
-                            .copy_from_slice(&wire_parts.with_diag_suffix);
-                        let _: Result<(), ResponseError> =
-                            stream.try_send(&stack[..total_len]).await;
                     } else {
                         let mut wire: Vec<u8> = Vec::with_capacity(total_len);
                         wire.extend_from_slice(&wire_parts.with_diag_prefix);
@@ -62715,6 +64798,44 @@ impl ServerHook for CacheRequestHook {
         ctx.set_attribute(ATTR_HTTP_CACHE_KEY, key);
         Status::Continue
     }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CachePlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let req: &Request = ctx.get_request();
+        let is_get: bool = req.get_method().is_get();
+        let is_head: bool = !is_get && req.get_method().is_head();
+        if !is_get && !is_head {
+            return Some(Status::Continue);
+        }
+        let config: &CacheConfig = plugin.get_config();
+        let has_auth: bool = config.get_bypass_authenticated()
+            && (req.get_headers().contains_key(AUTHORIZATION)
+                || req.get_headers().contains_key(COOKIE));
+        let req_cacheable: bool = if has_auth {
+            false
+        } else {
+            let (ok, _): (bool, Option<u64>) =
+                parse_cache_control(request_header_back(req, CACHE_CONTROL));
+            ok
+        };
+        if !req_cacheable || has_auth {
+            if config.get_emit_diagnostic_headers() {
+                ctx.get_mut_response()
+                    .set_header(HEADER_X_CACHE, X_CACHE_BYPASS);
+            }
+            return Some(Status::Continue);
+        }
+        if let Some(local) = plugin.get_local_store() {
+            let key_cow: Cow<'_, str> = build_http_cache_key_cow(ctx);
+            if local.get_entry_sync(&key_cow).is_none() {
+                ctx.set_attribute(ATTR_HTTP_CACHE_KEY, key_cow.into_owned());
+                return Some(Status::Continue);
+            }
+        }
+        None
+    }
 }
 impl ServerHook for CacheResponseHook {
     #[inline(always)]
@@ -62766,6 +64887,49 @@ impl ServerHook for CacheResponseHook {
         }
         Status::Continue
     }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CachePlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let Some(key) = ctx.try_get_attribute::<String, _>(ATTR_HTTP_CACHE_KEY) else {
+            return Some(Status::Continue);
+        };
+        let local: &ShardedMemoryCache = plugin.get_local_store()?;
+        let config: &CacheConfig = plugin.get_config();
+        let resp: &Response = ctx.get_response();
+        let status: usize = resp.get_status_code();
+        let body_len: usize = resp.get_body().len();
+        if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
+            let (cc_ok, ttl_override): (bool, Option<u64>) =
+                parse_cache_control(response_header_back(resp, CACHE_CONTROL));
+            let vary_star: bool =
+                response_header_back(resp, VARY).is_some_and(|val: &str| val.trim() == "*");
+            if cc_ok && !vary_star {
+                let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
+                if ttl_ms > 0 {
+                    let mut headers: Vec<(String, String)> =
+                        Vec::with_capacity(resp.get_headers().len());
+                    for (name, values) in resp.get_headers() {
+                        if !name.eq_ignore_ascii_case(HEADER_X_CACHE)
+                            && !name.eq_ignore_ascii_case(AGE)
+                            && let Some(last) = values.back()
+                        {
+                            headers.push((name.clone(), last.clone()));
+                        }
+                    }
+                    let cached: CachedValue =
+                        CachedValue::new(status, headers, resp.get_body().clone());
+                    local.put_sync(key, cached, ttl_ms);
+                }
+            }
+        }
+        if config.get_emit_diagnostic_headers() && !ctx.get_response().has_header(HEADER_X_CACHE) {
+            ctx.get_mut_response()
+                .set_header(HEADER_X_CACHE, X_CACHE_MISS);
+        }
+        Some(Status::Continue)
+    }
 }
 ```
 # Path: hyperlane/plugin/cache/src/static.rs
@@ -62786,7 +64950,6 @@ pub const DEFAULT_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 pub(crate) const CACHE_SHARD_COUNT: usize = 64;
 pub(crate) const AGE_STACK_BUF_LEN: usize = 20;
 pub(crate) const CACHE_WIRE_FAST_STACK_CAP: usize = 512;
-pub(crate) const CACHE_WIRE_STACK_CAP: usize = 4096;
 pub(crate) const CACHE_FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 pub(crate) const CACHE_SHARD_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 pub(crate) const CACHE_SHARD_MUL2: u64 = 0x94D0_49BB_1331_11EB;
@@ -63667,6 +65830,14 @@ impl JwtClaims {
         self
     }
     #[inline]
+    fn decode_inner(&self, token: &str, now_override: Option<u64>) -> Result<JwtClaims, AuthError> {
+        let Self {
+            default_hmac,
+            default_kid,
+            default_header_b64,
+            keyring_hmac,
+            leeway_secs,
+    #[inline]
     pub fn has_role(&self, role: &str) -> bool {
         self.get_roles().iter().any(|item: &String| item == role)
     }
@@ -63874,7 +66045,13 @@ impl Authenticator for CompositeAuthenticator {
         Box::pin(async move {
             let mut last_err: AuthError = AuthError::MissingCredentials;
             for auth in chain {
-                match auth.authenticate(ctx).await {
+                let outcome: Result<AuthPrincipal, AuthError> =
+                    if let Some(sync_res) = auth.authenticate_sync(ctx) {
+                        sync_res
+                    } else {
+                        auth.authenticate(ctx).await
+                    };
+                match outcome {
                     Ok(principal) => return Ok(principal),
                     Err(AuthError::MissingCredentials) => {}
                     Err(err) => last_err = err,
@@ -63882,6 +66059,19 @@ impl Authenticator for CompositeAuthenticator {
             }
             Err(last_err)
         })
+    }
+    #[inline]
+    fn authenticate_sync(&self, ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        let Self { chain } = self;
+        let mut last_err: AuthError = AuthError::MissingCredentials;
+        for auth in chain {
+            match auth.authenticate_sync(ctx)? {
+                Ok(principal) => return Some(Ok(principal)),
+                Err(AuthError::MissingCredentials) => {}
+                Err(err) => last_err = err,
+            }
+        }
+        Some(Err(last_err))
     }
 }
 impl Default for AuthConfig {
@@ -63974,6 +66164,24 @@ impl AuthPlugin {
     pub fn principal(ctx: &Context) -> Option<AuthPrincipal> {
         ctx.try_get_attribute(ATTR_AUTH_PRINCIPAL)
     }
+    #[inline(always)]
+    pub(crate) fn put_principal(ctx: &mut Context, principal: AuthPrincipal) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_AUTH_PRINCIPAL_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<AuthPrincipal>()
+            {
+                *existing = principal;
+                return;
+            }
+            *slot = Arc::new(principal);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_AUTH_PRINCIPAL_MAP_KEY.to_owned(), Arc::new(principal));
+    }
     pub fn is_authorized(&self, principal: &AuthPrincipal) -> bool {
         let required: &Vec<String> = self.get_config().get_required_roles();
         if required.is_empty() {
@@ -63994,6 +66202,23 @@ impl ServerHook for AuthHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = AuthPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.is_exempt_path(ctx.get_request().get_path()) {
+            return Some(Status::Continue);
+        }
+        let Ok(principal) = plugin.get_authenticator().authenticate_sync(ctx)? else {
+            return None;
+        };
+        if !plugin.is_authorized(&principal) {
+            return None;
+        }
+        AuthPlugin::put_principal(ctx, principal);
+        Some(Status::Continue)
     }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = AuthPlugin::get() else {
@@ -64076,6 +66301,8 @@ pub const DEFAULT_JWT_LEEWAY_SECS: u64 = 60;
 pub const JWT_ALG_HS256: &str = "HS256";
 pub const JWT_TYP_JWT: &str = "JWT";
 pub(crate) const PREFIX_BEARER: &str = "bearer ";
+pub(crate) const ATTR_AUTH_PRINCIPAL_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_auth_principal\")";
 pub(crate) const PREFIX_BASIC: &str = "basic ";
 pub(crate) const DEFAULT_HS256_HEADER_B64: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 pub(crate) const JWT_STACK_HEADER_CAP: usize = 256;
@@ -65916,6 +68143,21 @@ impl CompiledIpFilter {
         }
         true
     }
+    #[inline(always)]
+    pub(crate) fn put_client_ip(ctx: &mut Context, resolved: ClientIp) {
+        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_CLIENT_IP_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<ClientIp>()
+            {
+                *existing = resolved;
+                return;
+            }
+            *slot = Arc::new(resolved);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_CLIENT_IP_MAP_KEY.to_owned(), Arc::new(resolved));
+    }
     pub fn evaluate(&self, peer_ip: Option<IpAddr>, ctx: &mut Context) -> IpFilterDecision {
         let Self {
             allowlist, config, ..
@@ -65971,6 +68213,32 @@ impl ServerHook for IpFilterHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
+    #[inline(always)]
+    fn try_handle_sync(stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = IpFilterPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let compiled: &CompiledIpFilter = plugin.get_compiled();
+        let peer_ip: Option<IpAddr> = stream
+            .get_peer_addr()
+            .ok()
+            .map(|addr: SocketAddr| addr.ip());
+        let client_ip: Option<ClientIp> =
+            compiled.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
+        let exempt: bool = compiled.is_path_exempt(ctx.get_request().get_path());
+        let allowed: bool = exempt
+            || match client_ip {
+                Some(resolved) => compiled.is_ip_allowed(resolved.get_ip()),
+                None => compiled.allowlist.is_empty(),
+            };
+        if !allowed {
+            return None;
+        }
+        if let Some(resolved) = client_ip {
+            CompiledIpFilter::put_client_ip(ctx, resolved);
+        }
+        Some(Status::Continue)
+    }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = IpFilterPlugin::get() else {
             return Status::Continue;
@@ -65983,7 +68251,7 @@ impl ServerHook for IpFilterHook {
         let client_ip: Option<ClientIp> =
             compiled.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
         if let Some(resolved) = client_ip {
-            ctx.set_attribute(ATTR_CLIENT_IP, resolved);
+            CompiledIpFilter::put_client_ip(ctx, resolved);
         }
         if compiled.is_path_exempt(ctx.get_request().get_path()) {
             return Status::Continue;
@@ -66063,6 +68331,7 @@ pub const DEFAULT_REJECT_BODY: &[u8] = b"Forbidden";
 pub const DEFAULT_REJECT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub const DEFAULT_MAX_TRUSTED_HOPS: usize = 16;
 pub(crate) const CIDR_BUCKET_COUNT: usize = 256;
+pub(crate) const ATTR_CLIENT_IP_MAP_KEY: &str = "External(\"hyperlane_plugin_client_ip\")";
 pub(crate) const CIDR_OFFSET_LEN: usize = CIDR_BUCKET_COUNT + 1;
 pub(crate) const CIDR_INLINE_LIMIT: usize = 4;
 pub(crate) const CIDR_BUCKET_LINEAR_LIMIT: usize = 4;
@@ -66552,7 +68821,7 @@ use std::{
     fmt::{self, Display, Formatter},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::{FromStr, from_utf8},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 use {
     hyperlane::{
@@ -70149,6 +72418,16 @@ impl ServerHook for GraphqlHook {
         Self
     }
     #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = GraphqlPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_path() != plugin.endpoint() {
+            return Some(Status::Continue);
+        }
+        None
+    }
+    #[inline(always)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = GraphqlPlugin::get() else {
             return Status::Continue;
@@ -71807,6 +74086,99 @@ impl ServerHook for RewriteHook {
             return Status::Continue;
         };
         plugin.get_compiled().apply_and_send_hook(stream, ctx).await
+    }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = RewritePlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let compiled: &CompiledRewrite = plugin.get_compiled();
+        let config: &RewriteConfig = compiled.get_config();
+        if config.get_force_https() || compiled.canonical_host_lower.is_some() {
+            let headers: &RequestHeaders = ctx.get_request().get_headers();
+            let req_https: bool = is_request_https(headers, config.get_trust_forwarded_proto());
+            let needs_https: bool = config.get_force_https() && !req_https;
+            let req_host_ref: Option<&str> = find_header_back_ref(headers, HOST);
+            let needs_host_redirect: bool =
+                match (compiled.canonical_host_lower.as_deref(), req_host_ref) {
+                    (Some(canonical), Some(incoming)) => {
+                        !host_matches_canonical(incoming, canonical)
+                    }
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+            if needs_https || needs_host_redirect {
+                return None;
+            }
+        }
+        let original_path: &str = ctx.get_request().get_path();
+        let after_slash: Cow<'_, str> = if config.get_collapse_duplicate_slashes() {
+            collapse_slashes(original_path)
+        } else {
+            Cow::Borrowed(original_path)
+        };
+        let slash_collapsed: bool = matches!(after_slash, Cow::Owned(_));
+        let (normalized_path, trailing_changed): (Cow<'_, str>, bool) =
+            normalize_trailing_slash_borrowed(after_slash, config.get_trailing_slash());
+        let normalized_changed: bool = slash_collapsed || trailing_changed;
+        if normalized_changed
+            && matches!(
+                config.get_normalization_action(),
+                RewriteAction::Redirect(_)
+            )
+        {
+            if has_unsafe_header_chars(normalized_path.as_ref()) {
+                return Some(Status::Continue);
+            }
+            return None;
+        }
+        let working_path: &str = normalized_path.as_ref();
+        if !compiled.exact_map.is_empty()
+            && let Some(hit) = compiled.exact_map.get(working_path)
+        {
+            return match hit.action {
+                RewriteAction::Redirect(_) => None,
+                RewriteAction::InternalRewrite => {
+                    let target: String = hit.to.clone();
+                    apply_internal_rewrite_owned(ctx, target);
+                    Some(Status::Continue)
+                }
+            };
+        }
+        let mut matched: Option<(String, RewriteAction)> = None;
+        for rule in &compiled.prefix_rules {
+            if let Some(rest) = strip_prefix_segment(working_path, &rule.from) {
+                let replaced: String = join_prefix_replacement(&rule.to, rest);
+                matched = Some((replaced, rule.action));
+                break;
+            }
+        }
+        if matched.is_none()
+            && !compiled.regex_rules.is_empty()
+            && let Some((replaced, action, _)) = compiled.match_regex_rules(working_path)
+        {
+            matched = Some((replaced, action));
+        }
+        if let Some((target, action)) = matched {
+            return match action {
+                RewriteAction::Redirect(_) => {
+                    if has_unsafe_header_chars(&target) {
+                        Some(Status::Continue)
+                    } else {
+                        None
+                    }
+                }
+                RewriteAction::InternalRewrite => {
+                    apply_internal_rewrite_owned(ctx, target);
+                    Some(Status::Continue)
+                }
+            };
+        }
+        if normalized_changed {
+            let owned_norm: String = normalized_path.into_owned();
+            apply_internal_rewrite_owned(ctx, owned_norm);
+        }
+        Some(Status::Continue)
     }
 }
 ```
@@ -73952,6 +76324,16 @@ impl ServerHook for McpHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = McpPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_path() != plugin.get_config().get_endpoint() {
+            return Some(Status::Continue);
+        }
+        None
+    }
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Some(plugin) = McpPlugin::get() else {
             return Status::Continue;
@@ -75439,12 +77821,33 @@ impl ServerHook for ConcurrencyRequestHook {
             }
         }
     }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = ConcurrencyPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let limiter: &ConcurrencyLimiter = plugin.get_limiter();
+        let path: &str = ctx.get_request().get_path();
+        if limiter.is_path_exempt(path) {
+            return Some(Status::Continue);
+        }
+        if !limiter.has_wait_queue()
+            && let Ok(permit) = limiter.try_acquire(path)
+        {
+            ctx.set_attribute(ATTR_CONCURRENCY_PERMIT, permit);
+            return Some(Status::Continue);
+        }
+        None
+    }
 }
 impl ServerHook for ConcurrencyResponseHook {
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        if ConcurrencyPlugin::get().is_none() {
+            return Status::Continue;
+        }
         if let Some(permit) =
             ctx.try_get_attribute_ref::<ConcurrencyPermit, _>(ATTR_CONCURRENCY_PERMIT)
         {
@@ -75452,6 +77855,19 @@ impl ServerHook for ConcurrencyResponseHook {
             ctx.remove_attribute(ATTR_CONCURRENCY_PERMIT);
         }
         Status::Continue
+    }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if ConcurrencyPlugin::get().is_none() {
+            return Some(Status::Continue);
+        }
+        if let Some(permit) =
+            ctx.try_get_attribute_ref::<ConcurrencyPermit, _>(ATTR_CONCURRENCY_PERMIT)
+        {
+            permit.release();
+            ctx.remove_attribute(ATTR_CONCURRENCY_PERMIT);
+        }
+        Some(Status::Continue)
     }
 }
 ```
@@ -76591,6 +79007,35 @@ impl ServerHook for CompressMiddleware {
         }
         Status::Continue
     }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let response: &Response = ctx.get_response();
+        if has_no_body(response.get_status_code())
+            || response.get_body().len() < Self::config().get_min_length()
+        {
+            return Some(Status::Continue);
+        }
+        let Some(coding) = Self::negotiated_coding(ctx.get_request()) else {
+            return Some(Status::Continue);
+        };
+        let state: u8 = inspect_response_for_compress(ctx.get_response());
+        if state == COMPRESS_STATE_SKIP {
+            return Some(Status::Continue);
+        }
+        let response_mut: &mut Response = ctx.get_mut_response();
+        if state == COMPRESS_STATE_SET_VARY {
+            response_mut.set_headers_batch(&[
+                (CONTENT_ENCODING, coding.as_str()),
+                (VARY, VARY_ACCEPT_ENCODING),
+            ]);
+        } else if state == COMPRESS_STATE_ADD_VARY {
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
+            response_mut.add_header(VARY, VARY_ACCEPT_ENCODING);
+        } else {
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
+        }
+        Some(Status::Continue)
+    }
 }
 impl EntityTag {
     #[inline(always)]
@@ -76709,6 +79154,33 @@ impl ServerHook for ConditionalMiddleware {
             response.get_mut_body().clear();
         }
         Status::Continue
+    }
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let method: &Method = ctx.get_request().get_method();
+        if !method.is_get() && !method.is_head() {
+            return Some(Status::Continue);
+        }
+        let status_code: usize = ctx.get_response().get_status_code();
+        if !(200..300).contains(&status_code) || has_no_body(status_code) {
+            return Some(Status::Continue);
+        }
+        let matched: bool = if let Some(existing) = Self::existing_etag(ctx.get_response()) {
+            matches_if_none_match_fast(ctx.get_request(), existing)
+        } else {
+            let digest: u64 = xxhash3_64_oneshot(ctx.get_response().get_body());
+            let buf: [u8; 18] = EntityTag::format_strong_bytes(digest);
+            let etag_str: &str = from_utf8(&buf).unwrap_or_default();
+            let is_match: bool = matches_if_none_match_fast(ctx.get_request(), etag_str);
+            ctx.get_mut_response().set_header(ETAG, etag_str);
+            is_match
+        };
+        if matched {
+            let response: &mut Response = ctx.get_mut_response();
+            response.set_status_code(HttpStatus::NotModified.code());
+            response.get_mut_body().clear();
+        }
+        Some(Status::Continue)
     }
 }
 ```
@@ -77455,10 +79927,22 @@ impl MultipartPlugin {
         }
         let boundary: &str =
             extract_boundary(content_type).ok_or(MultipartError::MissingBoundary)?;
-        let mut delim: Vec<u8> = Vec::with_capacity(boundary.len() + 2);
-        delim.extend_from_slice(DOUBLE_DASH);
-        delim.extend_from_slice(boundary.as_bytes());
-        let first_pos: usize = find_bytes(body, &delim).ok_or(MultipartError::MalformedBody)?;
+        let boundary_bytes: &[u8] = boundary.as_bytes();
+        let mut delim_stack: [u8; 72] = [0u8; 72];
+        let delim_heap: Vec<u8>;
+        let delim: &[u8] = if boundary_bytes.len() <= 70 {
+            delim_stack[0] = b'-';
+            delim_stack[1] = b'-';
+            delim_stack[2..2 + boundary_bytes.len()].copy_from_slice(boundary_bytes);
+            &delim_stack[..2 + boundary_bytes.len()]
+        } else {
+            let mut vec: Vec<u8> = Vec::with_capacity(boundary_bytes.len() + 2);
+            vec.extend_from_slice(DOUBLE_DASH);
+            vec.extend_from_slice(boundary_bytes);
+            delim_heap = vec;
+            &delim_heap
+        };
+        let first_pos: usize = find_bytes(body, delim).ok_or(MultipartError::MalformedBody)?;
         let mut cursor: usize = first_pos + delim.len();
         let mut parsed: ParsedMultipart = ParsedMultipart::default();
         let mut part_count: usize = 0;
@@ -77479,7 +79963,7 @@ impl MultipartPlugin {
             }
             let remaining: &[u8] = &body[cursor..];
             let next_rel: usize =
-                find_bytes(remaining, &delim).ok_or(MultipartError::MalformedBody)?;
+                find_bytes(remaining, delim).ok_or(MultipartError::MalformedBody)?;
             let mut part_slice: &[u8] = &remaining[..next_rel];
             if part_slice.ends_with(b"\r\n") {
                 part_slice = &part_slice[..part_slice.len() - 2];
@@ -77552,6 +80036,31 @@ impl ServerHook for MultipartHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = MultipartPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let is_multipart: bool = ctx
+            .get_request()
+            .get_headers()
+            .get(CONTENT_TYPE)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            .is_some_and(|ct: &String| {
+                let t: &str = ct.trim();
+                t.len() >= MULTIPART_FORM_DATA_PREFIX.len()
+                    && t.as_bytes()[..MULTIPART_FORM_DATA_PREFIX.len()]
+                        .eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX.as_bytes())
+            });
+        if !is_multipart {
+            return Some(Status::Continue);
+        }
+        let Ok(form) = plugin.parse_request(ctx.get_request()) else {
+            return None;
+        };
+        ctx.set_attribute(ATTR_PARSED_MULTIPART, form);
+        Some(Status::Continue)
     }
     #[inline(always)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
@@ -95021,6 +97530,12 @@ where
     Fut: Future<Output = T> + Send,
 {
 }
+    #[doc(hidden)]
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, _ctx: &mut Context) -> Option<Status> {
+        None
+    }
+}
 ```
 # Path: hyperlane/core/src/context/impl.rs
 ```rust
@@ -95241,6 +97756,9 @@ impl Context {
         V: AnySendSyncClone,
         K: AsRef<str>,
     {
+        if self.get_attributes().is_empty() {
+            return None;
+        }
         let key: &str = key.as_ref();
         let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
         if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
@@ -95269,6 +97787,9 @@ impl Context {
                 }
                 None => None,
             };
+        }
+        if self.get_attributes().is_empty() {
+            return None;
         }
         let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
         if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
@@ -97191,6 +99712,46 @@ where
             let UnbufferedStatus { state, .. } = conn.process_tls_records(&mut []);
             match state {
                 Ok(ConnectionState::WriteTraffic(mut wt)) => {
+                    if !close_notify
+                        && out_buf.is_empty()
+                        && chunk.len() <= TLS_STACK_WRITE_PLAINTEXT_CAP
+                    {
+                        let mut stack_out: [u8; TLS_STACK_WRITE_BUF_SIZE] =
+                            [0; TLS_STACK_WRITE_BUF_SIZE];
+                        if let Ok(encrypted_len) = wt.encrypt(chunk, &mut stack_out) {
+                            match Pin::new(&mut *tcp)
+                                .poll_write(context, &stack_out[..encrypted_len])
+                            {
+                                Poll::Ready(Ok(0)) => {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::WriteZero,
+                                        TLS_TRANSMIT_WRITE_ZERO,
+                                    )));
+                                }
+                                Poll::Ready(Ok(written)) => {
+                                    if written < encrypted_len {
+                                        let rem: usize = encrypted_len - written;
+                                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
+                                        out_buf[..rem]
+                                            .copy_from_slice(&stack_out[written..encrypted_len]);
+                                        *out_pos = 0;
+                                        *out_len = rem;
+                                    }
+                                    return Poll::Ready(Ok(chunk.len()));
+                                }
+                                Poll::Pending => {
+                                    *out_buf =
+                                        take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(encrypted_len));
+                                    out_buf[..encrypted_len]
+                                        .copy_from_slice(&stack_out[..encrypted_len]);
+                                    *out_pos = 0;
+                                    *out_len = encrypted_len;
+                                    return Poll::Ready(Ok(chunk.len()));
+                                }
+                                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                            }
+                        }
+                    }
                     if out_buf.is_empty() {
                         *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
                     }
@@ -97556,6 +100117,189 @@ where
                     Err(error) => return Poll::Ready(Err(error)),
                 }
             }
+            let in_buf_empty: bool = {
+                let Self { in_buf, .. } = this;
+                in_buf.is_empty()
+            };
+            if in_buf_empty {
+                let mut stack_in: [MaybeUninit<u8>; TLS_STACK_READ_BUF_SIZE] =
+                    [const { MaybeUninit::uninit() }; TLS_STACK_READ_BUF_SIZE];
+                let mut tcp_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack_in);
+                let poll_result: Poll<io::Result<()>> = {
+                    let Self { tcp, .. } = this;
+                    Pin::new(&mut *tcp).poll_read(context, &mut tcp_buf)
+                };
+                match poll_result {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) => {
+                        let filled: &mut [u8] = tcp_buf.filled_mut();
+                        let filled_len: usize = filled.len();
+                        if filled_len == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                TLS_PEER_CLOSED_WITHOUT_CLOSE_NOTIFY,
+                            )));
+                        }
+                        let mut stack_pos: usize = 0;
+                        let mut flush_out_needed: bool = false;
+                        while stack_pos < filled_len {
+                            let Self {
+                                conn,
+                                plain_buf,
+                                out_buf,
+                                out_len,
+                                peer_closed,
+                                ..
+                            } = this;
+                            let UnbufferedStatus { discard, state } =
+                                conn.process_tls_records(&mut filled[stack_pos..]);
+                            let step: Result<u8, io::Error> = match state {
+                                Ok(ConnectionState::ReadTraffic(mut rt)) => {
+                                    let mut err: Option<io::Error> = None;
+                                    let mut saw_non_empty: bool = false;
+                                    while let Some(rec) = rt.next_record() {
+                                        match rec {
+                                            Ok(app) => {
+                                                let payload: &[u8] = app.payload;
+                                                if payload.is_empty() {
+                                                    empty_app_records += 1;
+                                                    if empty_app_records > TLS_MAX_EMPTY_APP_RECORDS
+                                                    {
+                                                        err = Some(io::Error::other(
+                                                            TLS_EMPTY_RECORDS_EXCEEDED,
+                                                        ));
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                                saw_non_empty = true;
+                                                if plain_buf.is_empty() && buffer.remaining() > 0 {
+                                                    let direct: usize =
+                                                        payload.len().min(buffer.remaining());
+                                                    buffer.put_slice(&payload[..direct]);
+                                                    if direct < payload.len() {
+                                                        plain_buf
+                                                            .extend_from_slice(&payload[direct..]);
+                                                    }
+                                                } else {
+                                                    plain_buf.extend_from_slice(payload);
+                                                }
+                                            }
+                                            Err(error) => {
+                                                err = Some(io::Error::other(error));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if saw_non_empty {
+                                        empty_app_records = 0;
+                                    }
+                                    match err {
+                                        Some(error) => Err(error),
+                                        None => Ok(1),
+                                    }
+                                }
+                                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                                    if out_buf.is_empty() {
+                                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+                                    }
+                                    loop {
+                                        match enc.encode(&mut out_buf[*out_len..]) {
+                                            Ok(n) => {
+                                                *out_len += n;
+                                                break Ok(2);
+                                            }
+                                            Err(EncodeError::InsufficientSize(need)) => {
+                                                let next_len: usize =
+                                                    out_len.saturating_add(need.required_size);
+                                                if next_len > TLS_MAX_OUTGOING_BUFFER {
+                                                    break Err(io::Error::other(
+                                                        TLS_OUTGOING_BUFFER_EXCEEDED,
+                                                    ));
+                                                }
+                                                out_buf.resize(next_len, 0);
+                                            }
+                                            Err(error) => {
+                                                break Err(io::Error::other(format!("{error:?}")));
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(ConnectionState::TransmitTlsData(transmit)) => {
+                                    if *out_len == 0 {
+                                        transmit.done();
+                                        Ok(2)
+                                    } else {
+                                        Ok(3)
+                                    }
+                                }
+                                Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+                                    *peer_closed = true;
+                                    Ok(4)
+                                }
+                                Ok(ConnectionState::ReadEarlyData(mut red)) => {
+                                    while red.next_record().is_some() {}
+                                    Ok(2)
+                                }
+                                Ok(_) => Ok(0),
+                                Err(error) => Err(io::Error::other(error)),
+                            };
+                            stack_pos = stack_pos.saturating_add(discard).min(filled_len);
+                            match step {
+                                Ok(1) => {
+                                    if stack_pos >= filled_len
+                                        && buffer.filled().len() > initial_filled
+                                    {
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    if discard == 0 {
+                                        break;
+                                    }
+                                }
+                                Ok(2) => continue,
+                                Ok(3) => {
+                                    flush_out_needed = true;
+                                    break;
+                                }
+                                Ok(4) => return Poll::Ready(Ok(())),
+                                Ok(_) => break,
+                                Err(error) => return Poll::Ready(Err(error)),
+                            }
+                        }
+                        if stack_pos < filled_len {
+                            let rem: usize = filled_len - stack_pos;
+                            let mut pooled: Vec<u8> =
+                                take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
+                            pooled[..rem].copy_from_slice(&filled[stack_pos..filled_len]);
+                            let Self {
+                                in_buf,
+                                in_pos,
+                                in_len,
+                                ..
+                            } = this;
+                            *in_buf = pooled;
+                            *in_pos = 0;
+                            *in_len = rem;
+                        }
+                        if flush_out_needed {
+                            {
+                                let Self { needs_process, .. } = this;
+                                *needs_process = true;
+                            }
+                            match this.poll_flush_out(context) {
+                                Poll::Ready(Ok(())) => {}
+                                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                                Poll::Pending => return Poll::Pending,
+                            }
+                        }
+                        if buffer.filled().len() > initial_filled {
+                            return Poll::Ready(Ok(()));
+                        }
+                        continue;
+                    }
+                }
+            }
             let Self {
                 tcp,
                 in_buf,
@@ -97564,11 +100308,7 @@ where
                 needs_process,
                 ..
             } = this;
-            if in_buf.is_empty() {
-                *in_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
-                *in_pos = 0;
-                *in_len = 0;
-            } else if *in_len == in_buf.len() {
+            if *in_len == in_buf.len() {
                 if *in_pos > 0 {
                     in_buf.copy_within(*in_pos..*in_len, 0);
                     *in_len -= *in_pos;
@@ -97611,7 +100351,7 @@ where
                         }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "tls peer closed connection without close_notify",
+                            TLS_PEER_CLOSED_WITHOUT_CLOSE_NOTIFY,
                         )));
                     }
                     *in_len += read_len;
@@ -97741,15 +100481,20 @@ thread_local! {
 ```
 # Path: hyperlane/core/src/protocol/transport/const.rs
 ```rust
+pub(crate) const MAX_POOLED_TLS_BUFFERS: usize = 64;
 pub(crate) const TLS_RECORD_BUFFER_SIZE: usize = 18 * 1024;
-pub(crate) const TLS_MAX_PLAINTEXT_CHUNK: usize = 16 * 1024;
 pub(crate) const TLS_MAX_INCOMING_BUFFER: usize = 64 * 1024;
 pub(crate) const TLS_MAX_OUTGOING_BUFFER: usize = 256 * 1024;
-pub(crate) const TLS_MAX_EMPTY_APP_RECORDS: usize = 32;
-pub(crate) const MAX_POOLED_TLS_BUFFERS: usize = 64;
+pub(crate) const TLS_MAX_PLAINTEXT_CHUNK: usize = 16 * 1024;
+pub(crate) const TLS_STACK_READ_BUF_SIZE: usize = 4 * 1024;
 pub(crate) const TLS_TRANSMIT_WRITE_ZERO: &str = "tcp write zero during tls transmit";
-pub(crate) const TLS_OUTGOING_BUFFER_EXCEEDED: &str = "tls outgoing buffer exceeds limit";
+pub(crate) const TLS_STACK_WRITE_BUF_SIZE: usize = 576;
+pub(crate) const TLS_MAX_EMPTY_APP_RECORDS: usize = 32;
 pub(crate) const TLS_EMPTY_RECORDS_EXCEEDED: &str = "tls empty application records exceeded";
+pub(crate) const TLS_OUTGOING_BUFFER_EXCEEDED: &str = "tls outgoing buffer exceeds limit";
+pub(crate) const TLS_STACK_WRITE_PLAINTEXT_CAP: usize = 512;
+pub(crate) const TLS_PEER_CLOSED_WITHOUT_CLOSE_NOTIFY: &str =
+    "tls peer closed connection without close_notify";
 ```
 # Path: hyperlane/core/src/protocol/transport/mod.rs
 ```rust
@@ -99505,7 +102250,7 @@ pub(crate) type InlinePollFn = unsafe fn(*mut u8, &mut task::Context<'_>) -> Pol
 pub(crate) type InlineStartFn =
     fn(usize, usize, *mut u8, usize, &mut task::Context<'_>) -> InlineStartOutcome;
 pub(crate) type SmallStaticRoutes = Vec<(String, CompiledHook)>;
-pub(crate) type CompiledPatternBuckets = Vec<Vec<(RoutePattern, CompiledHook)>>;
+pub(crate) type CompiledRouteTries = Vec<RouteTrie>;
 pub(crate) type CompiledTailRegexRoutes = Vec<(usize, RoutePattern, CompiledHook)>;
 ```
 # Path: hyperlane/core/src/protocol/inline/impl.rs
@@ -99527,21 +102272,245 @@ impl<F> Drop for InlineDropGuard<F> {
         }
     }
 }
-unsafe impl Send for InlineHookCall<'_> {}
-impl<'a> InlineHookCall<'a> {
-    #[inline(always)]
-    pub(crate) fn new(stream: &'a mut Stream, ctx: &'a mut Context, start: InlineStartFn) -> Self {
-        Self {
-            stream,
-            ctx,
-            start,
-            state: InlinePollState::Uninit,
-            storage: MaybeUninit::uninit(),
-            _pinned: PhantomPinned,
+impl RouteTrie {
+    pub(super) fn insert(&mut self, pattern: &RoutePattern, hook: CompiledHook) {
+        let Self { nodes } = self;
+        if nodes.is_empty() {
+            nodes.push(RouteTrieNode::default());
+        }
+        let mut node_idx: usize = 0;
+        for segment in pattern.get_0().iter() {
+            node_idx = match segment {
+                RouteSegment::Static(literal) => {
+                    let existing: Option<usize> = nodes[node_idx]
+                        .small_static
+                        .iter()
+                        .find(|(lit, _): &&(String, usize)| lit == literal)
+                        .map(|(_, child): &(String, usize)| *child);
+                    if let Some(child) = existing {
+                        child
+                    } else {
+                        let next_idx: usize = nodes.len();
+                        nodes.push(RouteTrieNode::default());
+                        nodes[node_idx]
+                            .small_static
+                            .push((literal.clone(), next_idx));
+                        next_idx
+                    }
+                }
+                RouteSegment::Dynamic(param_name) => {
+                    let existing: Option<usize> = nodes[node_idx]
+                        .dynamic_children
+                        .iter()
+                        .find(|(name, _): &&(String, usize)| name == param_name)
+                        .map(|(_, child): &(String, usize)| *child);
+                    if let Some(child) = existing {
+                        child
+                    } else {
+                        let next_idx: usize = nodes.len();
+                        nodes.push(RouteTrieNode::default());
+                        nodes[node_idx]
+                            .dynamic_children
+                            .push((param_name.clone(), next_idx));
+                        next_idx
+                    }
+                }
+                RouteSegment::Regex(param_name, regex) => {
+                    let existing: Option<usize> = nodes[node_idx]
+                        .regex_children
+                        .iter()
+                        .find(|(name, rx, _): &&(String, Regex, usize)| {
+                            name == param_name && rx.as_str() == regex.as_str()
+                        })
+                        .map(|(_, _, child): &(String, Regex, usize)| *child);
+                    if let Some(child) = existing {
+                        child
+                    } else {
+                        let next_idx: usize = nodes.len();
+                        nodes.push(RouteTrieNode::default());
+                        nodes[node_idx].regex_children.push((
+                            param_name.clone(),
+                            regex.clone(),
+                            next_idx,
+                        ));
+                        next_idx
+                    }
+                }
+            };
+        }
+        if nodes[node_idx].leaf.is_none() {
+            nodes[node_idx].leaf = Some(hook);
         }
     }
+    pub(super) fn finalize(&mut self) {
+        let Self { nodes } = self;
+        for node in nodes {
+            if node.small_static.len() > SMALL_TRIE_STATIC_LIMIT {
+                let mut map: HashMapXxHash3_64<String, usize> = hash_map_xx_hash3_64();
+                map.reserve(node.small_static.len());
+                for (literal, child_idx) in node.small_static.drain(..) {
+                    map.insert(literal, child_idx);
+                }
+                node.static_map = map;
+            }
+        }
+    }
+    fn match_node<'a, 'p>(
+        &'a self,
+        node_idx: usize,
+        segments: &[&'p str],
+        depth: usize,
+        captured: &mut [MaybeUninit<(&'a str, &'p str)>; MAX_STACK_ROUTE_SEGS],
+        captured_len: &mut usize,
+        overflow: &mut Option<Vec<(&'a str, &'p str)>>,
+    ) -> Option<&'a CompiledHook> {
+        let Self { nodes } = self;
+        let node: &RouteTrieNode = &nodes[node_idx];
+        if depth == segments.len() {
+            return node.leaf.as_ref();
+        }
+        let part: &'p str = segments[depth];
+        if !node.small_static.is_empty() {
+            let part_bytes: &[u8] = part.as_bytes();
+            for (literal, child_idx) in &node.small_static {
+                if literal.as_bytes() == part_bytes {
+                    if let Some(hook) = self.match_node(
+                        *child_idx,
+                        segments,
+                        depth + 1,
+                        captured,
+                        captured_len,
+                        overflow,
+                    ) {
+                        return Some(hook);
+                    }
+                    break;
+                }
+            }
+        } else if !node.static_map.is_empty()
+            && let Some(&child_idx) = node.static_map.get(part)
+            && let Some(hook) = self.match_node(
+                child_idx,
+                segments,
+                depth + 1,
+                captured,
+                captured_len,
+                overflow,
+            )
+        {
+            return Some(hook);
+        }
+        for (param_name, child_idx) in &node.dynamic_children {
+            let prev_len: usize = *captured_len;
+            let prev_overflow_len: usize = overflow.as_ref().map_or(0, Vec::len);
+            if *captured_len < MAX_STACK_ROUTE_SEGS {
+                captured[*captured_len].write((param_name.as_str(), part));
+                *captured_len += 1;
+            } else {
+                overflow
+                    .get_or_insert_with(Vec::new)
+                    .push((param_name.as_str(), part));
+            }
+            if let Some(hook) = self.match_node(
+                *child_idx,
+                segments,
+                depth + 1,
+                captured,
+                captured_len,
+                overflow,
+            ) {
+                return Some(hook);
+            }
+            *captured_len = prev_len;
+            if let Some(extra) = overflow.as_mut() {
+                extra.truncate(prev_overflow_len);
+            }
+        }
+        for (param_name, regex, child_idx) in &node.regex_children {
+            if !regex.is_match(part) {
+                continue;
+            }
+            let prev_len: usize = *captured_len;
+            let prev_overflow_len: usize = overflow.as_ref().map_or(0, Vec::len);
+            if *captured_len < MAX_STACK_ROUTE_SEGS {
+                captured[*captured_len].write((param_name.as_str(), part));
+                *captured_len += 1;
+            } else {
+                overflow
+                    .get_or_insert_with(Vec::new)
+                    .push((param_name.as_str(), part));
+            }
+            if let Some(hook) = self.match_node(
+                *child_idx,
+                segments,
+                depth + 1,
+                captured,
+                captured_len,
+                overflow,
+            ) {
+                return Some(hook);
+            }
+            *captured_len = prev_len;
+            if let Some(extra) = overflow.as_mut() {
+                extra.truncate(prev_overflow_len);
+            }
+        }
+        None
+    }
+    #[inline(always)]
+    pub(super) fn try_match_segments<'a>(
+        &'a self,
+        segments: &[&str],
+        params: &mut HashMapXxHash3_64<String, String>,
+    ) -> Option<&'a CompiledHook> {
+        let Self { nodes } = self;
+        if nodes.is_empty() {
+            return None;
+        }
+        let mut captured: [MaybeUninit<(&str, &str)>; MAX_STACK_ROUTE_SEGS] =
+            [const { MaybeUninit::uninit() }; MAX_STACK_ROUTE_SEGS];
+        let mut captured_len: usize = 0;
+        let mut overflow: Option<Vec<(&str, &str)>> = None;
+        let hook: &CompiledHook = self.match_node(
+            0,
+            segments,
+            0,
+            &mut captured,
+            &mut captured_len,
+            &mut overflow,
+        )?;
+        if !params.is_empty() {
+            return_route_param_entries(params.drain());
+        }
+        if captured_len > 0 || overflow.is_some() {
+            ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
+                let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
+                for slot in &captured[..captured_len] {
+                    let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                    let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
+                    key.clear();
+                    val.clear();
+                    key.push_str(param_name);
+                    val.push_str(part);
+                    params.insert(key, val);
+                }
+                if let Some(extra) = overflow {
+                    for (param_name, part) in extra {
+                        let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
+                        key.clear();
+                        val.clear();
+                        key.push_str(param_name);
+                        val.push_str(part);
+                        params.insert(key, val);
+                    }
+                }
+            });
+        }
+        Some(hook)
+    }
 }
-impl Drop for InlineHookCall<'_> {
+unsafe impl Send for InlineRequestFuture<'_> {}
+impl Drop for InlineRequestFuture<'_> {
     #[inline(always)]
     fn drop(&mut self) {
         let Self { state, storage, .. } = self;
@@ -99557,106 +102526,18 @@ impl Drop for InlineHookCall<'_> {
         }
     }
 }
-impl Future for InlineHookCall<'_> {
-    type Output = Status;
+impl Future for InlineRequestFuture<'_> {
+    type Output = bool;
     #[inline(always)]
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         let Self {
+            pipeline,
             stream,
             ctx,
-            start,
-            state,
-            storage,
-            ..
-        } = unsafe { self.get_unchecked_mut() };
-        match state {
-            InlinePollState::Uninit => {
-                let stream_addr: usize = (&mut **stream).into();
-                let ctx_addr: usize = (&mut **ctx).into();
-                let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-                let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
-                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
-                    InlineStartOutcome::Ready(status) => Poll::Ready(status),
-                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
-                        *state = InlinePollState::Inline { poll_fn, drop_fn };
-                        Poll::Pending
-                    }
-                    InlineStartOutcome::PendingBoxed(future) => {
-                        *state = InlinePollState::Boxed(future);
-                        Poll::Pending
-                    }
-                }
-            }
-            InlinePollState::Inline { poll_fn, drop_fn } => {
-                let poll_entry: InlinePollFn = *poll_fn;
-                let drop_entry: unsafe fn(*mut u8) = *drop_fn;
-                let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-                match unsafe { poll_entry(ptr, cx) } {
-                    Poll::Ready(status) => {
-                        *state = InlinePollState::Done;
-                        unsafe {
-                            drop_entry(ptr);
-                        }
-                        Poll::Ready(status)
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
-            }
-            InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
-                Poll::Ready(status) => {
-                    *state = InlinePollState::Done;
-                    Poll::Ready(status)
-                }
-                Poll::Pending => Poll::Pending,
-            },
-            InlinePollState::Done => Poll::Ready(Status::default()),
-        }
-    }
-}
-unsafe impl Send for InlineHookChain<'_> {}
-impl<'a> InlineHookChain<'a> {
-    #[inline(always)]
-    pub(crate) fn new(
-        stream: &'a mut Stream,
-        ctx: &'a mut Context,
-        hooks: &'a [CompiledHook],
-    ) -> Self {
-        Self {
-            stream,
-            ctx,
-            hooks,
-            index: 0,
-            state: InlinePollState::Uninit,
-            storage: MaybeUninit::uninit(),
-            _pinned: PhantomPinned,
-        }
-    }
-}
-impl Drop for InlineHookChain<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        let Self { state, storage, .. } = self;
-        if matches!(state, InlinePollState::Uninit | InlinePollState::Done) {
-            return;
-        }
-        let previous: InlinePollState = mem::replace(state, InlinePollState::Done);
-        if let InlinePollState::Inline { drop_fn, .. } = previous {
-            let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-            unsafe {
-                drop_fn(ptr);
-            }
-        }
-    }
-}
-impl Future for InlineHookChain<'_> {
-    type Output = Status;
-    #[inline(always)]
-    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
-        let Self {
-            stream,
-            ctx,
-            hooks,
+            phase,
             index,
+            keep_alive,
+            check_keep_alive,
             state,
             storage,
             ..
@@ -99673,7 +102554,12 @@ impl Future for InlineHookChain<'_> {
                             drop_entry(ptr);
                         }
                         if status.is_reject() {
-                            return Poll::Ready(status);
+                            *phase = InlinePipelinePhase::Done;
+                            let allowed: bool = *check_keep_alive
+                                && stream.is_keep_alive(
+                                    CompiledPipeline::response_allows_keep_alive(ctx, *keep_alive),
+                                );
+                            return Poll::Ready(allowed);
                         }
                     }
                     Poll::Pending => return Poll::Pending,
@@ -99683,65 +102569,210 @@ impl Future for InlineHookChain<'_> {
                 Poll::Ready(status) => {
                     *state = InlinePollState::Uninit;
                     if status.is_reject() {
-                        return Poll::Ready(status);
+                        *phase = InlinePipelinePhase::Done;
+                        let allowed: bool = *check_keep_alive
+                            && stream.is_keep_alive(CompiledPipeline::response_allows_keep_alive(
+                                ctx,
+                                *keep_alive,
+                            ));
+                        return Poll::Ready(allowed);
                     }
                 }
                 Poll::Pending => return Poll::Pending,
             },
             InlinePollState::Uninit => {}
-            InlinePollState::Done => return Poll::Ready(Status::Continue),
+            InlinePollState::Done => return Poll::Ready(false),
         }
         let stream_addr: usize = (&mut **stream).into();
         let ctx_addr: usize = (&mut **ctx).into();
         let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
         let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
-        let total: usize = hooks.len();
-        while *index < total {
-            let hook: &CompiledHook = &hooks[*index];
-            *index += 1;
-            match hook {
-                CompiledHook::Inline(start) => {
-                    match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
-                        InlineStartOutcome::Ready(status) => {
-                            if status.is_reject() {
-                                return Poll::Ready(status);
+        loop {
+            match *phase {
+                InlinePipelinePhase::RequestMiddleware => {
+                    let hooks: &[CompiledHook] = pipeline.request_middleware.as_slice();
+                    let total: usize = hooks.len();
+                    while *index < total {
+                        let hook: &CompiledHook = &hooks[*index];
+                        *index += 1;
+                        match hook {
+                            CompiledHook::Inline(start) => {
+                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                                    InlineStartOutcome::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                                        return Poll::Pending;
+                                    }
+                                    InlineStartOutcome::PendingBoxed(future) => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
+                            CompiledHook::Dynamic(handler) => {
+                                let mut future: FutureBox<Status> = handler(stream, ctx);
+                                match future.as_mut().poll(cx) {
+                                    Poll::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    Poll::Pending => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
                             }
                         }
-                        InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
-                            *state = InlinePollState::Inline { poll_fn, drop_fn };
-                            return Poll::Pending;
-                        }
-                        InlineStartOutcome::PendingBoxed(future) => {
-                            *state = InlinePollState::Boxed(future);
-                            return Poll::Pending;
+                    }
+                    *phase = InlinePipelinePhase::Route;
+                    *index = 0;
+                }
+                InlinePipelinePhase::Route => {
+                    *phase = InlinePipelinePhase::ResponseMiddleware;
+                    *index = 0;
+                    let matched_hook: Option<&CompiledHook> = {
+                        let path: &str = ctx.request.get_path().as_str();
+                        pipeline.resolve_route(&mut ctx.route_params, path)
+                    };
+                    if let Some(hook) = matched_hook {
+                        match hook {
+                            CompiledHook::Inline(start) => {
+                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                                    InlineStartOutcome::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                                        return Poll::Pending;
+                                    }
+                                    InlineStartOutcome::PendingBoxed(future) => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
+                            CompiledHook::Dynamic(handler) => {
+                                let mut future: FutureBox<Status> = handler(stream, ctx);
+                                match future.as_mut().poll(cx) {
+                                    Poll::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    Poll::Pending => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                CompiledHook::Dynamic(handler) => {
-                    let mut future: FutureBox<Status> = handler(stream, ctx);
-                    match future.as_mut().poll(cx) {
-                        Poll::Ready(status) => {
-                            if status.is_reject() {
-                                return Poll::Ready(status);
+                InlinePipelinePhase::ResponseMiddleware => {
+                    let hooks: &[CompiledHook] = pipeline.response_middleware.as_slice();
+                    let total: usize = hooks.len();
+                    while *index < total {
+                        let hook: &CompiledHook = &hooks[*index];
+                        *index += 1;
+                        match hook {
+                            CompiledHook::Inline(start) => {
+                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                                    InlineStartOutcome::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                                        return Poll::Pending;
+                                    }
+                                    InlineStartOutcome::PendingBoxed(future) => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
+                            CompiledHook::Dynamic(handler) => {
+                                let mut future: FutureBox<Status> = handler(stream, ctx);
+                                match future.as_mut().poll(cx) {
+                                    Poll::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    Poll::Pending => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
                             }
                         }
-                        Poll::Pending => {
-                            *state = InlinePollState::Boxed(future);
-                            return Poll::Pending;
-                        }
                     }
+                    *phase = InlinePipelinePhase::Done;
+                    let allowed: bool = *check_keep_alive
+                        && stream.is_keep_alive(CompiledPipeline::response_allows_keep_alive(
+                            ctx,
+                            *keep_alive,
+                        ));
+                    return Poll::Ready(allowed);
                 }
+                InlinePipelinePhase::Done => return Poll::Ready(false),
             }
-        }
-        Poll::Ready(Status::Continue)
-    }
-}
-impl CompiledHook {
-    #[inline(always)]
-    pub(crate) async fn call(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        match self {
-            Self::Inline(start) => InlineHookCall::new(stream, ctx, *start).await,
-            Self::Dynamic(handler) => handler(stream, ctx).await,
         }
     }
 }
@@ -99780,38 +102811,36 @@ impl CompiledPipeline {
             .max()
             .unwrap_or(0);
         let has_dynamic: bool = !matcher.get_dynamic_route().is_empty();
-        let mut dynamic_routes: CompiledPatternBuckets = if has_dynamic {
-            vec![Vec::new(); max_dyn_seg + 1]
+        let mut dynamic_tries: CompiledRouteTries = if has_dynamic {
+            vec![RouteTrie::default(); max_dyn_seg + 1]
         } else {
             Vec::new()
         };
         for (&count, list) in matcher.get_dynamic_route().iter() {
-            let compiled: Vec<(RoutePattern, CompiledHook)> = list
-                .iter()
-                .map(|(pattern, handler): &(RoutePattern, ServerHookHandler)| {
-                    (pattern.clone(), lookup_inline_hook(handler))
-                })
-                .collect();
-            dynamic_routes[count] = compiled;
+            let trie: &mut RouteTrie = &mut dynamic_tries[count];
+            for (pattern, handler) in list.iter() {
+                trie.insert(pattern, lookup_inline_hook(handler));
+            }
+            trie.finalize();
         }
         let max_regex_seg: usize = matcher.get_regex_route().keys().copied().max().unwrap_or(0);
         let has_regex: bool = !matcher.get_regex_route().is_empty();
-        let mut regex_routes: CompiledPatternBuckets = if has_regex {
-            vec![Vec::new(); max_regex_seg + 1]
+        let mut regex_tries: CompiledRouteTries = if has_regex {
+            vec![RouteTrie::default(); max_regex_seg + 1]
         } else {
             Vec::new()
         };
         let mut regex_tail_routes: CompiledTailRegexRoutes = Vec::new();
         for (&count, list) in matcher.get_regex_route().iter() {
-            let mut compiled: Vec<(RoutePattern, CompiledHook)> = Vec::with_capacity(list.len());
+            let trie: &mut RouteTrie = &mut regex_tries[count];
             for (pattern, handler) in list.iter() {
                 let hook: CompiledHook = lookup_inline_hook(handler);
                 if pattern.has_tail_regex() {
                     regex_tail_routes.push((count, pattern.clone(), hook.clone()));
                 }
-                compiled.push((pattern.clone(), hook));
+                trie.insert(pattern, hook);
             }
-            regex_routes[count] = compiled;
+            trie.finalize();
         }
         let request_middleware: Vec<CompiledHook> = server
             .get_request_middleware()
@@ -99828,9 +102857,9 @@ impl CompiledPipeline {
             static_routes,
             min_static_len,
             max_static_len,
-            dynamic_routes,
+            dynamic_tries,
             has_dynamic,
-            regex_routes,
+            regex_tries,
             regex_tail_routes,
             has_regex,
             request_middleware,
@@ -99848,9 +102877,9 @@ impl CompiledPipeline {
             static_routes,
             min_static_len,
             max_static_len,
-            dynamic_routes,
+            dynamic_tries,
             has_dynamic,
-            regex_routes,
+            regex_tries,
             regex_tail_routes,
             has_regex,
             ..
@@ -99872,38 +102901,69 @@ impl CompiledPipeline {
             return None;
         }
         let trimmed: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
-        let segment_count: usize = if trimmed.is_empty() {
-            0
-        } else {
+        let mut stack_segs: [&str; MAX_STACK_ROUTE_SEGS] = [EMPTY_STR; MAX_STACK_ROUTE_SEGS];
+        let mut overflow_segs: Option<Vec<&str>> = None;
+        let mut segment_count: usize = 0;
+        let mut has_empty_segment: bool = false;
+        if !trimmed.is_empty() {
             let sep: u8 = DEFAULT_HTTP_PATH_BYTES[0];
-            let mut count: usize = 1;
-            for &byte in trimmed.as_bytes() {
+            let trimmed_bytes: &[u8] = trimmed.as_bytes();
+            let mut seg_start: usize = 0;
+            for (idx, &byte) in trimmed_bytes.iter().enumerate() {
                 if byte == sep {
-                    count += 1;
+                    let part: &str = &trimmed[seg_start..idx];
+                    if part.is_empty() {
+                        has_empty_segment = true;
+                    }
+                    if segment_count < MAX_STACK_ROUTE_SEGS {
+                        stack_segs[segment_count] = part;
+                    } else {
+                        let vec: &mut Vec<&str> =
+                            overflow_segs.get_or_insert_with(|| stack_segs.to_vec());
+                        vec.push(part);
+                    }
+                    segment_count += 1;
+                    seg_start = idx + 1;
                 }
             }
-            count
+            let last_part: &str = &trimmed[seg_start..];
+            if last_part.is_empty() {
+                has_empty_segment = true;
+            }
+            if segment_count < MAX_STACK_ROUTE_SEGS {
+                stack_segs[segment_count] = last_part;
+            } else {
+                let vec: &mut Vec<&str> = overflow_segs.get_or_insert_with(|| stack_segs.to_vec());
+                vec.push(last_part);
+            }
+            segment_count += 1;
+        }
+        let seg_slice: &[&str] = match overflow_segs.as_deref() {
+            Some(vec) => vec,
+            None => &stack_segs[..segment_count],
         };
-        if *has_dynamic && let Some(routes) = dynamic_routes.get(segment_count) {
-            for (pattern, hook) in routes.iter() {
-                if pattern.try_match_path_into(path, params) {
-                    return Some(hook);
-                }
+        if !has_empty_segment {
+            if *has_dynamic
+                && let Some(trie) = dynamic_tries.get(segment_count)
+                && let Some(hook) = trie.try_match_segments(seg_slice, params)
+            {
+                return Some(hook);
+            }
+            if *has_regex
+                && let Some(trie) = regex_tries.get(segment_count)
+                && let Some(hook) = trie.try_match_segments(seg_slice, params)
+            {
+                return Some(hook);
             }
         }
         if *has_regex {
-            if let Some(routes) = regex_routes.get(segment_count) {
-                for (pattern, hook) in routes.iter() {
-                    if pattern.try_match_path_into(path, params) {
-                        return Some(hook);
-                    }
-                }
-            }
             for (pattern_seg_count, pattern, hook) in regex_tail_routes.iter() {
-                if *pattern_seg_count != segment_count
-                    && *pattern_seg_count <= segment_count + 1
-                    && pattern.try_match_path_into(path, params)
-                {
+                let eligible: bool = if has_empty_segment {
+                    *pattern_seg_count <= segment_count + 1
+                } else {
+                    *pattern_seg_count != segment_count && *pattern_seg_count <= segment_count + 1
+                };
+                if eligible && pattern.try_match_path_into(path, params) {
                     return Some(hook);
                 }
             }
@@ -99924,7 +102984,7 @@ impl CompiledPipeline {
                 if header_value == KEEP_ALIVE {
                     continue;
                 }
-                for token in header_value.split(COMMA) {
+                for token in header_value.split(COMMA_U8 as char) {
                     if token.trim().eq_ignore_ascii_case(CLOSE) {
                         return false;
                     }
@@ -99933,9 +102993,9 @@ impl CompiledPipeline {
             return true;
         }
         for (name, values) in headers {
-            if name.eq_ignore_ascii_case(CONNECTION) {
+            if name.len() == CONNECTION.len() && name.eq_ignore_ascii_case(CONNECTION) {
                 for header_value in values {
-                    for token in header_value.split(COMMA) {
+                    for token in header_value.split(COMMA_U8 as char) {
                         if token.trim().eq_ignore_ascii_case(CLOSE) {
                             return false;
                         }
@@ -99946,18 +103006,18 @@ impl CompiledPipeline {
         true
     }
     #[inline(always)]
-    pub(crate) async fn run_request(
-        &self,
-        stream: &mut Stream,
-        ctx: &mut Context,
+    pub(crate) fn run_request<'a>(
+        &'a self,
+        stream: &'a mut Stream,
+        ctx: &'a mut Context,
         target: Option<String>,
-    ) -> bool {
-        let Self {
-            request_middleware,
-            response_middleware,
-            ..
-        } = self;
-        let keep_alive: bool = ctx.get_request().is_enable_keep_alive();
+    ) -> InlineRequestFuture<'a> {
+        let check_keep_alive: bool = target.is_none();
+        let keep_alive: bool = if check_keep_alive {
+            ctx.get_request().is_enable_keep_alive()
+        } else {
+            false
+        };
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
         if ctx.get_request().get_version().is_http1_1() {
             ctx.get_mut_response().reset();
@@ -99984,30 +103044,26 @@ impl CompiledPipeline {
             }
         }
         stream.set_closed(false);
-        if !request_middleware.is_empty()
-            && InlineHookChain::new(stream, ctx, request_middleware)
-                .await
-                .is_reject()
-        {
-            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
-        }
-        let matched_hook: Option<&CompiledHook> = {
-            let path: &str = ctx.request.get_path().as_str();
-            self.resolve_route(&mut ctx.route_params, path)
+        let Self {
+            request_middleware, ..
+        } = self;
+        let initial_phase: InlinePipelinePhase = if request_middleware.is_empty() {
+            InlinePipelinePhase::Route
+        } else {
+            InlinePipelinePhase::RequestMiddleware
         };
-        if let Some(hook) = matched_hook
-            && hook.call(stream, ctx).await.is_reject()
-        {
-            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
+        InlineRequestFuture {
+            pipeline: self,
+            stream,
+            ctx,
+            phase: initial_phase,
+            index: 0,
+            keep_alive,
+            check_keep_alive,
+            state: InlinePollState::Uninit,
+            storage: MaybeUninit::uninit(),
+            _pinned: PhantomPinned,
         }
-        if !response_middleware.is_empty()
-            && InlineHookChain::new(stream, ctx, response_middleware)
-                .await
-                .is_reject()
-        {
-            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
-        }
-        stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive))
     }
 }
 ```
@@ -100031,6 +103087,13 @@ pub(crate) enum InlineStartOutcome {
     },
     PendingBoxed(FutureBox<Status>),
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum InlinePipelinePhase {
+    RequestMiddleware,
+    Route,
+    ResponseMiddleware,
+    Done,
+}
 #[derive(Clone)]
 pub(crate) enum CompiledHook {
     Inline(InlineStartFn),
@@ -100046,6 +103109,8 @@ pub(crate) static INLINE_HOOK_REGISTRY: OnceLock<sync::RwLock<HashMap<usize, Inl
 # Path: hyperlane/core/src/protocol/inline/const.rs
 ```rust
 pub(crate) const INLINE_FUTURE_WORDS: usize = 96;
+pub(crate) const MAX_STACK_ROUTE_SEGS: usize = 16;
+pub(crate) const SMALL_TRIE_STATIC_LIMIT: usize = 4;
 pub(crate) const SMALL_STATIC_ROUTE_LIMIT: usize = 8;
 ```
 # Path: hyperlane/core/src/protocol/inline/mod.rs
@@ -100069,19 +103134,26 @@ pub(crate) struct InlineHookGuard {
 pub(crate) struct InlineDropGuard<F> {
     pub(crate) ptr: *mut F,
 }
-pub(crate) struct InlineHookCall<'a> {
-    pub(super) stream: &'a mut Stream,
-    pub(super) ctx: &'a mut Context,
-    pub(super) start: InlineStartFn,
-    pub(super) state: InlinePollState,
-    pub(super) storage: MaybeUninit<[usize; INLINE_FUTURE_WORDS]>,
-    pub(super) _pinned: PhantomPinned,
+#[derive(Clone, Default)]
+pub(crate) struct RouteTrieNode {
+    pub(super) small_static: Vec<(String, usize)>,
+    pub(super) static_map: HashMapXxHash3_64<String, usize>,
+    pub(super) dynamic_children: Vec<(String, usize)>,
+    pub(super) regex_children: Vec<(String, Regex, usize)>,
+    pub(super) leaf: Option<CompiledHook>,
 }
-pub(crate) struct InlineHookChain<'a> {
+#[derive(Clone, Default)]
+pub(crate) struct RouteTrie {
+    pub(super) nodes: Vec<RouteTrieNode>,
+}
+pub(crate) struct InlineRequestFuture<'a> {
+    pub(super) pipeline: &'a CompiledPipeline,
     pub(super) stream: &'a mut Stream,
     pub(super) ctx: &'a mut Context,
-    pub(super) hooks: &'a [CompiledHook],
+    pub(super) phase: InlinePipelinePhase,
     pub(super) index: usize,
+    pub(super) keep_alive: bool,
+    pub(super) check_keep_alive: bool,
     pub(super) state: InlinePollState,
     pub(super) storage: MaybeUninit<[usize; INLINE_FUTURE_WORDS]>,
     pub(super) _pinned: PhantomPinned,
@@ -100092,9 +103164,9 @@ pub(crate) struct CompiledPipeline {
     pub(super) static_routes: HashMapXxHash3_64<String, CompiledHook>,
     pub(super) min_static_len: usize,
     pub(super) max_static_len: usize,
-    pub(super) dynamic_routes: CompiledPatternBuckets,
+    pub(super) dynamic_tries: CompiledRouteTries,
     pub(super) has_dynamic: bool,
-    pub(super) regex_routes: CompiledPatternBuckets,
+    pub(super) regex_tries: CompiledRouteTries,
     pub(super) regex_tail_routes: CompiledTailRegexRoutes,
     pub(super) has_regex: bool,
     pub(super) request_middleware: Vec<CompiledHook>,
@@ -100200,6 +103272,11 @@ pub(crate) fn inline_start_hook<R>(
 where
     R: ServerHook,
 {
+    let stream: &mut Stream = stream_addr.into();
+    let ctx: &mut Context = ctx_addr.into();
+    if let Some(status) = R::try_handle_sync(stream, ctx) {
+        return InlineStartOutcome::Ready(status);
+    }
     start_inline_future(
         execute_server_hook::<R>(stream_addr, ctx_addr),
         slot,
@@ -100351,6 +103428,7 @@ pub fn find_line_end(bytes: &[u8]) -> Option<usize> {
 pub(crate) fn try_parse_fast_200_wire(
     bytes: &[u8],
     is_head: bool,
+    recycled_headers: &mut HeaderMap,
 ) -> Option<(ParsedProtocolHead, usize)> {
     let (prefix_len, rest): (usize, &[u8]) =
         if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H2_200_PREFIX) {
@@ -100359,7 +103437,7 @@ pub(crate) fn try_parse_fast_200_wire(
             (FAST_PROTOCOL_H11_200_PREFIX.len(), after)
         } else {
             let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H2_GRPC_PREFIX)?;
-            return try_parse_fast_grpc_wire(after, is_head);
+            return try_parse_fast_grpc_wire(after, is_head, recycled_headers);
         };
     let max_digits: usize = rest.len().min(20);
     let mut digits_len: usize = 0;
@@ -100382,6 +103460,10 @@ pub(crate) fn try_parse_fast_200_wire(
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = StatusCode::OK;
     let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
     headers.reserve(2);
     let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
         HeaderValue::from_static(static_len)
@@ -100403,7 +103485,11 @@ pub(crate) fn try_parse_fast_200_wire(
     ))
 }
 #[inline]
-fn try_parse_fast_grpc_wire(after: &[u8], is_head: bool) -> Option<(ParsedProtocolHead, usize)> {
+fn try_parse_fast_grpc_wire(
+    after: &[u8],
+    is_head: bool,
+    recycled_headers: &mut HeaderMap,
+) -> Option<(ParsedProtocolHead, usize)> {
     let max_digits: usize = after.len().min(20);
     let mut digits_len: usize = 0;
     let mut length: usize = 0;
@@ -100426,6 +103512,10 @@ fn try_parse_fast_grpc_wire(after: &[u8], is_head: bool) -> Option<(ParsedProtoc
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = StatusCode::OK;
     let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
     headers.reserve(3);
     headers.append(
         HeaderName::from_static(CONTENT_TYPE),
@@ -100451,7 +103541,11 @@ fn try_parse_fast_grpc_wire(after: &[u8], is_head: bool) -> Option<(ParsedProtoc
     ))
 }
 #[inline(always)]
-fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolHead> {
+fn try_parse_fast_200_head(
+    head: &[u8],
+    is_head: bool,
+    recycled_headers: &mut HeaderMap,
+) -> Option<ParsedProtocolHead> {
     let rest: &[u8] = head
         .strip_prefix(FAST_PROTOCOL_H2_200_PREFIX)
         .or_else(|| head.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX))?;
@@ -100471,6 +103565,10 @@ fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolH
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = StatusCode::OK;
     let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
     headers.reserve(2);
     let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
         HeaderValue::from_static(static_len)
@@ -100488,11 +103586,232 @@ fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolH
         suppress_body: is_head,
     })
 }
+#[inline(always)]
+pub(crate) fn format_usize_digits(mut value: usize, buf: &mut [u8; B_20]) -> &[u8] {
+    if value == 0 {
+        buf[B_20 - 1] = ZERO_STR_U8;
+        return &buf[B_20 - 1..];
+    }
+    let mut pos: usize = B_20;
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = ZERO_STR_U8 + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[pos..]
+}
+#[inline(always)]
+pub(crate) fn build_h2_direct_head(
+    response: &Response,
+    is_head_call: bool,
+    req_is_head: bool,
+    recycled_headers: &mut HeaderMap,
+) -> Option<Result<ParsedProtocolHead, ResponseError>> {
+    let status_code: usize = response.get_status_code();
+    if let Err(error) = validate_status_code(status_code) {
+        return Some(Err(error));
+    }
+    let status: StatusCode = match StatusCode::from_u16(status_code as u16) {
+        Ok(code) => code,
+        Err(error) => return Some(Err(ResponseError::Send(error.to_string()))),
+    };
+    let effective_is_head: bool = is_head_call || req_is_head;
+    let is_bodyless: bool = (100..=199).contains(&status_code)
+        || status_code == HttpStatus::NoContent.code()
+        || status_code == HttpStatus::ResetContent.code()
+        || status_code == HttpStatus::NotModified.code();
+    let suppress_body: bool = is_bodyless_status(status_code, effective_is_head);
+    let hide_length: bool = hides_entity_length(status_code, effective_is_head);
+    let body_len: usize = response.get_body().len();
+    let resp_headers: &ResponseHeaders = response.get_headers();
+    if resp_headers.is_empty() {
+        let mut h2_resp: http::Response<()> = http::Response::new(());
+        *h2_resp.status_mut() = status;
+        let headers: &mut HeaderMap = h2_resp.headers_mut();
+        if recycled_headers.capacity() > 0 {
+            *headers = mem::take(recycled_headers);
+            headers.clear();
+        }
+        headers.reserve(2);
+        let emit_cl: Option<usize> = if is_bodyless {
+            if status_code == HttpStatus::ResetContent.code() {
+                Some(0)
+            } else {
+                None
+            }
+        } else if !is_head_call || body_len != 0 {
+            Some(body_len)
+        } else {
+            None
+        };
+        if let Some(len) = emit_cl
+            && !hide_length
+        {
+            let cl_val: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(len) {
+                HeaderValue::from_static(static_len)
+            } else {
+                let mut digits: [u8; B_20] = [0; B_20];
+                let rendered: &[u8] = format_usize_digits(len, &mut digits);
+                match HeaderValue::from_bytes(rendered) {
+                    Ok(val) => val,
+                    Err(_) => {
+                        return Some(Err(ResponseError::Send(
+                            MALFORMED_RESPONSE_HEADER.to_owned(),
+                        )));
+                    }
+                }
+            };
+            headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_val);
+        }
+        if !is_bodyless {
+            headers.append(
+                HeaderName::from_static(CONTENT_TYPE),
+                HeaderValue::from_static(STATIC_CT_HTML_UTF8),
+            );
+        }
+        return Some(Ok(ParsedProtocolHead {
+            response: h2_resp,
+            announced_len: if suppress_body { None } else { emit_cl },
+            suppress_body,
+        }));
+    }
+    for (name, values) in resp_headers {
+        if values.is_empty() {
+            continue;
+        }
+        match name.len() {
+            10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                for raw in values {
+                    for token in raw.split(COMMA_U8 as char) {
+                        let token: &str = token.trim();
+                        if !token.is_empty()
+                            && !token.eq_ignore_ascii_case(KEEP_ALIVE)
+                            && !token.eq_ignore_ascii_case(CLOSE)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+            16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                if let Some(val) = values.back()
+                    && !val.parse::<Compress>().unwrap_or_default().is_unknown()
+                {
+                    return None;
+                }
+            }
+            17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let mut h2_resp: http::Response<()> = http::Response::new(());
+    *h2_resp.status_mut() = status;
+    let headers: &mut HeaderMap = h2_resp.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
+    headers.reserve(resp_headers.len() + 2);
+    let mut has_content_type: bool = false;
+    let mut is_event_stream: bool = false;
+    for (name, values) in resp_headers {
+        if values.is_empty() {
+            continue;
+        }
+        if name.starts_with(PSEUDO_HEADER_PREFIX) || is_hop_by_hop(name) {
+            continue;
+        }
+        if name.len() == 14 && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+            continue;
+        }
+        if name.len() == 12 && name.eq_ignore_ascii_case(CONTENT_TYPE) {
+            has_content_type = true;
+            if let Some(last_val) = values.back() {
+                is_event_stream = last_val
+                    .split(SEMICOLON_U8 as char)
+                    .next()
+                    .unwrap_or(EMPTY_STR)
+                    .trim()
+                    .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
+            }
+            for raw_val in values {
+                let trimmed: &str = raw_val.trim();
+                let header_value: HeaderValue = match trimmed {
+                    STATIC_CT_HTML_UTF8 => HeaderValue::from_static(STATIC_CT_HTML_UTF8),
+                    STATIC_CT_PLAIN => HeaderValue::from_static(STATIC_CT_PLAIN),
+                    STATIC_CT_PLAIN_UTF8 => HeaderValue::from_static(STATIC_CT_PLAIN_UTF8),
+                    STATIC_CT_JSON => HeaderValue::from_static(STATIC_CT_JSON),
+                    STATIC_CT_GRPC => HeaderValue::from_static(STATIC_CT_GRPC),
+                    _ => match HeaderValue::from_bytes(trimmed.as_bytes()) {
+                        Ok(val) => val,
+                        Err(_) => continue,
+                    },
+                };
+                headers.append(HeaderName::from_static(CONTENT_TYPE), header_value);
+            }
+            continue;
+        }
+        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        for raw_val in values {
+            if let Ok(header_value) = HeaderValue::from_bytes(raw_val.trim().as_bytes()) {
+                headers.append(header_name.clone(), header_value);
+            }
+        }
+    }
+    if !is_bodyless && !has_content_type {
+        headers.append(
+            HeaderName::from_static(CONTENT_TYPE),
+            HeaderValue::from_static(STATIC_CT_HTML_UTF8),
+        );
+    }
+    let emit_cl: Option<usize> = if is_bodyless {
+        if status_code == HttpStatus::ResetContent.code() {
+            Some(0)
+        } else {
+            None
+        }
+    } else if is_event_stream {
+        None
+    } else if !is_head_call || body_len != 0 {
+        Some(body_len)
+    } else {
+        None
+    };
+    if let Some(len) = emit_cl
+        && !hide_length
+    {
+        let cl_val: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(len) {
+            HeaderValue::from_static(static_len)
+        } else {
+            let mut digits: [u8; B_20] = [0; B_20];
+            let rendered: &[u8] = format_usize_digits(len, &mut digits);
+            match HeaderValue::from_bytes(rendered) {
+                Ok(val) => val,
+                Err(_) => {
+                    return Some(Err(ResponseError::Send(
+                        MALFORMED_RESPONSE_HEADER.to_owned(),
+                    )));
+                }
+            }
+        };
+        headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_val);
+    }
+    Some(Ok(ParsedProtocolHead {
+        response: h2_resp,
+        announced_len: if suppress_body { None } else { emit_cl },
+        suppress_body,
+    }))
+}
 pub(crate) fn parse_protocol_response_head(
     head: &[u8],
     is_head: bool,
+    recycled_headers: &mut HeaderMap,
 ) -> Result<ParsedProtocolHead, ResponseError> {
-    if let Some(fast) = try_parse_fast_200_head(head, is_head) {
+    if let Some(fast) = try_parse_fast_200_head(head, is_head, recycled_headers) {
         return Ok(fast);
     }
     let text: &str =
@@ -100517,6 +103836,10 @@ pub(crate) fn parse_protocol_response_head(
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = status;
     let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
     headers.reserve(4);
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
     let hide_length: bool = hides_entity_length(status_code, is_head);
@@ -101101,11 +104424,14 @@ async fn run_quic_shard_dispatcher(
 }
 fn build_quic_transport_config() -> Arc<TransportConfig> {
     let mut transport: TransportConfig = TransportConfig::default();
-    transport.max_concurrent_bidi_streams(VarInt::from_u32(1024));
-    transport.stream_receive_window(VarInt::from_u32(512 * 1024));
-    transport.receive_window(VarInt::from_u32(4 * 1024 * 1024));
-    transport.send_window(4 * 1024 * 1024);
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(2048));
+    transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
+    transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    transport.send_window(8 * 1024 * 1024);
     transport.send_fairness(false);
+    transport.initial_rtt(Duration::from_millis(5));
+    transport.mtu_discovery_config(None);
+    transport.allow_spin(false);
     transport.datagram_receive_buffer_size(None);
     Arc::new(transport)
 }
@@ -101223,14 +104549,14 @@ pub(crate) fn create_quic_endpoint_set(
 # Path: hyperlane/core/src/protocol/http3/stream/type.rs
 ```rust
 use super::*;
-pub(crate) type PooledH3Stream = (Stream, Arc<Mutex<H3DirectState>>);
+pub(crate) type PooledH3Stream = Stream;
 ```
 # Path: hyperlane/core/src/protocol/http3/stream/impl.rs
 ```rust
 use super::*;
 impl H3DirectState {
     #[inline(always)]
-    pub(super) fn reinit(&mut self, send_stream: SendStream, peers: StreamPeers, is_head: bool) {
+    pub(super) fn reinit(&mut self, send_stream: SendStream, is_head: bool) {
         self.set_send_stream(Some(send_stream));
         self.get_mut_pending_wire().clear();
         self.set_pending_wire_offset(0);
@@ -101242,7 +104568,8 @@ impl H3DirectState {
         self.set_body_len(0);
         self.set_finished(false);
         self.set_failed(false);
-        self.set_peers(peers);
+        self.set_direct_inflight(false);
+        self.set_direct_complete(false);
     }
     #[inline(always)]
     pub(super) fn release(&mut self) {
@@ -101261,6 +104588,8 @@ impl H3DirectState {
             self.get_mut_pending_head().clear();
         }
         self.set_pending_wire_offset(0);
+        self.set_direct_inflight(false);
+        self.set_direct_complete(false);
     }
     pub(super) fn reset(&mut self) {
         if let Some(mut stream) = self.get_mut_send_stream().take() {
@@ -101367,10 +104696,21 @@ impl H3DirectState {
     }
 }
 impl H3DirectTransport {
-    pub(crate) fn from_shared(state: Arc<Mutex<H3DirectState>>) -> Self {
-        Self { state }
+    #[inline(always)]
+    pub(crate) fn new(peers: StreamPeers, state: H3DirectState) -> Self {
+        Self { peers, state }
+    }
+    #[inline(always)]
+    pub(super) fn reinit(&mut self, send_stream: SendStream, peers: StreamPeers, is_head: bool) {
+        let Self {
+            peers: slot_peers,
+            state,
+        } = self;
+        *slot_peers = peers;
+        state.reinit(send_stream, is_head);
     }
 }
+unsafe impl Sync for H3DirectTransport {}
 impl H3StreamGuard {
     #[inline(always)]
     pub(crate) fn take(
@@ -101379,76 +104719,112 @@ impl H3StreamGuard {
         request_config: RequestConfig,
         is_head: bool,
     ) -> Self {
-        let pooled: Option<(Stream, Arc<Mutex<H3DirectState>>)> =
+        let pooled: Option<Stream> =
             H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
-        let pair: (Stream, Arc<Mutex<H3DirectState>>) = match pooled {
-            Some((mut stream, state)) if *stream.get_request_config() == request_config => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.reinit(send_stream, peers, is_head);
+        let stream: Stream = match pooled {
+            Some(mut stream) if *stream.get_request_config() == request_config => {
+                if let Some(transport) = stream
+                    .get_mut_stream()
+                    .as_any_mut()
+                    .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+                {
+                    transport.reinit(send_stream, peers, is_head);
+                    stream.clear_cached_addrs();
+                    stream.set_closed(false);
+                    return Self {
+                        inner: Some(stream),
+                    };
                 }
-                stream.clear_cached_addrs();
-                stream.set_closed(false);
-                (stream, state)
-            }
-            _ => {
-                let state: Arc<Mutex<H3DirectState>> = Arc::new(Mutex::new(H3DirectState {
-                    send_stream: Some(send_stream),
-                    pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
-                    pending_wire_offset: 0,
-                    pending_head: Vec::new(),
-                    head_sent: false,
-                    suppress_body: is_head,
-                    is_head,
-                    announced_len: None,
-                    body_len: 0,
-                    finished: false,
-                    failed: false,
-                    peers,
-                }));
-                let stream: Stream = Stream::from_transport(
-                    H3DirectTransport::from_shared(Arc::clone(&state)),
+                Stream::from_transport(
+                    H3DirectTransport::new(
+                        peers,
+                        H3DirectState {
+                            send_stream: Some(send_stream),
+                            pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                            pending_wire_offset: 0,
+                            pending_head: Vec::new(),
+                            head_sent: false,
+                            suppress_body: is_head,
+                            is_head,
+                            announced_len: None,
+                            body_len: 0,
+                            finished: false,
+                            failed: false,
+                            direct_inflight: false,
+                            direct_complete: false,
+                        },
+                    ),
                     request_config,
                     false,
-                );
-                (stream, state)
+                )
             }
+            _ => Stream::from_transport(
+                H3DirectTransport::new(
+                    peers,
+                    H3DirectState {
+                        send_stream: Some(send_stream),
+                        pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                        pending_wire_offset: 0,
+                        pending_head: Vec::new(),
+                        head_sent: false,
+                        suppress_body: is_head,
+                        is_head,
+                        announced_len: None,
+                        body_len: 0,
+                        finished: false,
+                        failed: false,
+                        direct_inflight: false,
+                        direct_complete: false,
+                    },
+                ),
+                request_config,
+                false,
+            ),
         };
-        Self { inner: Some(pair) }
+        Self {
+            inner: Some(stream),
+        }
     }
     #[inline(always)]
     pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
         let Self { inner } = self;
-        inner
-            .as_mut()
-            .map(|pair: &mut (Stream, Arc<Mutex<H3DirectState>>)| &mut pair.0)
+        inner.as_mut()
     }
     #[inline(always)]
     pub(crate) async fn finish(mut self) {
         let Self { inner } = &mut self;
-        let Some((mut stream, state)) = inner.take() else {
+        let Some(mut stream) = inner.take() else {
             return;
         };
-        let already_finished: bool = match state.lock() {
-            Ok(mut guard) if guard.get_finished() && !guard.get_failed() => {
-                guard.release();
+        let already_finished: bool = match stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+        {
+            Some(transport) if transport.state.finished && !transport.state.failed => {
+                transport.state.release();
                 true
             }
-            Ok(_) => false,
-            Err(_) => return,
+            Some(_) => false,
+            None => return,
         };
         if !already_finished {
             let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            if let Ok(mut guard) = state.lock() {
-                guard.release();
+            if let Some(transport) = stream
+                .get_mut_stream()
+                .as_any_mut()
+                .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+            {
+                transport.state.release();
             } else {
                 return;
             }
         }
         stream.set_closed(false);
         H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H3DirectState>>)>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push((stream, state));
+                pool.push(stream);
             }
         });
     }
@@ -101456,51 +104832,140 @@ impl H3StreamGuard {
 impl Drop for H3StreamGuard {
     fn drop(&mut self) {
         let Self { inner } = self;
-        let Some((mut stream, state)) = inner.take() else {
+        let Some(mut stream) = inner.take() else {
             return;
         };
-        if let Ok(mut guard) = state.lock() {
-            guard.release();
+        if let Some(transport) = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+        {
+            transport.state.release();
         } else {
             return;
         }
         stream.set_closed(false);
         H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H3DirectState>>)>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push((stream, state));
+                pool.push(stream);
             }
         });
     }
 }
 impl fmt::Debug for H3DirectTransport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("H3DirectTransport").finish()
+        formatter
+            .debug_struct("H3DirectTransport")
+            .field("peers", &self.peers)
+            .finish()
     }
 }
 impl Drop for H3DirectTransport {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.get_state().lock() {
-            if !state.finished {
-                state.reset();
-            }
-            let wire: Vec<u8> = mem::take(state.get_mut_pending_wire());
-            return_h3_buffer(wire);
+        let Self { state, .. } = self;
+        if !state.finished {
+            state.reset();
         }
+        let wire: Vec<u8> = mem::take(state.get_mut_pending_wire());
+        return_h3_buffer(wire);
     }
 }
 impl Transport for H3DirectTransport {
+    #[inline(always)]
     fn peer_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_state()
-            .lock()
-            .map(|state: MutexGuard<'_, H3DirectState>| state.get_peers().remote)
-            .map_err(|_| io::Error::other(MISSING_SEND_CAPACITY))
+        let Self { peers, .. } = self;
+        Ok(peers.remote)
     }
+    #[inline(always)]
     fn local_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_state()
-            .lock()
-            .map(|state: MutexGuard<'_, H3DirectState>| state.get_peers().local)
-            .map_err(|_| io::Error::other(MISSING_SEND_CAPACITY))
+        let Self { peers, .. } = self;
+        Ok(peers.local)
+    }
+    #[inline(always)]
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+    #[inline(always)]
+    fn supports_direct_response(&self) -> bool {
+        true
+    }
+    fn poll_write_response(
+        self: Pin<&mut Self>,
+        context: &mut task::Context<'_>,
+        response: &mut Response,
+        is_head_call: bool,
+    ) -> Option<Poll<io::Result<()>>> {
+        let state: &mut H3DirectState = &mut self.get_mut().state;
+        if state.failed {
+            return Some(Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY))));
+        }
+        if state.direct_inflight {
+            return Some(match state.poll_drain_pending_wire(context) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(())) => {
+                    state.direct_inflight = false;
+                    if state.direct_complete && !state.finished {
+                        state.finished = true;
+                        let _: Option<SendStream> = state.send_stream.take();
+                    }
+                    state.direct_complete = false;
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(error)) => {
+                    state.direct_inflight = false;
+                    state.direct_complete = false;
+                    Poll::Ready(Err(error))
+                }
+            });
+        }
+        if state.head_sent
+            || !state.pending_head.is_empty()
+            || state.pending_wire_offset < state.pending_wire.len()
+            || response.get_body().len() > MAX_POOLED_BUFFER_CAPACITY
+        {
+            return None;
+        }
+        let req_is_head: bool = state.is_head;
+        let wire: &mut Vec<u8> = state.get_mut_pending_wire();
+        wire.clear();
+        let meta: H3EncodedResponseMeta =
+            match encode_h3_response_direct(response, is_head_call, req_is_head, wire)? {
+                Ok(meta) => meta,
+                Err(error) => return Some(Poll::Ready(Err(state.fail(&error.to_string())))),
+            };
+        state.announced_len = meta.announced_len;
+        state.suppress_body = meta.suppress_body;
+        state.head_sent = true;
+        let body: &[u8] = if meta.suppress_body {
+            &[]
+        } else {
+            response.get_body().as_slice()
+        };
+        if !body.is_empty() {
+            let wire: &mut Vec<u8> = state.get_mut_pending_wire();
+            wire.push(H3_FRAME_DATA as u8);
+            encode_varint(body.len() as u64, wire);
+            wire.extend_from_slice(body);
+            state.body_len = body.len();
+        }
+        state.pending_wire_offset = 0;
+        let is_complete: bool = meta.suppress_body || state.announced_len == Some(body.len());
+        Some(match state.poll_drain_pending_wire(context) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                if is_complete && !state.finished {
+                    state.finished = true;
+                    let _: Option<SendStream> = state.send_stream.take();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => {
+                state.direct_inflight = true;
+                state.direct_complete = is_complete;
+                Poll::Pending
+            }
+        })
     }
 }
 impl AsyncRead for H3DirectTransport {
@@ -101519,9 +104984,7 @@ impl AsyncWrite for H3DirectTransport {
         context: &mut task::Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H3DirectState = &mut self.get_mut().state;
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
@@ -101618,9 +105081,7 @@ impl AsyncWrite for H3DirectTransport {
         }
     }
     fn poll_flush(self: Pin<&mut Self>, context: &mut task::Context<'_>) -> Poll<io::Result<()>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H3DirectState = &mut self.get_mut().state;
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
@@ -101630,9 +105091,7 @@ impl AsyncWrite for H3DirectTransport {
         self: Pin<&mut Self>,
         context: &mut task::Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H3DirectState = &mut self.get_mut().state;
         if state.failed {
             state.reset();
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
@@ -101792,17 +105251,18 @@ pub(crate) struct H3DirectState {
     #[get(pub(super), type(copy))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) peers: StreamPeers,
-}
-#[derive(Data)]
-pub(crate) struct H3DirectTransport {
-    #[get(pub(super))]
+    pub(super) direct_inflight: bool,
+    #[get(pub(super), type(copy))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) state: Arc<Mutex<H3DirectState>>,
+    pub(super) direct_complete: bool,
+}
+pub(crate) struct H3DirectTransport {
+    pub(super) peers: StreamPeers,
+    pub(super) state: H3DirectState,
 }
 pub(crate) struct H3StreamGuard {
-    pub(super) inner: Option<(Stream, Arc<Mutex<H3DirectState>>)>,
+    pub(super) inner: Option<Stream>,
 }
 #[derive(Default)]
 pub(crate) struct H3ControlState {
@@ -103930,6 +107390,189 @@ fn try_encode_fast_h3_200_head(
         suppress_body: is_head,
     })
 }
+#[inline(always)]
+pub(crate) fn encode_h3_response_direct(
+    response: &Response,
+    is_head_call: bool,
+    req_is_head: bool,
+    out: &mut Vec<u8>,
+) -> Option<Result<H3EncodedResponseMeta, ResponseError>> {
+    let status_code: usize = response.get_status_code();
+    if let Err(error) = validate_status_code(status_code) {
+        return Some(Err(error));
+    }
+    let effective_is_head: bool = is_head_call || req_is_head;
+    let is_bodyless: bool = (100..=199).contains(&status_code)
+        || status_code == HttpStatus::NoContent.code()
+        || status_code == HttpStatus::ResetContent.code()
+        || status_code == HttpStatus::NotModified.code();
+    let suppress_body: bool = is_bodyless_status(status_code, effective_is_head);
+    let hide_length: bool = hides_entity_length(status_code, effective_is_head);
+    let body_len: usize = response.get_body().len();
+    let resp_headers: &ResponseHeaders = response.get_headers();
+    if resp_headers.is_empty() && status_code == HttpStatus::Ok.code() && !is_head_call {
+        let mut digits_buf: [u8; B_20] = [0; B_20];
+        let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
+        let block_len: usize = if body_len == 0 { 5 } else { 6 + digits.len() };
+        out.reserve(2 + block_len);
+        out.push(H3_FRAME_HEADERS as u8);
+        out.push(block_len as u8);
+        out.push(0x00);
+        out.push(0x00);
+        out.push(0xC0 | 25);
+        if body_len == 0 {
+            out.push(0xC0 | 4);
+        } else {
+            out.push(0x50 | 4);
+            out.push(digits.len() as u8);
+            out.extend_from_slice(digits);
+        }
+        out.push(0xC0 | 52);
+        return Some(Ok(H3EncodedResponseMeta {
+            announced_len: if suppress_body { None } else { Some(body_len) },
+            suppress_body,
+        }));
+    }
+    for (name, values) in resp_headers {
+        if values.is_empty() {
+            continue;
+        }
+        match name.len() {
+            10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                for raw in values {
+                    for token in raw.split(COMMA_U8 as char) {
+                        let token: &str = token.trim();
+                        if !token.is_empty()
+                            && !token.eq_ignore_ascii_case(KEEP_ALIVE)
+                            && !token.eq_ignore_ascii_case(CLOSE)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+            16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                if let Some(val) = values.back()
+                    && !val.parse::<Compress>().unwrap_or_default().is_unknown()
+                {
+                    return None;
+                }
+            }
+            17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let frame_start: usize = out.len();
+    out.push(H3_FRAME_HEADERS as u8);
+    out.push(0);
+    let payload_start: usize = out.len();
+    out.extend_from_slice(&[0, 0]);
+    encode_qpack_status(status_code, out);
+    let mut has_content_type: bool = false;
+    let mut is_event_stream: bool = false;
+    let mut lower_buf: [u8; 64] = [0; 64];
+    for (name, values) in resp_headers {
+        if values.is_empty() {
+            continue;
+        }
+        let name_bytes: &[u8] = name.as_bytes();
+        if name.starts_with(PSEUDO_HEADER_PREFIX)
+            || is_hop_by_hop_h3_header(name)
+            || !is_valid_response_header_name(name_bytes)
+        {
+            continue;
+        }
+        if name.len() == 14 && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+            continue;
+        }
+        if name.len() == 12 && name.eq_ignore_ascii_case(CONTENT_TYPE) {
+            has_content_type = true;
+            if let Some(last_val) = values.back() {
+                is_event_stream = last_val
+                    .split(SEMICOLON_U8 as char)
+                    .next()
+                    .unwrap_or(EMPTY_STR)
+                    .trim()
+                    .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
+            }
+        }
+        let has_upper: bool = name_bytes.iter().any(|b: &u8| b.is_ascii_uppercase());
+        if !has_upper {
+            for raw_val in values {
+                let val_bytes: &[u8] = raw_val.trim().as_bytes();
+                if is_valid_response_header_value(val_bytes) {
+                    encode_qpack_header(name_bytes, val_bytes, out);
+                }
+            }
+        } else if name_bytes.len() <= lower_buf.len() {
+            for (idx, &b) in name_bytes.iter().enumerate() {
+                lower_buf[idx] = b.to_ascii_lowercase();
+            }
+            let lower_name: &[u8] = &lower_buf[..name_bytes.len()];
+            for raw_val in values {
+                let val_bytes: &[u8] = raw_val.trim().as_bytes();
+                if is_valid_response_header_value(val_bytes) {
+                    encode_qpack_header(lower_name, val_bytes, out);
+                }
+            }
+        } else {
+            let lowered: String = name.to_ascii_lowercase();
+            for raw_val in values {
+                let val_bytes: &[u8] = raw_val.trim().as_bytes();
+                if is_valid_response_header_value(val_bytes) {
+                    encode_qpack_header(lowered.as_bytes(), val_bytes, out);
+                }
+            }
+        }
+    }
+    if !is_bodyless && !has_content_type {
+        out.push(0xC0 | 52);
+    }
+    let emit_cl: Option<usize> = if is_bodyless {
+        if status_code == HttpStatus::ResetContent.code() {
+            Some(0)
+        } else {
+            None
+        }
+    } else if is_event_stream {
+        None
+    } else if !is_head_call || body_len != 0 {
+        Some(body_len)
+    } else {
+        None
+    };
+    if let Some(len) = emit_cl
+        && !hide_length
+    {
+        if len == 0 {
+            out.push(0xC0 | 4);
+        } else {
+            let mut digits_buf: [u8; B_20] = [0; B_20];
+            let digits: &[u8] = format_usize_digits(len, &mut digits_buf);
+            out.push(0x50 | 4);
+            out.push(digits.len() as u8);
+            out.extend_from_slice(digits);
+        }
+    }
+    let block_len: usize = out.len() - payload_start;
+    if block_len < 64 {
+        out[frame_start + 1] = block_len as u8;
+    } else {
+        let mut len_buf: Vec<u8> = Vec::with_capacity(8);
+        encode_varint(block_len as u64, &mut len_buf);
+        let extra: usize = len_buf.len() - 1;
+        let old_len: usize = out.len();
+        out.resize(old_len + extra, 0);
+        out.copy_within(payload_start..old_len, payload_start + extra);
+        out[frame_start + 1..frame_start + 1 + len_buf.len()].copy_from_slice(&len_buf);
+    }
+    Some(Ok(H3EncodedResponseMeta {
+        announced_len: if suppress_body { None } else { emit_cl },
+        suppress_body,
+    }))
+}
 pub(crate) fn encode_h3_response_head(
     head: &[u8],
     is_head: bool,
@@ -104658,7 +108301,7 @@ pub fn request_target(path: &str, query: Option<&str>) -> String {
 ```rust
 use super::*;
 pub(crate) type ConnectionH2<T> = h2::server::Connection<T, H2BodyBuf>;
-pub(crate) type PooledH2Stream = (Stream, Arc<Mutex<H2DirectState>>);
+pub(crate) type PooledH2Stream = Stream;
 ```
 # Path: hyperlane/core/src/protocol/http2/impl.rs
 ```rust
@@ -104761,8 +108404,8 @@ impl H2DirectState {
     pub(super) fn reinit(
         &mut self,
         send_response: SendResponse<H2BodyBuf>,
-        peers: StreamPeers,
         is_head: bool,
+        mut incoming_headers: HeaderMap,
     ) {
         self.set_send_response(Some(send_response));
         self.set_send_stream(None);
@@ -104776,7 +108419,12 @@ impl H2DirectState {
         self.set_body_len(0);
         self.set_finished(false);
         self.set_failed(false);
-        self.set_peers(peers);
+        self.set_direct_inflight(false);
+        let inc_cap: usize = incoming_headers.capacity();
+        if inc_cap > 0 && inc_cap <= H2_RECYCLED_HEADER_CAP {
+            incoming_headers.clear();
+            self.set_recycled_headers(incoming_headers);
+        }
     }
     #[inline(always)]
     pub(super) fn release(&mut self) {
@@ -104796,6 +108444,13 @@ impl H2DirectState {
             self.get_mut_pending_body().clear();
         }
         self.set_pending_body_offset(0);
+        self.set_direct_inflight(false);
+        let recycled: &mut HeaderMap = self.get_mut_recycled_headers();
+        if recycled.capacity() > H2_RECYCLED_HEADER_CAP {
+            *recycled = HeaderMap::new();
+        } else {
+            recycled.clear();
+        }
     }
     pub(super) fn reset(&mut self) {
         if let Some(mut send_response) = self.get_mut_send_response().take() {
@@ -104939,17 +108594,46 @@ impl H2DirectState {
         head_bytes: &[u8],
         body_bytes: &[u8],
     ) -> io::Result<usize> {
-        let parsed: ParsedProtocolHead =
-            match parse_protocol_response_head(head_bytes, self.get_is_head()) {
-                Ok(parsed) => parsed,
-                Err(error) => return Err(self.fail(&error.to_string())),
-            };
+        let is_head: bool = self.get_is_head();
+        let parsed: ParsedProtocolHead = match parse_protocol_response_head(
+            head_bytes,
+            is_head,
+            self.get_mut_recycled_headers(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => return Err(self.fail(&error.to_string())),
+        };
         self.emit_parsed_head_and_inline_body(context, parsed, body_bytes)
     }
 }
 impl H2DirectTransport {
-    pub(crate) fn from_shared(state: Arc<Mutex<H2DirectState>>) -> Self {
-        Self { state }
+    #[inline(always)]
+    pub(crate) fn new(peers: StreamPeers, state: H2DirectState) -> Self {
+        Self { peers, state }
+    }
+    #[inline(always)]
+    pub(super) fn reinit(
+        &mut self,
+        send_response: SendResponse<H2BodyBuf>,
+        peers: StreamPeers,
+        is_head: bool,
+        recycled_headers: HeaderMap,
+    ) {
+        let Self {
+            peers: slot_peers,
+            state,
+        } = self;
+        *slot_peers = peers;
+        state.reinit(send_response, is_head, recycled_headers);
+    }
+}
+unsafe impl Sync for H2DirectTransport {}
+impl fmt::Debug for H2DirectTransport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("H2DirectTransport")
+            .field("peers", &self.peers)
+            .finish()
     }
 }
 impl H2StreamGuard {
@@ -104959,78 +108643,130 @@ impl H2StreamGuard {
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
+        mut recycled_headers: HeaderMap,
     ) -> Self {
-        let pooled: Option<(Stream, Arc<Mutex<H2DirectState>>)> =
+        let pooled: Option<Stream> =
             H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
-        let pair: (Stream, Arc<Mutex<H2DirectState>>) = match pooled {
-            Some((mut stream, state)) if *stream.get_request_config() == request_config => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.reinit(send_response, peers, is_head);
+        let stream: Stream = match pooled {
+            Some(mut stream) if *stream.get_request_config() == request_config => {
+                if let Some(transport) = stream
+                    .get_mut_stream()
+                    .as_any_mut()
+                    .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+                {
+                    transport.reinit(send_response, peers, is_head, recycled_headers);
+                    stream.clear_cached_addrs();
+                    stream.set_closed(false);
+                    return Self {
+                        inner: Some(stream),
+                    };
                 }
-                stream.clear_cached_addrs();
-                stream.set_closed(false);
-                (stream, state)
-            }
-            _ => {
-                let state: Arc<Mutex<H2DirectState>> = Arc::new(Mutex::new(H2DirectState {
-                    send_response: Some(send_response),
-                    send_stream: None,
-                    pending_head: Vec::new(),
-                    pending_body: Vec::new(),
-                    pending_body_offset: 0,
-                    head_sent: false,
-                    suppress_body: is_head,
-                    is_head,
-                    announced_len: None,
-                    body_len: 0,
-                    finished: false,
-                    failed: false,
-                    peers,
-                }));
-                let stream: Stream = Stream::from_transport(
-                    H2DirectTransport::from_shared(Arc::clone(&state)),
+                let retained: HeaderMap = if recycled_headers.capacity() <= H2_RECYCLED_HEADER_CAP {
+                    recycled_headers.clear();
+                    recycled_headers
+                } else {
+                    HeaderMap::new()
+                };
+                Stream::from_transport(
+                    H2DirectTransport::new(
+                        peers,
+                        H2DirectState {
+                            send_response: Some(send_response),
+                            send_stream: None,
+                            pending_head: Vec::new(),
+                            pending_body: Vec::new(),
+                            pending_body_offset: 0,
+                            head_sent: false,
+                            suppress_body: is_head,
+                            is_head,
+                            announced_len: None,
+                            body_len: 0,
+                            finished: false,
+                            failed: false,
+                            direct_inflight: false,
+                            recycled_headers: retained,
+                        },
+                    ),
                     request_config,
                     false,
-                );
-                (stream, state)
+                )
+            }
+            _ => {
+                let retained: HeaderMap = if recycled_headers.capacity() <= H2_RECYCLED_HEADER_CAP {
+                    recycled_headers.clear();
+                    recycled_headers
+                } else {
+                    HeaderMap::new()
+                };
+                Stream::from_transport(
+                    H2DirectTransport::new(
+                        peers,
+                        H2DirectState {
+                            send_response: Some(send_response),
+                            send_stream: None,
+                            pending_head: Vec::new(),
+                            pending_body: Vec::new(),
+                            pending_body_offset: 0,
+                            head_sent: false,
+                            suppress_body: is_head,
+                            is_head,
+                            announced_len: None,
+                            body_len: 0,
+                            finished: false,
+                            failed: false,
+                            direct_inflight: false,
+                            recycled_headers: retained,
+                        },
+                    ),
+                    request_config,
+                    false,
+                )
             }
         };
-        Self { inner: Some(pair) }
+        Self {
+            inner: Some(stream),
+        }
     }
     #[inline(always)]
     pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
         let Self { inner } = self;
-        inner
-            .as_mut()
-            .map(|pair: &mut (Stream, Arc<Mutex<H2DirectState>>)| &mut pair.0)
+        inner.as_mut()
     }
     #[inline(always)]
     pub(crate) async fn finish(mut self) {
         let Self { inner } = &mut self;
-        let Some((mut stream, state)) = inner.take() else {
+        let Some(mut stream) = inner.take() else {
             return;
         };
-        let already_finished: bool = match state.lock() {
-            Ok(mut guard) if guard.get_finished() && !guard.get_failed() => {
-                guard.release();
+        let already_finished: bool = match stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+        {
+            Some(transport) if transport.state.finished && !transport.state.failed => {
+                transport.state.release();
                 true
             }
-            Ok(_) => false,
-            Err(_) => return,
+            Some(_) => false,
+            None => return,
         };
         if !already_finished {
             let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            if let Ok(mut guard) = state.lock() {
-                guard.release();
+            if let Some(transport) = stream
+                .get_mut_stream()
+                .as_any_mut()
+                .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+            {
+                transport.state.release();
             } else {
                 return;
             }
         }
         stream.set_closed(false);
         H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H2DirectState>>)>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push((stream, state));
+                pool.push(stream);
             }
         });
     }
@@ -105038,44 +108774,112 @@ impl H2StreamGuard {
 impl Drop for H2StreamGuard {
     fn drop(&mut self) {
         let Self { inner } = self;
-        let Some((mut stream, state)) = inner.take() else {
+        let Some(mut stream) = inner.take() else {
             return;
         };
-        if let Ok(mut guard) = state.lock() {
-            guard.release();
+        if let Some(transport) = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+        {
+            transport.state.release();
         } else {
             return;
         }
         stream.set_closed(false);
         H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H2DirectState>>)>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push((stream, state));
+                pool.push(stream);
             }
         });
     }
 }
 impl Drop for H2DirectTransport {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.get_state().lock()
-            && !state.finished
-        {
+        let Self { state, .. } = self;
+        if !state.finished {
             state.reset();
         }
     }
 }
 impl Transport for H2DirectTransport {
+    #[inline(always)]
     fn peer_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_state()
-            .lock()
-            .map(|state: MutexGuard<'_, H2DirectState>| state.get_peers().remote)
-            .map_err(|_| io::Error::other(MISSING_SEND_CAPACITY))
+        let Self { peers, .. } = self;
+        Ok(peers.remote)
     }
+    #[inline(always)]
     fn local_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_state()
-            .lock()
-            .map(|state: MutexGuard<'_, H2DirectState>| state.get_peers().local)
-            .map_err(|_| io::Error::other(MISSING_SEND_CAPACITY))
+        let Self { peers, .. } = self;
+        Ok(peers.local)
+    }
+    #[inline(always)]
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+    #[inline(always)]
+    fn supports_direct_response(&self) -> bool {
+        true
+    }
+    fn poll_write_response(
+        self: Pin<&mut Self>,
+        context: &mut task::Context<'_>,
+        response: &mut Response,
+        is_head_call: bool,
+    ) -> Option<Poll<io::Result<()>>> {
+        let state: &mut H2DirectState = &mut self.get_mut().state;
+        if state.failed {
+            return Some(Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY))));
+        }
+        if state.direct_inflight {
+            return Some(match state.poll_drain_pending_body(context) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(res) => {
+                    state.direct_inflight = false;
+                    Poll::Ready(res)
+                }
+            });
+        }
+        if state.head_sent
+            || !state.pending_head.is_empty()
+            || state.pending_body_offset < state.pending_body.len()
+        {
+            return None;
+        }
+        let req_is_head: bool = state.is_head;
+        let parsed: ParsedProtocolHead = match build_h2_direct_head(
+            response,
+            is_head_call,
+            req_is_head,
+            &mut state.recycled_headers,
+        )? {
+            Ok(parsed) => parsed,
+            Err(error) => return Some(Poll::Ready(Err(state.fail(&error.to_string())))),
+        };
+        let body: &[u8] = if parsed.suppress_body {
+            &[]
+        } else {
+            response.get_body().as_slice()
+        };
+        let consumed: usize = match state.emit_parsed_head_and_inline_body(context, parsed, body) {
+            Ok(consumed) => consumed,
+            Err(error) => return Some(Poll::Ready(Err(error))),
+        };
+        if !state.suppress_body && consumed < body.len() {
+            state.pending_body.clear();
+            state.pending_body.extend_from_slice(&body[consumed..]);
+            state.pending_body_offset = 0;
+            state.direct_inflight = true;
+            return Some(match state.poll_drain_pending_body(context) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(res) => {
+                    state.direct_inflight = false;
+                    Poll::Ready(res)
+                }
+            });
+        }
+        Some(Poll::Ready(Ok(())))
     }
 }
 impl AsyncRead for H2DirectTransport {
@@ -105094,9 +108898,7 @@ impl AsyncWrite for H2DirectTransport {
         context: &mut task::Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H2DirectState = &mut self.get_mut().state;
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
@@ -105112,8 +108914,9 @@ impl AsyncWrite for H2DirectTransport {
         }
         if !state.head_sent {
             if state.pending_head.is_empty() {
+                let is_head: bool = state.is_head;
                 if let Some((parsed, body_start)) =
-                    try_parse_fast_200_wire(bytes, state.get_is_head())
+                    try_parse_fast_200_wire(bytes, is_head, &mut state.recycled_headers)
                 {
                     let consumed_body: usize = match state.emit_parsed_head_and_inline_body(
                         context,
@@ -105225,9 +109028,7 @@ impl AsyncWrite for H2DirectTransport {
         }
     }
     fn poll_flush(self: Pin<&mut Self>, context: &mut task::Context<'_>) -> Poll<io::Result<()>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H2DirectState = &mut self.get_mut().state;
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
@@ -105237,9 +109038,7 @@ impl AsyncWrite for H2DirectTransport {
         self: Pin<&mut Self>,
         context: &mut task::Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H2DirectState = &mut self.get_mut().state;
         if state.failed {
             state.reset();
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
@@ -105298,8 +109097,9 @@ thread_local! {
 ```
 # Path: hyperlane/core/src/protocol/http2/const.rs
 ```rust
-pub(crate) const H2_INLINE_BODY_CAP: usize = 64;
+pub(crate) const H2_INLINE_BODY_CAP: usize = 128;
 pub(crate) const MAX_POOLED_H2_BODIES: usize = 64;
+pub(crate) const H2_RECYCLED_HEADER_CAP: usize = 64;
 ```
 # Path: hyperlane/core/src/protocol/http2/mod.rs
 ```rust
@@ -105369,17 +109169,18 @@ pub(crate) struct H2DirectState {
     #[get(pub(super), type(copy))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) peers: StreamPeers,
-}
-#[derive(Data, Debug)]
-pub(crate) struct H2DirectTransport {
-    #[get(pub(super))]
+    pub(super) direct_inflight: bool,
+    #[get(skip)]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) state: Arc<Mutex<H2DirectState>>,
+    pub(super) recycled_headers: HeaderMap,
+}
+pub(crate) struct H2DirectTransport {
+    pub(super) peers: StreamPeers,
+    pub(super) state: H2DirectState,
 }
 pub(crate) struct H2StreamGuard {
-    pub(super) inner: Option<(Stream, Arc<Mutex<H2DirectState>>)>,
+    pub(super) inner: Option<Stream>,
 }
 ```
 # Path: hyperlane/core/src/protocol/http2/fn.rs
@@ -105567,9 +109368,16 @@ pub(crate) async fn h2_request_task(
         return_pooled_context(ctx);
         return;
     }
+    let mut recycled_headers: HeaderMap = mem::take(&mut parts.headers);
+    recycled_headers.clear();
     let is_head: bool = ctx.get_request().get_method().is_head();
-    let mut stream_guard: H2StreamGuard =
-        H2StreamGuard::take(send_response, peers, request_config, is_head);
+    let mut stream_guard: H2StreamGuard = H2StreamGuard::take(
+        send_response,
+        peers,
+        request_config,
+        is_head,
+        recycled_headers,
+    );
     if let Some(stream) = stream_guard.stream_mut() {
         server
             .run_protocol_lifecycle_in_place(&shared.pipeline, stream, &mut ctx, target)
@@ -105592,8 +109400,13 @@ pub(crate) async fn h2_fail_request(
     ctx.get_mut_response().reset().set_version(version.clone());
     ctx.clear_route_params();
     ctx.reset_request_attributes();
-    let mut stream_guard: H2StreamGuard =
-        H2StreamGuard::take(send_response, peers, request_config, false);
+    let mut stream_guard: H2StreamGuard = H2StreamGuard::take(
+        send_response,
+        peers,
+        request_config,
+        false,
+        HeaderMap::new(),
+    );
     if let Some(stream) = stream_guard.stream_mut() {
         reply_to_request_error(server, stream, ctx, &error, Some(version)).await;
         let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
