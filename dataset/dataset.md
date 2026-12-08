@@ -1,4 +1,4 @@
-<!--2026-12-08 01:36:23-->
+<!--2026-12-08 17:55:25-->
 # Path: hyperlane/AGENTS.md
 # AGENTS.md — Hyperlane Architecture & Standards
 Mandatory architectural, formatting, coverage, verification, and documentation rules for `hyperlane`.
@@ -6,11 +6,11 @@ Mandatory architectural, formatting, coverage, verification, and documentation r
 ### 2.1 Protocol, API, Macro & Plugin Standards
 - **Acyclic Layering & Encapsulation**: Keep one-way dependency flow from leaf crates to facade and independent plugins; keep internal transport/protocol modules and public struct fields crate-private behind generated accessors.
 - **Wire & Lifecycle Contracts**: Keep hook registration synchronous, propagate bind failures, enforce strict RFC wire/decompression bounds, and flush response bytes before rejecting downstream hooks.
-- **Opt-In Plugins & Zero-Overhead Macros**: Keep unconfigured plugins transparent, keep macro expansions fully qualified with zero `use` statements, and register `#[openapi]` metadata strictly at compile time with zero runtime QPS cost.
+- **Opt-In Plugins & Zero-Overhead Macros**: Keep unconfigured plugins transparent, keep macro expansions fully qualified with zero `use` statements, and register OpenAPI metadata strictly at compile time with zero runtime QPS cost.
 ### 2.2 Quality, Coverage & Hygiene Standards
 - **Rust & Testing Standards**: Follow `~/.agents/skills/rust-standards` and `~/.agents/skills/unit-testing-standards` without exception; exercise real wire bytes and reclaim all test listeners/processes.
-- **100% Coverage & Lowercase CI**: Enforce 100.00% full and incremental line and branch coverage in CI and `.githooks/pre-commit` via `crate coverage`, keep `crate fmt` / `hyperlane fmt` / `cargo fmt` double-run idempotent, and keep all GitHub Actions workflow, job, and step names lowercase.
-- **Pure English & Hook Parity**: Keep code, docs, commits, and PR text pure English per `~/.agents/skills/git-standards`, never commit build/cert/benchmark outputs, and never bypass git hooks.
+- **100% Coverage & Lowercase CI**: Enforce 100% full and incremental line and branch coverage in CI (installing latest `crate-cli` via `cargo install --force crate-cli` without cache) and `.githooks/pre-commit`, keep `crate fmt` / `hyperlane fmt` / `cargo fmt` double-run idempotent, and keep all GitHub Actions workflow, job, and step names lowercase.
+- **Pure English & Hook Parity**: Keep code, docs, commits, and PR text pure English per `~/.agents/skills/git-standards`, never commit build/cert/benchmark outputs, and never bypass `.githooks/`.
 # Path: hyperlane/README.md
 <div align="center">
 # Hyperlane
@@ -852,7 +852,7 @@ use std::{
     cell::{RefCell, RefMut},
     collections::HashMap,
     fmt,
-    mem::{MaybeUninit, replace, size_of},
+    mem::{MaybeUninit, size_of},
     ptr, slice,
     str::FromStr,
     thread_local,
@@ -862,8 +862,7 @@ use {
         Allocator, BrotliDecompressStream, BrotliResult, BrotliState, HuffmanCode, SliceWrapper,
         SliceWrapperMut,
         enc::{
-            BrotliAlloc, PDF, StaticCommand, UnionHasher, ZopfliNode,
-            backward_references::AnyHasher,
+            BrotliAlloc, PDF, StaticCommand, ZopfliNode,
             cluster::HistogramPair,
             command::Command,
             encode::{
@@ -1107,7 +1106,7 @@ pub(crate) const CONTENT_ENCODING_GZIP: &str = "gzip";
 pub(crate) const CONTENT_ENCODING_X_GZIP: &str = "x-gzip";
 pub(crate) const CONTENT_ENCODING_DEFLATE: &str = "deflate";
 pub(crate) const CONTENT_ENCODING_BROTLI: &str = "br";
-pub(crate) const BROTLI_DEFAULT_QUALITY: u32 = 4;
+pub(crate) const BROTLI_DEFAULT_QUALITY: u32 = 1;
 pub(crate) const BROTLI_DEFAULT_WINDOW_BITS: u32 = 22;
 pub(crate) const ACCEPT_ENCODING_SEPARATOR: char = ',';
 pub(crate) const PARAMETER_SEPARATOR: char = ';';
@@ -1133,6 +1132,7 @@ use super::*;
 ```rust
 use super::*;
 thread_local! {
+    pub(crate) static DEFLATE_FAST_COMPRESSOR: RefCell<flate2::Compress> = RefCell::new(flate2::Compress::new(Compression::new(DEFLATE_FAST_LEVEL), false));
     pub(crate) static DEFLATE_COMPRESSOR: RefCell<flate2::Compress> = RefCell::new(flate2::Compress::new(Compression::new(DEFLATE_DEFAULT_LEVEL), false));
     pub(crate) static DEFLATE_DECOMPRESSOR: RefCell<Decompress> = RefCell::new(Decompress::new(false));
 }
@@ -1140,6 +1140,8 @@ thread_local! {
 # Path: hyperlane/compress/src/deflate/const.rs
 ```rust
 pub(crate) const DEFLATE_MIN_RESERVE: usize = 4096;
+pub(crate) const DEFLATE_FAST_LEVEL: u32 = 1;
+pub(crate) const DEFLATE_FAST_MAX_BYTES: usize = 256 * 1024;
 pub(crate) const DEFLATE_DEFAULT_LEVEL: u32 = 4;
 pub(crate) const DEFLATE_MAX_GROW_STEP: usize = 1024 * 1024;
 ```
@@ -1172,6 +1174,13 @@ fn compress_raw_with_state(compressor: &mut flate2::Compress, data: &[u8], out: 
     }
 }
 pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) {
+    if data.len() <= DEFLATE_FAST_MAX_BYTES {
+        DEFLATE_FAST_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
+            let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
+            compress_raw_with_state(&mut compressor, data, out);
+        });
+        return;
+    }
     DEFLATE_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
         let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
         compress_raw_with_state(&mut compressor, data, out);
@@ -1331,9 +1340,13 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
 #[inline]
 pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
-    let reserve_hint: usize = (data.len() >> 1)
-        .saturating_add(framing_overhead)
-        .max(framing_overhead.saturating_add(64));
+    let reserve_hint: usize = if data.len() <= 16_384 {
+        data.len().saturating_add(framing_overhead + 64)
+    } else {
+        (data.len() >> 1)
+            .saturating_add(framing_overhead)
+            .max(framing_overhead.saturating_add(64))
+    };
     out.reserve(reserve_hint);
     out.extend_from_slice(&GZIP_DEFAULT_HEADER);
     let mut crc: Crc = Crc::new();
@@ -1426,7 +1439,6 @@ impl Default for BrotliWorkspace {
     fn default() -> Self {
         Self {
             pool: Box::default(),
-            cached_hasher: UnionHasher::Uninit,
             encode_scratch: vec![0u8; BROTLI_ENCODE_SCRATCH_LEN].into_boxed_slice(),
             decode_scratch: vec![0u8; BROTLI_DECODE_SCRATCH_LEN].into_boxed_slice(),
         }
@@ -1757,7 +1769,6 @@ pub(crate) const BROTLI_POOL_MAX_WASTE_RATIO: usize = 4;
 pub(crate) const BROTLI_POOL_SMALL_ELEM_THRESHOLD: usize = 256;
 pub(crate) const BROTLI_ENCODE_SCRATCH_LEN: usize = 4096;
 pub(crate) const BROTLI_DECODE_SCRATCH_LEN: usize = 8192;
-pub(crate) const BROTLI_H4_MAX_SIZE_HINT: usize = 1 << 20;
 ```
 # Path: hyperlane/compress/src/brotli/mod.rs
 ```rust
@@ -1803,7 +1814,6 @@ pub(crate) struct BrotliBufferPool {
 }
 pub(crate) struct BrotliWorkspace {
     pub(crate) pool: Box<BrotliBufferPool>,
-    pub(crate) cached_hasher: UnionHasher<BrotliPoolPtr>,
     pub(crate) encode_scratch: Box<[u8]>,
     pub(crate) decode_scratch: Box<[u8]>,
 }
@@ -1873,7 +1883,6 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         let mut ws: RefMut<'_, BrotliWorkspace> = cell.borrow_mut();
         let BrotliWorkspace {
             pool,
-            cached_hasher,
             encode_scratch,
             ..
         } = &mut *ws;
@@ -1886,12 +1895,6 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         );
         state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, lgwin);
         state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT, size_hint);
-        let use_h4_cache: bool = !data.is_empty() && data.len() < BROTLI_H4_MAX_SIZE_HINT;
-        if use_h4_cache && !matches!(cached_hasher, UnionHasher::Uninit) {
-            state.hasher_ = replace(cached_hasher, UnionHasher::Uninit);
-            state.hasher_.GetHasherCommon().is_prepared_ = 0;
-            state.params.hasher = state.hasher_.GetHasherCommon().params;
-        }
         let mut available_in: usize = data.len();
         let mut input_offset: usize = 0;
         let mut total_out: Option<usize> = Some(0);
@@ -1911,9 +1914,6 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
                 &mut noop_metablock_cb,
             );
             out.extend_from_slice(&scratch[..output_offset]);
-        }
-        if use_h4_cache && matches!(state.hasher_, UnionHasher::H4(_)) {
-            *cached_hasher = replace(&mut state.hasher_, UnionHasher::Uninit);
         }
         BrotliEncoderDestroyInstance(&mut state);
     });
@@ -2014,9 +2014,9 @@ impl Default for XxHash3_64 {
     #[inline(always)]
     fn default() -> Self {
         Self {
-            inner: None,
-            prefix: [const { MaybeUninit::uninit() }; HASH_PREFIX_CAPACITY],
             prefix_len: 0,
+            prefix: [const { MaybeUninit::uninit() }; HASH_PREFIX_CAPACITY],
+            raw: MaybeUninit::uninit(),
         }
     }
 }
@@ -2024,22 +2024,28 @@ impl Clone for XxHash3_64 {
     #[inline(always)]
     fn clone(&self) -> Self {
         let Self {
-            inner,
-            prefix: src_prefix,
             prefix_len,
+            prefix: src_prefix,
+            raw: src_raw,
         } = self;
+        let len: usize = *prefix_len;
         let mut prefix: [MaybeUninit<u8>; HASH_PREFIX_CAPACITY] =
             [const { MaybeUninit::uninit() }; HASH_PREFIX_CAPACITY];
-        let len: usize = *prefix_len;
-        if inner.is_none() && len > 0 {
+        let mut raw: MaybeUninit<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>> =
+            MaybeUninit::uninit();
+        if len == HASH_STREAMING_STATE {
+            let cloned: RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]> =
+                unsafe { src_raw.assume_init_ref().clone() };
+            raw.write(cloned);
+        } else if len > 0 {
             unsafe {
                 ptr::copy_nonoverlapping(src_prefix.as_ptr(), prefix.as_mut_ptr(), len);
             }
         }
         Self {
-            inner: inner.clone(),
-            prefix,
             prefix_len: len,
+            prefix,
+            raw,
         }
     }
 }
@@ -2048,35 +2054,37 @@ impl XxHash3_64 {
     #[inline(never)]
     fn spill_to_raw(&mut self, bytes: &[u8]) {
         let Self {
-            inner,
-            prefix,
             prefix_len,
+            prefix,
+            raw,
         } = self;
-        if let Some(hasher) = inner {
+        if *prefix_len == HASH_STREAMING_STATE {
+            let hasher: &mut RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]> =
+                unsafe { raw.assume_init_mut() };
             hasher.write(bytes);
             return;
         }
         let current_len: usize = *prefix_len;
-        let mut hasher: Box<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>> =
-            Box::new(RawHasher::new(SecretBuffer::default()));
-        let initialized: &[u8] =
-            unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), current_len) };
-        hasher.write(initialized);
+        let hasher: &mut RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]> =
+            raw.write(RawHasher::new(SecretBuffer::default()));
+        if current_len > 0 {
+            let initialized: &[u8] =
+                unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), current_len) };
+            hasher.write(initialized);
+        }
         hasher.write(bytes);
-        *inner = Some(hasher);
+        *prefix_len = HASH_STREAMING_STATE;
     }
 }
 impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
         let incoming_len: usize = bytes.len();
-        if inner.is_none() && incoming_len <= HASH_PREFIX_CAPACITY - current_len {
+        if current_len.saturating_add(incoming_len) <= HASH_PREFIX_CAPACITY {
             unsafe {
                 let src: *const u8 = bytes.as_ptr();
                 let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
@@ -2120,12 +2128,10 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write_u8(&mut self, value: u8) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
-        if inner.is_none() && current_len < HASH_PREFIX_CAPACITY {
+        if current_len < HASH_PREFIX_CAPACITY {
             prefix[current_len].write(value);
             *prefix_len = current_len + 1;
             return;
@@ -2135,12 +2141,10 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write_u32(&mut self, value: u32) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
-        if inner.is_none() && current_len + 4 <= HASH_PREFIX_CAPACITY {
+        if current_len.saturating_add(4) <= HASH_PREFIX_CAPACITY {
             unsafe {
                 let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
                 ptr::write_unaligned(dst.cast::<u32>(), value);
@@ -2153,12 +2157,10 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write_u64(&mut self, value: u64) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
-        if inner.is_none() && current_len + 8 <= HASH_PREFIX_CAPACITY {
+        if current_len.saturating_add(8) <= HASH_PREFIX_CAPACITY {
             unsafe {
                 let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
                 ptr::write_unaligned(dst.cast::<u64>(), value);
@@ -2171,13 +2173,11 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write_usize(&mut self, value: usize) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
         let width: usize = size_of::<usize>();
-        if inner.is_none() && current_len + width <= HASH_PREFIX_CAPACITY {
+        if current_len.saturating_add(width) <= HASH_PREFIX_CAPACITY {
             unsafe {
                 let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
                 ptr::write_unaligned(dst.cast::<usize>(), value);
@@ -2190,23 +2190,20 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn finish(&self) -> u64 {
         let Self {
-            inner,
-            prefix,
             prefix_len,
+            prefix,
+            raw,
         } = self;
-        match inner {
-            Some(hasher) => hasher.finish(),
-            None => {
-                let len: usize = *prefix_len;
-                let base_ptr: *const u8 = prefix.as_ptr().cast::<u8>();
-                if len <= XXH3_SHORT_LIMIT {
-                    unsafe { hash_short_prefix(base_ptr, len) }
-                } else {
-                    let initialized: &[u8] = unsafe { slice::from_raw_parts(base_ptr, len) };
-                    hash_medium_prefix(initialized)
-                }
-            }
+        let len: usize = *prefix_len;
+        if len <= XXH3_SHORT_LIMIT {
+            return unsafe { hash_short_prefix(prefix.as_ptr().cast::<u8>(), len) };
         }
+        if len <= HASH_PREFIX_CAPACITY {
+            let initialized: &[u8] =
+                unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), len) };
+            return hash_medium_prefix(initialized);
+        }
+        unsafe { raw.assume_init_ref().finish() }
     }
 }
 ```
@@ -2223,6 +2220,7 @@ pub(crate) const XXH3_SHORT_LIMIT: usize = 16;
 pub(crate) const XXH3_SECRET_9_16_HI: u64 = 0xAF56_BC3B_0996_523A;
 pub(crate) const XXH3_SECRET_9_16_LO: u64 = 0x6782_737B_EA42_39B9;
 pub(crate) const HASH_PREFIX_CAPACITY: usize = 240;
+pub(crate) const HASH_STREAMING_STATE: usize = usize::MAX;
 ```
 # Path: hyperlane/compress/src/xx_hash3_64/mod.rs
 ```rust
@@ -2238,9 +2236,9 @@ use super::*;
 ```rust
 use super::*;
 pub struct XxHash3_64 {
-    pub(super) inner: Option<Box<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>>>,
     pub(super) prefix_len: usize,
     pub(super) prefix: [MaybeUninit<u8>; HASH_PREFIX_CAPACITY],
+    pub(super) raw: MaybeUninit<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>>,
 }
 ```
 # Path: hyperlane/compress/src/xx_hash3_64/fn.rs
@@ -9415,6 +9413,30 @@ impl ServerHook for ExpandRequestError {
         Status::Continue
     }
 }
+#[openapi(
+    summary = "Create order",
+    tag = "orders",
+    request_schema = CreateOrderReq,
+    response(status = 201, description = "Order created", schema = OrderResp)
+)]
+impl ServerHook for OrderRoute {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+    #[prologue_macros(
+        is_post_method,
+        route_param("org_id" => _org_id),
+        try_get_request_query("dry_run" => _dry_run),
+        try_get_request_header("X-Trace-Id" => _trace),
+        request_body_json(_payload: CreateOrderReq),
+        response_status_code(201),
+        response_header("content-type" => "application/json"),
+        response_body("{\"order_id\":1,\"accepted\":true}")
+    )]
+    async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+        Status::Continue
+    }
+}
 ```
 # Path: hyperlane/macros/tests/expand/mod.rs
 ```rust
@@ -9422,8 +9444,26 @@ mod r#fn;
 mod r#impl;
 mod r#struct;
 use r#struct::*;
-use std::{fmt, mem::size_of_val};
-use {hyperlane::*, serde::Deserialize};
+use std::{
+    any::Any,
+    collections::VecDeque,
+    fmt, io,
+    mem::size_of_val,
+    net::SocketAddr,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
+use {
+    hyperlane::{
+        serde_json::{Value, from_str, json},
+        tokio::{
+            join,
+            net::{TcpListener, TcpStream},
+            runtime::{Builder, Runtime},
+        },
+        *,
+    },
+    serde::Deserialize,
+};
 ```
 # Path: hyperlane/macros/tests/expand/struct.rs
 ```rust
@@ -9442,6 +9482,26 @@ pub(crate) struct ExpandRequestError;
 pub(crate) struct ExpandPayload {
     pub(crate) name: String,
 }
+#[derive(Deserialize, OpenApiSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateOrderReq {
+    pub(crate) item_name: String,
+    pub(crate) quantity: u32,
+    pub(crate) note: Option<String>,
+}
+#[derive(OpenApiSchema)]
+pub(crate) struct OrderResp {
+    pub(crate) order_id: u64,
+    pub(crate) accepted: bool,
+}
+#[derive(Deserialize, OpenApiSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OrderStatus {
+    PendingReview,
+    Confirmed,
+}
+#[route("/orders/{org_id:[0-9]+}")]
+pub(crate) struct OrderRoute;
 ```
 # Path: hyperlane/macros/tests/expand/fn.rs
 ```rust
@@ -9592,6 +9652,47 @@ fn all_exported_macros_expand_and_register() {
             .iter()
             .any(|meta: &&OpenApiEndpointMeta| meta.get_path() == "/expand")
     );
+    assert_eq!(CreateOrderReq::OPENAPI_SCHEMA_NAME, "CreateOrderReq");
+    assert_eq!(OrderResp::OPENAPI_SCHEMA_NAME, "OrderResp");
+    let sample_req: CreateOrderReq = CreateOrderReq {
+        item_name: String::from("book"),
+        quantity: 2,
+        note: Some(String::from("rush")),
+    };
+    let sample_resp: OrderResp = OrderResp {
+        order_id: 7,
+        accepted: true,
+    };
+    assert_eq!(sample_req.item_name.len() + sample_req.quantity as usize, 6);
+    assert!(sample_req.note.is_some());
+    assert_eq!(sample_resp.order_id, 7);
+    assert!(sample_resp.accepted);
+    let req_schema: Value = from_str(CreateOrderReq::OPENAPI_SCHEMA_JSON).unwrap();
+    assert_eq!(req_schema["type"], "object");
+    assert_eq!(req_schema["properties"]["itemName"]["type"], "string");
+    assert_eq!(req_schema["properties"]["quantity"]["type"], "integer");
+    assert_eq!(req_schema["required"], json!(["itemName", "quantity"]));
+    let status_schema: Value = from_str(OrderStatus::OPENAPI_SCHEMA_JSON).unwrap();
+    assert_eq!(status_schema["type"], "string");
+    assert_eq!(
+        status_schema["enum"],
+        json!(["pending_review", "confirmed"])
+    );
+    let _statuses: [OrderStatus; 2] = [OrderStatus::PendingReview, OrderStatus::Confirmed];
+    let doc_str: String = render_openapi_json("Orders API", "1.0.0");
+    let doc: Value = from_str(&doc_str).unwrap();
+    assert_eq!(doc["openapi"], "3.1.0");
+    let post_op: &Value = &doc["paths"]["/orders/{org_id}"]["post"];
+    assert_eq!(post_op["summary"], "Create order");
+    assert_eq!(
+        post_op["requestBody"]["content"]["application/json"]["schema"]["properties"]["itemName"]["type"],
+        "string"
+    );
+    assert_eq!(
+        post_op["responses"]["201"]["content"]["application/json"]["schema"]["properties"]["order_id"]
+            ["type"],
+        "integer"
+    );
     let _refs: [*const (); 9] = [
         expand_ws_no_var as *const (),
         expand_ws_with_var as *const (),
@@ -9603,6 +9704,127 @@ fn all_exported_macros_expand_and_register() {
         expand_response_and_flow as *const (),
         expand_request_extractors as *const (),
     ];
+}
+#[prologue_macros(
+    response_status_code(201),
+    response_reason_phrase("Created"),
+    response_version(HttpVersion::Http1_1),
+    response_header("x-a" => "1"),
+    response_header("x-b" => "2"),
+    response_header("x-c", "3"),
+    response_body("fused-ok")
+)]
+fn run_fused_response(_stream: &mut Stream, ctx: &mut Context) -> usize {
+    ctx.get_response().get_body().len()
+}
+#[prologue_macros(
+    try_get_request_cookie("sid" => sid),
+    try_get_request_cookie("theme" => theme),
+    try_get_request_cookie("missing" => missing)
+)]
+fn run_fused_cookies(
+    _stream: &mut Stream,
+    ctx: &mut Context,
+) -> (Option<String>, Option<String>, Option<String>) {
+    (sid, theme, missing)
+}
+#[request_cookie("sid" => sid, "theme" => theme)]
+fn run_required_cookies(_stream: &mut Stream, ctx: &mut Context) -> (String, String) {
+    (sid, theme)
+}
+#[try_get_attribute("u" => u: String, "r" => r: String)]
+#[try_get_route_param("id" => id, "sub" => sub)]
+#[try_get_request_query("p" => p, "l" => l)]
+#[try_get_request_header("X-One" => h1, "X-Two" => h2)]
+fn run_multi_extractors(_stream: &mut Stream, ctx: &mut Context) -> [Option<String>; 8] {
+    let p_first: Option<String> = p.and_then(|mut q: VecDeque<String>| q.pop_front());
+    let l_first: Option<String> = l.and_then(|mut q: VecDeque<String>| q.pop_front());
+    [u, r, id, sub, p_first, l_first, h1, h2]
+}
+#[test]
+fn runtime_fused_chains_cookies_and_extractors_behave_identically() {
+    let rt: Runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (server_res, _client_res): (
+            io::Result<(TcpStream, SocketAddr)>,
+            io::Result<TcpStream>,
+        ) = join!(listener.accept(), TcpStream::connect(addr));
+        let (tcp_stream, _peer): (TcpStream, SocketAddr) = server_res.unwrap();
+        let mut stream: Stream = Stream::new(tcp_stream, RequestConfig::default(), false);
+        let mut ctx: Context = Context::default();
+        let body_len: usize = run_fused_response(&mut stream, &mut ctx);
+        assert_eq!(body_len, 8);
+        assert_eq!(ctx.get_response().get_status_code(), 201);
+        assert_eq!(ctx.get_response().get_reason_phrase(), "Created");
+        assert_eq!(ctx.get_response().get_header_back("x-a"), "1");
+        assert_eq!(ctx.get_response().get_header_back("x-b"), "2");
+        assert_eq!(ctx.get_response().get_header_back("x-c"), "3");
+        assert_eq!(ctx.get_response().get_body().as_slice(), b"fused-ok");
+        let mut empty_ctx: Context = Context::default();
+        assert_eq!(
+            run_fused_cookies(&mut stream, &mut empty_ctx),
+            (None, None, None)
+        );
+        assert_eq!(
+            run_multi_extractors(&mut stream, &mut empty_ctx),
+            [None, None, None, None, None, None, None, None]
+        );
+        let panic_res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
+            let mut missing_ctx: Context = Context::default();
+            let _vals: (String, String) = run_required_cookies(&mut stream, &mut missing_ctx);
+        }));
+        assert!(panic_res.is_err());
+        let mut one_hdr_ctx: Context = Context::default();
+        one_hdr_ctx.get_mut_request().get_mut_headers().insert(
+            String::from("cookie"),
+            VecDeque::from([String::from("sid=abc; theme=dark")]),
+        );
+        assert_eq!(
+            run_fused_cookies(&mut stream, &mut one_hdr_ctx),
+            (Some(String::from("abc")), Some(String::from("dark")), None)
+        );
+        assert_eq!(
+            run_required_cookies(&mut stream, &mut one_hdr_ctx),
+            (String::from("abc"), String::from("dark"))
+        );
+        let mut multi_hdr_ctx: Context = Context::default();
+        multi_hdr_ctx.get_mut_request().get_mut_headers().insert(
+            String::from("cookie"),
+            VecDeque::from([String::from("sid=s1"), String::from("theme=light")]),
+        );
+        assert_eq!(
+            run_fused_cookies(&mut stream, &mut multi_hdr_ctx),
+            (Some(String::from("s1")), Some(String::from("light")), None)
+        );
+        let mut pop_ctx: Context = Context::default();
+        pop_ctx.set_attribute("u", String::from("alice"));
+        pop_ctx
+            .get_mut_route_params()
+            .insert(String::from("id"), String::from("42"));
+        pop_ctx
+            .get_mut_request()
+            .get_mut_querys()
+            .insert(String::from("p"), VecDeque::from([String::from("1")]));
+        pop_ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(String::from("x-one"), VecDeque::from([String::from("v1")]));
+        assert_eq!(
+            run_multi_extractors(&mut stream, &mut pop_ctx),
+            [
+                Some(String::from("alice")),
+                None,
+                Some(String::from("42")),
+                None,
+                Some(String::from("1")),
+                None,
+                Some(String::from("v1")),
+                None
+            ]
+        );
+    });
 }
 ```
 # Path: hyperlane/macros/tests/response/mod.rs
@@ -9652,6 +9874,11 @@ fn response_macros_cover_all_valid_and_error_paths() {
         response_header_macro(quote!("x-k", "v"), item.clone(), Position::Prologue)
             .to_string()
             .contains("add_header")
+    );
+    assert!(
+        response_header_macro(quote!(dyn_key => "v"), item.clone(), Position::Prologue)
+            .to_string()
+            .contains("leak_mut")
     );
     for bad in [quote!("x-k" "v"), quote!(), quote!("x-k" => fn)] {
         assert!(
@@ -9859,6 +10086,113 @@ fn epilogue_macros_covers_errors_empty_single_and_batch_boundaries() {
     assert!(prefix_batch.contains("set_headers_batch"));
     assert!(prefix_batch.contains("set_closed"));
 }
+#[test]
+fn prologue_and_epilogue_macros_fuse_response_chains_and_multi_cookie_scans() {
+    let item: TokenStream = sample_handler();
+    let fused_resp: String = prologue_macros_macro(
+        quote!(
+            is_get_method,
+            response_status_code(200),
+            response_reason_phrase("OK"),
+            response_header("a" => "1"),
+            response_header("b" => "2"),
+            response_header("c", "3"),
+            response_body("ok")
+        ),
+        item.clone(),
+    )
+    .to_string();
+    assert_eq!(fused_resp.matches("get_mut_response").count(), 1);
+    assert!(!fused_resp.contains("leak_mut"));
+    assert!(fused_resp.contains("set_headers_batch"));
+    assert!(fused_resp.contains("add_header"));
+    assert!(fused_resp.contains("set_body"));
+    let fused_epilogue: String = epilogue_macros_macro(
+        quote!(
+            response_status_code(201),
+            clear_response_headers,
+            response_version(HttpVersion::Http1_1),
+            response_header("x" => "1"),
+            response_body("done")
+        ),
+        item.clone(),
+    )
+    .to_string();
+    assert_eq!(fused_epilogue.matches("get_mut_response").count(), 1);
+    assert!(!fused_epilogue.contains("leak_mut"));
+    let fused_try_cookies: String = prologue_macros_macro(
+        quote!(
+            try_get_request_cookie("sid" => sid),
+            try_get_request_cookie("theme" => theme)
+        ),
+        item.clone(),
+    )
+    .to_string();
+    assert_eq!(fused_try_cookies.matches("get_headers").count(), 1);
+    assert!(fused_try_cookies.contains("find_values"));
+    let fused_req_cookies: String = prologue_macros_macro(
+        quote!(
+            request_cookie("sid" => sid),
+            request_cookie("theme" => theme)
+        ),
+        item.clone(),
+    )
+    .to_string();
+    assert_eq!(fused_req_cookies.matches("get_headers").count(), 1);
+    assert!(fused_req_cookies.contains("find_values"));
+    let immut_ctx_item: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &Context) -> Status {
+            Status::Continue
+        }
+    );
+    let immut_resp: String = prologue_macros_macro(
+        quote!(response_status_code(200), response_body("ok")),
+        immut_ctx_item,
+    )
+    .to_string();
+    assert_eq!(immut_resp.matches("leak_mut").count(), 1);
+    let dynamic_resp: String = prologue_macros_macro(
+        quote!(response_body(ctx.get_request().get_body())),
+        item.clone(),
+    )
+    .to_string();
+    assert!(dynamic_resp.contains("leak_mut"));
+    let dyn_header_chain: String = prologue_macros_macro(
+        quote!(
+            response_header(dyn_key => "v1"),
+            response_header("k2" => dyn_val)
+        ),
+        item.clone(),
+    )
+    .to_string();
+    assert!(dyn_header_chain.contains("leak_mut"));
+    assert!(dyn_header_chain.contains("set_headers_batch"));
+    let prologue_cookie_edges: String = prologue_macros_macro(
+        quote!(
+            closed,
+            try_get_request_cookie("c1" => c1),
+            request_cookie("c2" => c2),
+            closed
+        ),
+        item.clone(),
+    )
+    .to_string();
+    assert!(prologue_cookie_edges.contains("find_value"));
+    assert!(!prologue_cookie_edges.contains("find_values"));
+    let epilogue_cookie_edges: String = epilogue_macros_macro(
+        quote!(
+            try_get_request_cookie("a" => a),
+            try_get_request_cookie("b" => b),
+            request_cookie("c" => c),
+            closed,
+            try_get_request_cookie("d" => d)
+        ),
+        item,
+    )
+    .to_string();
+    assert!(epilogue_cookie_edges.contains("find_values"));
+    assert!(epilogue_cookie_edges.contains("set_closed"));
+}
 ```
 # Path: hyperlane/macros/tests/openapi/mod.rs
 ```rust
@@ -9884,7 +10218,7 @@ fn default_status_description_covers_all_standard_and_fallback_codes() {
 fn openapi_attribute_parsers_cover_all_options_and_errors() {
     let empty: OpenApiAttrArgs = parse2(quote!()).unwrap();
     assert!(empty.path.is_none());
-    assert!(!empty.deprecated);
+    assert!(empty.deprecated.is_none());
     let full: OpenApiAttrArgs = parse2(quote!(
         path = "/users/{id}",
         method = "GET",
@@ -9904,14 +10238,14 @@ fn openapi_attribute_parsers_cover_all_options_and_errors() {
     .unwrap();
     assert_eq!(full.methods, vec!["get", "post", "put"]);
     assert_eq!(full.tags, vec!["users", "v1", "public"]);
-    assert!(full.deprecated);
+    assert_eq!(full.deprecated, Some(true));
     assert_eq!(full.params.len(), 2);
     assert!(full.params[0].required);
     assert!(!full.params[1].required);
     assert_eq!(full.responses.len(), 2);
     assert_eq!(full.responses[1].description, OA_DESC_NOT_FOUND);
     let explicit_false: OpenApiAttrArgs = parse2(quote!(deprecated = false,)).unwrap();
-    assert!(!explicit_false.deprecated);
+    assert_eq!(explicit_false.deprecated, Some(false));
     assert!(parse2::<OpenApiAttrArgs>(quote!(unknown_opt = "x")).is_err());
     assert!(parse2::<OpenApiParamSpec>(quote!(location = "query")).is_err());
     assert!(parse2::<OpenApiParamSpec>(quote!(unknown = "x")).is_err());
@@ -10076,6 +10410,293 @@ fn openapi_macro_covers_impl_struct_and_error_items() {
         .contains("can only decorate")
     );
 }
+#[test]
+fn openapi_macro_supports_schemas_connect_trace_content_type_raw_body_and_rust_deprecated() {
+    let handler_fn: TokenStream = quote!(
+        #[deprecated]
+        #[is_connect_method]
+        #[is_trace_method]
+        #[request_body(raw)]
+        #[response_header("Content-Type" => "application/json")]
+        async fn raw_handler(_stream: &mut Stream, _ctx: &mut Context) -> Status {
+            Status::Continue
+        }
+    );
+    let out: String = openapi_macro(
+        quote!(
+            path = "/raw",
+            request_schema = CreateUserReq,
+            response(status = 201, description = "Created", schema = UserResp),
+            response(status = 400, schema_json = "{\"type\":\"object\"}")
+        ),
+        handler_fn.clone(),
+    )
+    .to_string();
+    assert!(out.contains("connect"));
+    assert!(out.contains("trace"));
+    assert!(out.contains("with_deprecated (true)"));
+    assert!(out.contains("with_request_body_schema"));
+    assert!(out.contains("CreateUserReq > :: OPENAPI_SCHEMA_JSON"));
+    assert!(out.contains("UserResp > :: OPENAPI_SCHEMA_JSON"));
+    assert!(out.contains("with_schema"));
+    let override_not_dep: String = openapi_macro(
+        quote!(
+            path = "/raw2",
+            deprecated = false,
+            request_schema_json = "{\"type\":\"string\"}"
+        ),
+        handler_fn,
+    )
+    .to_string();
+    assert!(override_not_dep.contains("with_deprecated (false)"));
+    assert!(override_not_dep.contains("application/json"));
+    let raw_only: TokenStream = quote!(
+        #[request_body_json(p: MyBody)]
+        #[request_body(raw)]
+        #[response_header]
+        #[response_header(bad)]
+        #[response_header(123 => "application/json")]
+        #[response_header(CONTENT_TYPE => 123)]
+        #[response_header(CONTENT_TYPE => UNKNOWN_MIME)]
+        #[response_header(CONTENT_TYPE => APPLICATION_JSON)]
+        #[response_header(CONTENT_TYPE => TEXT_HTML)]
+        #[response_header(CONTENT_TYPE => APPLICATION_XML)]
+        #[response_header(CONTENT_TYPE => TEXT_EVENT_STREAM)]
+        #[response_header(CONTENT_TYPE => TEXT_PLAIN)]
+        async fn raw_only_fn(_stream: &mut Stream, _ctx: &mut Context) -> Status {
+            Status::Continue
+        }
+    );
+    let raw_only_out: String =
+        openapi_macro(quote!(path = "/bin", response(status = 200)), raw_only).to_string();
+    assert!(raw_only_out.contains("application/json"));
+    assert!(raw_only_out.contains("text/plain"));
+    let pure_raw: TokenStream = quote!(
+        #[request_body(raw)]
+        async fn pure_raw_fn(_stream: &mut Stream, _ctx: &mut Context) -> Status {
+            Status::Continue
+        }
+    );
+    assert!(
+        openapi_macro(quote!(path = "/raw_bin"), pure_raw)
+            .to_string()
+            .contains("application/octet-stream")
+    );
+    let schema_only_fn: TokenStream = quote!(
+        async fn schema_only(_stream: &mut Stream, _ctx: &mut Context) -> Status {
+            Status::Continue
+        }
+    );
+    let schema_only_out: String = openapi_macro(
+        quote!(path = "/so", request_schema = CreateUserReq),
+        schema_only_fn,
+    )
+    .to_string();
+    assert!(schema_only_out.contains("application/json"));
+    let deprecated_handle_impl: TokenStream = quote!(
+        impl ServerHook for DepHandleRoute {
+            #[deprecated]
+            #[response_status_code(201)]
+            #[response_header("content-type" => "application/json")]
+            async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+                Status::Continue
+            }
+        }
+    );
+    let dep_impl_out: String = openapi_macro(
+        quote!(
+            path = "/dep",
+            response(status = 204, content_type = "text/plain")
+        ),
+        deprecated_handle_impl,
+    )
+    .to_string();
+    assert!(dep_impl_out.contains("with_deprecated (true)"));
+    assert!(dep_impl_out.contains("application/json"));
+    assert!(dep_impl_out.contains("text/plain"));
+    let deprecated_outer_impl: TokenStream = quote!(
+        #[deprecated]
+        impl ServerHook for DepOuterRoute {
+            async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+                Status::Continue
+            }
+        }
+    );
+    let dep_outer_out: String =
+        openapi_macro(quote!(path = "/dep-outer"), deprecated_outer_impl).to_string();
+    assert!(dep_outer_out.contains("with_deprecated (true)"));
+    let untouched_item: TokenStream = quote!(
+        impl ServerHook for ZeroOverheadRoute {
+            async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+                Self
+            }
+            #[is_get_method]
+            async fn handle(self, _stream: &mut Stream, ctx: &mut Context) -> Status {
+                ctx.get_mut_response().set_body("ok");
+                Status::Continue
+            }
+        }
+    );
+    let expanded: String =
+        openapi_macro(quote!(path = "/zero"), untouched_item.clone()).to_string();
+    let expected_prefix: String = untouched_item.to_string();
+    assert!(expanded.starts_with(&expected_prefix));
+}
+#[test]
+fn openapi_schema_derive_covers_structs_enums_types_attrs_and_errors() {
+    assert_eq!(apply_rename_all("UserName", Some("lowercase")), "username");
+    assert_eq!(apply_rename_all("UserName", Some("UPPERCASE")), "USERNAME");
+    assert_eq!(
+        apply_rename_all("UserName", Some("snake_case")),
+        "user_name"
+    );
+    assert_eq!(
+        apply_rename_all("user_name", Some("SCREAMING_SNAKE_CASE")),
+        "USER_NAME"
+    );
+    assert_eq!(
+        apply_rename_all("user_name", Some("kebab-case")),
+        "user-name"
+    );
+    assert_eq!(
+        apply_rename_all("_user__name-", Some("camelCase")),
+        "userName"
+    );
+    assert_eq!(
+        apply_rename_all("user-name", Some("PascalCase")),
+        "UserName"
+    );
+    assert_eq!(apply_rename_all("user_name", Some("unknown")), "user_name");
+    assert_eq!(apply_rename_all("user_name", None), "user_name");
+    let named_struct: TokenStream = quote!(
+        #[doc(hidden)]
+        #[doc = DOC_CONST]
+        #[doc = 123]
+        #[doc = "   "]
+        #[doc = "User \"quoted\" \\ \n\r\t\u{0001} payload"]
+        #[serde(rename_all = "camelCase", deny_unknown_fields, tag = "kind")]
+        #[openapi_schema(description = "Override \"desc\" \\ \n\r\t\u{0001}", extra = 1)]
+        struct CreateUser<'a> {
+            #[doc = "Full user name"]
+            #[serde(default)]
+            user_name: String,
+            #[openapi_schema(
+                format = "email",
+            #[serde(default = "default_email")]
+            email_addr: &'a str,
+            age: Option<u32>,
+            score: f64,
+            ratio: f32,
+            signed_small: i32,
+            signed_big: i64,
+            unsigned_big: u64,
+            active: bool,
+            tags: Vec<String>,
+            slice_ref: &'a [u8],
+            fixed_arr: [u8; 4],
+            cow_str: Cow<'a, str>,
+            meta: HashMap<String, i32>,
+            raw_json: ::serde_json::Value,
+            empty_unit: (),
+            pair_tuple: (String, bool),
+            boxed: Box<String>,
+            bare_opt: Option,
+            bare_vec: Vec,
+            bare_map: HashMap,
+            bare_box: Box,
+            fn_ptr: fn() -> u32,
+            nested: CustomChild,
+            #[serde(rename = "custom_key")]
+            #[openapi_schema(nullable)]
+            opt_note: Option<String>,
+            #[serde(skip)]
+            hidden_serde: String,
+            #[serde(skip_serializing)]
+            hidden_ser: String,
+            #[serde(skip_deserializing)]
+            hidden_de: String,
+            #[openapi_schema(skip)]
+            hidden_oa: String,
+        }
+    );
+    let named_out: String = openapi_schema_derive_macro(named_struct).to_string();
+    assert!(named_out.contains("OPENAPI_SCHEMA_NAME"));
+    assert!(named_out.contains("OPENAPI_SCHEMA_JSON"));
+    assert!(named_out.contains("userName"));
+    assert!(named_out.contains("custom_key"));
+    assert!(named_out.contains("anyOf"));
+    assert!(named_out.contains("\\\\u0001"));
+    assert!(!named_out.contains("hidden_serde"));
+    assert!(!named_out.contains("hidden_ser"));
+    assert!(!named_out.contains("hidden_de"));
+    assert!(!named_out.contains("hidden_oa"));
+    let empty_named: String = openapi_schema_derive_macro(quote!(
+        struct EmptyNamed {}
+    ))
+    .to_string();
+    assert!(!empty_named.contains("properties"));
+    assert!(!empty_named.contains("required"));
+    let all_optional: String = openapi_schema_derive_macro(quote!(
+        struct AllOptional {
+            maybe: Option<u32>,
+        }
+    ))
+    .to_string();
+    assert!(all_optional.contains("properties"));
+    assert!(!all_optional.contains("required"));
+    let newtype_out: String = openapi_schema_derive_macro(quote!(
+        #[doc = "User identifier"]
+        struct UserId(u64);
+    ))
+    .to_string();
+    assert!(newtype_out.contains("integer"));
+    assert!(newtype_out.contains("minimum"));
+    let tuple_out: String = openapi_schema_derive_macro(quote!(
+        struct Coords(f64, f64);
+    ))
+    .to_string();
+    assert!(tuple_out.contains("prefixItems"));
+    let unit_struct_out: String = openapi_schema_derive_macro(quote!(
+        struct EmptyPayload;
+    ))
+    .to_string();
+    assert!(unit_struct_out.contains("object"));
+    let unit_enum_out: String = openapi_schema_derive_macro(quote!(
+        #[serde(rename_all = "snake_case")]
+        enum UserRole {
+            SuperAdmin,
+            #[serde(rename = "member_user")]
+            Member,
+            #[openapi_schema(skip)]
+            InternalOnly,
+        }
+    ))
+    .to_string();
+    assert!(unit_enum_out.contains("super_admin"));
+    assert!(unit_enum_out.contains("member_user"));
+    assert!(!unit_enum_out.contains("InternalOnly"));
+    let data_enum_out: String = openapi_schema_derive_macro(quote!(
+        enum ApiEvent {
+            Ping,
+            Text(String),
+            Pair(u32, bool),
+            Payload { id: u64, label: Option<String> },
+        }
+    ))
+    .to_string();
+    assert!(data_enum_out.contains("oneOf"));
+    assert!(data_enum_out.contains("Ping"));
+    assert!(data_enum_out.contains("Payload"));
+    let union_err: String = openapi_schema_derive_macro(quote!(
+        union BadUnion {
+            a: u32,
+        }
+    ))
+    .to_string();
+    assert!(union_err.contains("compile_error"));
+    let bad_input_err: String = openapi_schema_derive_macro(quote!(not a type)).to_string();
+    assert!(bad_input_err.contains("compile_error"));
+}
 ```
 # Path: hyperlane/macros/tests/stream/mod.rs
 ```rust
@@ -10109,21 +10730,18 @@ fn stream_macros_cover_named_unnamed_and_all_error_paths() {
             .to_string()
             .contains("try_fill_http_request")
     );
-    assert!(
-        try_get_http_request_macro(quote!(req), item.clone())
-            .to_string()
-            .contains("set_request")
-    );
+    let http_named: String = try_get_http_request_macro(quote!(req), item.clone()).to_string();
+    assert!(http_named.contains("try_fill_http_request"));
+    assert!(http_named.contains("let req"));
     assert!(
         try_get_websocket_request_macro(quote!(), item.clone())
             .to_string()
             .contains("while let Ok (_body)")
     );
-    assert!(
-        try_get_websocket_request_macro(quote!(body), item.clone())
-            .to_string()
-            .contains("while let Ok (body)")
-    );
+    let ws_named: String = try_get_websocket_request_macro(quote!(body), item.clone()).to_string();
+    assert!(ws_named.contains("while let Ok (body)"));
+    assert!(ws_named.contains("extend_from_slice"));
+    assert!(!ws_named.contains("body . clone"));
     for func in [try_get_http_request_macro, try_get_websocket_request_macro] {
         assert!(
             func(quote!(a b), item.clone())
@@ -10454,6 +11072,29 @@ fn method_upgrade_version_and_context_macros_cover_all_variants() {
             .contains("compile_error")
     );
 }
+#[test]
+fn host_referer_and_single_method_emit_direct_fast_paths() {
+    let item: TokenStream = sample_handler();
+    let host_lit: String =
+        host_macro(quote!("example.com"), item.clone(), Position::Prologue).to_string();
+    assert!(!host_lit.contains("AsRef"));
+    let referer_lit: String = referer_macro(
+        quote!("https://example.com"),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(referer_lit.contains("is_empty"));
+    assert!(!referer_lit.contains("AsRef"));
+    let reject_ref_lit: String =
+        reject_referer_macro(quote!("https://evil.com"), item.clone(), Position::Prologue)
+            .to_string();
+    assert!(reject_ref_lit.contains("is_empty"));
+    assert!(!reject_ref_lit.contains("AsRef"));
+    let single_method: String = methods_macro(quote!(get), item, Position::Prologue).to_string();
+    assert!(!single_method.contains("__hyperlane_method"));
+    assert!(single_method.contains("is_get"));
+}
 ```
 # Path: hyperlane/macros/tests/common/mod.rs
 ```rust
@@ -10722,6 +11363,22 @@ fn inject_prologue_and_epilogue_handle_errors_and_all_tail_shapes() {
             .to_string()
             .contains("__hyperlane_epilogue_result")
     );
+    let ref_lit: Expr = parse_quote!(&"hello");
+    assert!(is_context_independent_expr(&ref_lit));
+    let dyn_ident: Expr = parse_quote!(dynamic_key);
+    assert!(!is_context_independent_expr(&dyn_ident));
+    assert!(
+        str_ref_expr_tokens(&dyn_ident)
+            .to_string()
+            .contains("AsRef")
+    );
+    let lit_expr: Expr = parse_quote!("static_key");
+    assert!(!str_ref_expr_tokens(&lit_expr).to_string().contains("AsRef"));
+    assert!(
+        INJECTABLE_MACROS
+            .windows(2)
+            .all(|pair: &[InjectableMacro]| pair[0].name < pair[1].name)
+    );
 }
 ```
 # Path: hyperlane/macros/tests/request/mod.rs
@@ -10921,6 +11578,59 @@ fn pair_request_macros_cover_route_query_header_and_cookie_paths() {
         }
     }
 }
+#[test]
+fn request_extractors_emit_empty_fast_paths_and_single_leak_multi_bindings() {
+    let item: TokenStream = sample_handler();
+    let attr_out: String = try_get_attribute_macro(
+        quote!("user_id" => u: String, "role" => r: String),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(attr_out.contains("is_empty"));
+    assert_eq!(attr_out.matches("get_attributes").count(), 1);
+    let header_out: String = try_get_request_header_macro(
+        quote!("X-A" => a, "X-B" => b),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(header_out.contains("is_empty"));
+    assert_eq!(header_out.matches("get_headers").count(), 1);
+    let query_out: String = try_get_request_query_macro(
+        quote!("page" => p, "limit" => l),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(query_out.contains("is_empty"));
+    assert_eq!(query_out.matches("get_querys").count(), 1);
+    let route_param_out: String = try_get_route_param_macro(
+        quote!("id" => id, "sub" => sub),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(route_param_out.contains("is_empty"));
+    assert_eq!(route_param_out.matches("get_route_params").count(), 1);
+    let single_cookie_out: String =
+        try_get_request_cookie_macro(quote!("sid" => sid), item.clone(), Position::Prologue)
+            .to_string();
+    assert!(single_cookie_out.contains("find_value"));
+    assert!(!single_cookie_out.contains("try_get_cookie"));
+    for func in [
+        request_body_macro,
+        attributes_macro,
+        route_params_macro,
+        request_querys_macro,
+        request_headers_macro,
+        request_version_macro,
+        request_path_macro,
+    ] {
+        let multi_out: String = func(quote!(a, b), item.clone(), Position::Prologue).to_string();
+        assert_eq!(multi_out.matches("leak ()").count(), 1);
+    }
+}
 ```
 # Path: hyperlane/macros/src/lib.rs
 ```rust
@@ -10937,6 +11647,7 @@ mod import;
 mod inject;
 mod method;
 mod openapi;
+mod openapi_schema;
 mod referer;
 mod reject;
 mod request;
@@ -10953,9 +11664,9 @@ mod version;
 mod tests;
 use {
     closed::*, common::*, context::*, filter::*, flush::*, from_stream::*, hook::*, host::*,
-    hyperlane::*, import::*, inject::*, method::*, openapi::*, referer::*, reject::*, request::*,
-    request_middleware::*, response::*, response_middleware::*, route::*, send::*, stream::*,
-    upgrade::*, version::*,
+    hyperlane::*, import::*, inject::*, method::*, openapi::*, openapi_schema::*, referer::*,
+    reject::*, request::*, request_middleware::*, response::*, response_middleware::*, route::*,
+    send::*, stream::*, upgrade::*, version::*,
 };
 use {
     proc_macro::TokenStream,
@@ -11285,6 +11996,10 @@ pub fn import(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn openapi(attr: TokenStream, item: TokenStream) -> TokenStream {
     openapi_macro(attr.into(), item.into()).into()
+}
+#[proc_macro_derive(OpenApiSchema, attributes(openapi_schema))]
+pub fn openapi_schema(input: TokenStream) -> TokenStream {
+    openapi_schema_derive_macro(input.into()).into()
 }
 ```
 # Path: hyperlane/macros/src/send/impl.rs
@@ -11723,12 +12438,18 @@ pub(crate) fn response_status_code_macro(
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
     };
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().set_status_code(#value as usize);
-        }
-    })
+    let independent: bool = is_context_independent_expr(&value);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            quote! {
+                #receiver.set_status_code(#value as usize);
+            }
+        },
+    )
 }
 pub(crate) fn response_reason_phrase_macro(
     attr: proc_macro2::TokenStream,
@@ -11739,12 +12460,18 @@ pub(crate) fn response_reason_phrase_macro(
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
     };
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().set_reason_phrase(&#value);
-        }
-    })
+    let independent: bool = is_context_independent_expr(&value);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            quote! {
+                #receiver.set_reason_phrase(&#value);
+            }
+        },
+    )
 }
 pub(crate) fn response_header_macro(
     attr: proc_macro2::TokenStream,
@@ -11758,21 +12485,28 @@ pub(crate) fn response_header_macro(
     let key: Expr = header_data.key;
     let value: Expr = header_data.value;
     let operation: HeaderOperation = header_data.operation;
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        match operation {
-            HeaderOperation::Add => {
-                quote! {
-                    #new_context.get_mut_response().add_header(&#key, &#value);
+    let independent: bool =
+        is_context_independent_expr(&key) && is_context_independent_expr(&value);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            match operation {
+                HeaderOperation::Add => {
+                    quote! {
+                        #receiver.add_header(&#key, &#value);
+                    }
+                }
+                HeaderOperation::Set => {
+                    quote! {
+                        #receiver.set_header(&#key, &#value);
+                    }
                 }
             }
-            HeaderOperation::Set => {
-                quote! {
-                    #new_context.get_mut_response().set_header(&#key, &#value);
-                }
-            }
-        }
-    })
+        },
+    )
 }
 pub(crate) fn response_body_macro(
     attr: proc_macro2::TokenStream,
@@ -11784,23 +12518,34 @@ pub(crate) fn response_body_macro(
         Err(err) => return err.to_compile_error(),
     };
     let body: Expr = body_data.body;
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().set_body(&#body);
-        }
-    })
+    let independent: bool = is_context_independent_expr(&body);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            quote! {
+                #receiver.set_body(&#body);
+            }
+        },
+    )
 }
 pub(crate) fn clear_response_headers_macro(
     item: proc_macro2::TokenStream,
     position: Position,
 ) -> proc_macro2::TokenStream {
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().clear_headers();
-        }
-    })
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, true);
+            quote! {
+                #receiver.clear_headers();
+            }
+        },
+    )
 }
 pub(crate) fn response_version_macro(
     attr: proc_macro2::TokenStream,
@@ -11811,12 +12556,18 @@ pub(crate) fn response_version_macro(
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
     };
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().set_version(#value);
-        }
-    })
+    let independent: bool = is_context_independent_expr(&value);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            quote! {
+                #receiver.set_version(#value);
+            }
+        },
+    )
 }
 ```
 # Path: hyperlane/macros/src/filter/mod.rs
@@ -11905,6 +12656,19 @@ pub(crate) fn context_macro(input: proc_macro2::TokenStream) -> proc_macro2::Tok
     }
 }
 ```
+# Path: hyperlane/macros/src/inject/enum.rs
+```rust
+use super::*;
+pub(crate) enum ResponseOp {
+    StatusCode(Expr),
+    ReasonPhrase(Expr),
+    Version(Expr),
+    ClearHeaders,
+    HeaderSet(Expr, Expr),
+    HeaderAdd(Expr, Expr),
+    Body(Expr),
+}
+```
 # Path: hyperlane/macros/src/inject/const.rs
 ```rust
 pub(crate) const MACRO_PATH_SHOULD_HAVE_IDENTIFIER: &str = "Macro path should have an identifier";
@@ -11913,8 +12677,9 @@ pub(crate) const UNSUPPORTED_MACRO_FORMAT: &str = "Unsupported macro format in i
 # Path: hyperlane/macros/src/inject/mod.rs
 ```rust
 mod r#const;
+mod r#enum;
 mod r#fn;
-pub(crate) use {r#const::*, r#fn::*};
+pub(crate) use {r#const::*, r#enum::*, r#fn::*};
 use super::*;
 ```
 # Path: hyperlane/macros/src/inject/fn.rs
@@ -11944,61 +12709,183 @@ fn apply_macro(
             return Error::new_spanned(macro_meta, UNSUPPORTED_MACRO_FORMAT).to_compile_error();
         }
     };
-    for injectable_macro in INJECTABLE_MACROS {
-        if injectable_macro.name == macro_name {
-            return match injectable_macro.handler {
-                Handler::WithAttr(handler) => handler(macro_attr, item_stream),
-                Handler::NoAttrPosition(handler) => {
-                    if !macro_attr.is_empty() {
-                        return Error::new_spanned(
-                            macro_meta,
-                            format!("Macro {macro_name} does not take attributes"),
-                        )
-                        .to_compile_error();
-                    }
-                    handler(item_stream, position)
+    if let Ok(index) = INJECTABLE_MACROS
+        .binary_search_by_key(&macro_name.as_str(), |entry: &InjectableMacro| entry.name)
+    {
+        return match INJECTABLE_MACROS[index].handler {
+            Handler::WithAttr(handler) => handler(macro_attr, item_stream),
+            Handler::NoAttrPosition(handler) => {
+                if !macro_attr.is_empty() {
+                    return Error::new_spanned(
+                        macro_meta,
+                        format!("Macro {macro_name} does not take attributes"),
+                    )
+                    .to_compile_error();
                 }
-                Handler::WithAttrPosition(handler) => handler(macro_attr, item_stream, position),
-            };
-        }
+                handler(item_stream, position)
+            }
+            Handler::WithAttrPosition(handler) => handler(macro_attr, item_stream, position),
+        };
     }
     Error::new_spanned(macro_meta, format!("Unsupported macro: {macro_name}")).to_compile_error()
 }
-fn try_parse_set_response_header(meta: &Meta) -> Option<(Expr, Expr)> {
+fn is_response_op_independent(op: &ResponseOp) -> bool {
+    match op {
+        ResponseOp::StatusCode(expr)
+        | ResponseOp::ReasonPhrase(expr)
+        | ResponseOp::Version(expr)
+        | ResponseOp::Body(expr) => is_context_independent_expr(expr),
+        ResponseOp::ClearHeaders => true,
+        ResponseOp::HeaderSet(key, value) | ResponseOp::HeaderAdd(key, value) => {
+            is_context_independent_expr(key) && is_context_independent_expr(value)
+        }
+    }
+}
+fn try_parse_response_op(meta: &Meta) -> Option<ResponseOp> {
+    match meta {
+        Meta::Path(path) => {
+            let ident: &Ident = path.get_ident()?;
+            if ident == INJECTABLE_MACRO_NAME_CLEAR_RESPONSE_HEADERS {
+                Some(ResponseOp::ClearHeaders)
+            } else {
+                None
+            }
+        }
+        Meta::List(meta_list) => {
+            let ident: &Ident = meta_list.path.get_ident()?;
+            let name: String = ident.to_string();
+            match name.as_str() {
+                INJECTABLE_MACRO_NAME_RESPONSE_STATUS_CODE => {
+                    parse2::<Expr>(meta_list.tokens.clone())
+                        .ok()
+                        .map(ResponseOp::StatusCode)
+                }
+                INJECTABLE_MACRO_NAME_RESPONSE_REASON_PHRASE => {
+                    parse2::<Expr>(meta_list.tokens.clone())
+                        .ok()
+                        .map(ResponseOp::ReasonPhrase)
+                }
+                INJECTABLE_MACRO_NAME_RESPONSE_VERSION => parse2::<Expr>(meta_list.tokens.clone())
+                    .ok()
+                    .map(ResponseOp::Version),
+                INJECTABLE_MACRO_NAME_RESPONSE_BODY => {
+                    parse2::<ResponseBodyData>(meta_list.tokens.clone())
+                        .ok()
+                        .map(|data: ResponseBodyData| ResponseOp::Body(data.body))
+                }
+                INJECTABLE_MACRO_NAME_RESPONSE_HEADER => {
+                    let header_data: ResponseHeaderData = parse2(meta_list.tokens.clone()).ok()?;
+                    match header_data.operation {
+                        HeaderOperation::Set => {
+                            Some(ResponseOp::HeaderSet(header_data.key, header_data.value))
+                        }
+                        HeaderOperation::Add => {
+                            Some(ResponseOp::HeaderAdd(header_data.key, header_data.value))
+                        }
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+fn try_parse_cookie_op(meta: &Meta) -> Option<(bool, Vec<(Expr, Ident)>)> {
     let Meta::List(meta_list) = meta else {
         return None;
     };
     let ident: &Ident = meta_list.path.get_ident()?;
-    if ident != INJECTABLE_MACRO_NAME_RESPONSE_HEADER {
+    let unwrap_missing: bool = if ident == INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_COOKIE {
+        false
+    } else if ident == INJECTABLE_MACRO_NAME_REQUEST_COOKIE {
+        true
+    } else {
         return None;
-    }
-    let header_data: ResponseHeaderData = parse2(meta_list.tokens.clone()).ok()?;
-    if !matches!(header_data.operation, HeaderOperation::Set) {
-        return None;
-    }
-    Some((header_data.key, header_data.value))
+    };
+    let data: MultiCookieData = parse2(meta_list.tokens.clone()).ok()?;
+    Some((unwrap_missing, data.params))
 }
-fn apply_response_header_batch(
-    pairs: &[(Expr, Expr)],
+fn apply_response_op_chain(
+    ops: &[ResponseOp],
+    item_stream: proc_macro2::TokenStream,
+    position: Position,
+) -> proc_macro2::TokenStream {
+    let all_independent: bool = ops.iter().all(is_response_op_independent);
+    inject_with_ctx_mut(
+        position,
+        item_stream,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, all_independent);
+            let mut chain_calls: Vec<proc_macro2::TokenStream> = Vec::with_capacity(ops.len());
+            let mut i: usize = 0;
+            while i < ops.len() {
+                if let ResponseOp::HeaderSet(first_k, first_v) = &ops[i] {
+                    let mut pairs: Vec<(&Expr, &Expr)> = vec![(first_k, first_v)];
+                    let mut end: usize = i + 1;
+                    while end < ops.len() {
+                        if let ResponseOp::HeaderSet(next_k, next_v) = &ops[end] {
+                            pairs.push((next_k, next_v));
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if pairs.len() >= 2 {
+                        let pair_tokens: Vec<proc_macro2::TokenStream> = pairs
+                            .iter()
+                            .map(|(k, v): &(&Expr, &Expr)| {
+                                let k_ref: proc_macro2::TokenStream = str_ref_expr_tokens(k);
+                                let v_ref: proc_macro2::TokenStream = str_ref_expr_tokens(v);
+                                quote! { (#k_ref, #v_ref) }
+                            })
+                            .collect();
+                        chain_calls.push(quote! {
+                            .set_headers_batch(&[#(#pair_tokens),*])
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+                match &ops[i] {
+                    ResponseOp::StatusCode(expr) => {
+                        chain_calls.push(quote! { .set_status_code(#expr as usize) });
+                    }
+                    ResponseOp::ReasonPhrase(expr) => {
+                        chain_calls.push(quote! { .set_reason_phrase(&#expr) });
+                    }
+                    ResponseOp::Version(expr) => {
+                        chain_calls.push(quote! { .set_version(#expr) });
+                    }
+                    ResponseOp::ClearHeaders => {
+                        chain_calls.push(quote! { .clear_headers() });
+                    }
+                    ResponseOp::HeaderSet(key, value) => {
+                        chain_calls.push(quote! { .set_header(&#key, &#value) });
+                    }
+                    ResponseOp::HeaderAdd(key, value) => {
+                        chain_calls.push(quote! { .add_header(&#key, &#value) });
+                    }
+                    ResponseOp::Body(expr) => {
+                        chain_calls.push(quote! { .set_body(&#expr) });
+                    }
+                }
+                i += 1;
+            }
+            quote! {
+                #receiver #(#chain_calls)*;
+            }
+        },
+    )
+}
+fn apply_cookie_batch(
+    params: &[(Expr, Ident)],
+    unwrap_missing: bool,
     item_stream: proc_macro2::TokenStream,
     position: Position,
 ) -> proc_macro2::TokenStream {
     inject(position, item_stream, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        let pair_tokens: Vec<proc_macro2::TokenStream> = pairs
-            .iter()
-            .map(|(key, value): &(Expr, Expr)| {
-                quote! {
-                    (
-                        ::core::convert::AsRef::<str>::as_ref(&#key),
-                        ::core::convert::AsRef::<str>::as_ref(&#value),
-                    )
-                }
-            })
-            .collect();
-        quote! {
-            #new_context.get_mut_response().set_headers_batch(&[#(#pair_tokens),*]);
-        }
+        emit_cookie_extraction(context, params, unwrap_missing)
     })
 }
 pub(crate) fn prologue_macros_macro(
@@ -12014,21 +12901,43 @@ pub(crate) fn prologue_macros_macro(
     let mut current_stream: proc_macro2::TokenStream = item;
     let mut idx: usize = meta_list.len();
     while idx > 0 {
-        if let Some(pair) = try_parse_set_response_header(meta_list[idx - 1]) {
-            let mut batch: Vec<(Expr, Expr)> = vec![pair];
+        if let Some(op) = try_parse_response_op(meta_list[idx - 1]) {
+            let mut ops: Vec<ResponseOp> = vec![op];
             let mut run_start: usize = idx - 1;
             while run_start > 0 {
-                if let Some(prev_pair) = try_parse_set_response_header(meta_list[run_start - 1]) {
-                    batch.push(prev_pair);
+                if let Some(prev_op) = try_parse_response_op(meta_list[run_start - 1]) {
+                    ops.push(prev_op);
                     run_start -= 1;
                 } else {
                     break;
                 }
             }
-            if batch.len() >= 2 {
-                batch.reverse();
+            if ops.len() >= 2 {
+                ops.reverse();
+                current_stream = apply_response_op_chain(&ops, current_stream, Position::Prologue);
+                idx = run_start;
+                continue;
+            }
+        }
+        if let Some((unwrap_missing, mut params)) = try_parse_cookie_op(meta_list[idx - 1]) {
+            let mut groups: Vec<Vec<(Expr, Ident)>> = vec![params];
+            let mut run_start: usize = idx - 1;
+            while run_start > 0 {
+                if let Some((prev_unwrap, prev_params)) =
+                    try_parse_cookie_op(meta_list[run_start - 1])
+                    && prev_unwrap == unwrap_missing
+                {
+                    groups.push(prev_params);
+                    run_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if groups.len() >= 2 {
+                groups.reverse();
+                params = groups.into_iter().flatten().collect();
                 current_stream =
-                    apply_response_header_batch(&batch, current_stream, Position::Prologue);
+                    apply_cookie_batch(&params, unwrap_missing, current_stream, Position::Prologue);
                 idx = run_start;
                 continue;
             }
@@ -12051,20 +12960,38 @@ pub(crate) fn epilogue_macros_macro(
     let mut current_stream: proc_macro2::TokenStream = item;
     let mut idx: usize = 0;
     while idx < meta_list.len() {
-        if let Some(pair) = try_parse_set_response_header(meta_list[idx]) {
-            let mut batch: Vec<(Expr, Expr)> = vec![pair];
+        if let Some(op) = try_parse_response_op(meta_list[idx]) {
+            let mut ops: Vec<ResponseOp> = vec![op];
             let mut run_end: usize = idx + 1;
             while run_end < meta_list.len() {
-                if let Some(next_pair) = try_parse_set_response_header(meta_list[run_end]) {
-                    batch.push(next_pair);
+                if let Some(next_op) = try_parse_response_op(meta_list[run_end]) {
+                    ops.push(next_op);
                     run_end += 1;
                 } else {
                     break;
                 }
             }
-            if batch.len() >= 2 {
+            if ops.len() >= 2 {
+                current_stream = apply_response_op_chain(&ops, current_stream, Position::Epilogue);
+                idx = run_end;
+                continue;
+            }
+        }
+        if let Some((unwrap_missing, mut params)) = try_parse_cookie_op(meta_list[idx]) {
+            let mut run_end: usize = idx + 1;
+            while run_end < meta_list.len() {
+                if let Some((next_unwrap, next_params)) = try_parse_cookie_op(meta_list[run_end])
+                    && next_unwrap == unwrap_missing
+                {
+                    params.extend(next_params);
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if run_end > idx + 1 {
                 current_stream =
-                    apply_response_header_batch(&batch, current_stream, Position::Epilogue);
+                    apply_cookie_batch(&params, unwrap_missing, current_stream, Position::Epilogue);
                 idx = run_end;
                 continue;
             }
@@ -12133,6 +13060,7 @@ impl Parse for OpenApiResponseSpec {
         let mut status: Option<u16> = None;
         let mut description: Option<String> = None;
         let mut content_type: Option<String> = None;
+        let mut schema: Option<OpenApiSchemaSource> = None;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             let key_str: String = key.to_string();
@@ -12149,6 +13077,14 @@ impl Parse for OpenApiResponseSpec {
                 OA_KEY_CONTENT_TYPE => {
                     let lit: LitStr = input.parse()?;
                     content_type = Some(lit.value());
+                }
+                OA_KEY_SCHEMA => {
+                    let ty: Type = input.parse()?;
+                    schema = Some(OpenApiSchemaSource::Type(Box::new(ty)));
+                }
+                OA_KEY_SCHEMA_JSON => {
+                    let lit: LitStr = input.parse()?;
+                    schema = Some(OpenApiSchemaSource::Json(lit.value()));
                 }
                 _ => {
                     return Err(Error::new(
@@ -12169,10 +13105,14 @@ impl Parse for OpenApiResponseSpec {
         })?;
         let desc: String =
             description.unwrap_or_else(|| default_status_description(code).to_owned());
+        if content_type.is_none() && schema.is_some() {
+            content_type = Some(OA_CONTENT_JSON.to_owned());
+        }
         Ok(Self {
             status: code,
             description: desc,
             content_type,
+            schema,
         })
     }
 }
@@ -12232,15 +13172,25 @@ impl Parse for OpenApiAttrArgs {
                     if input.peek(Token![=]) {
                         let _: Token![=] = input.parse()?;
                         let lit: LitBool = input.parse()?;
-                        out.deprecated = lit.value();
+                        out.deprecated = Some(lit.value());
                     } else {
-                        out.deprecated = true;
+                        out.deprecated = Some(true);
                     }
                 }
                 OA_KEY_REQUEST_BODY => {
                     let _: Token![=] = input.parse()?;
                     let lit: LitStr = input.parse()?;
                     out.request_body = Some(lit.value());
+                }
+                OA_KEY_REQUEST_SCHEMA => {
+                    let _: Token![=] = input.parse()?;
+                    let ty: Type = input.parse()?;
+                    out.request_schema = Some(OpenApiSchemaSource::Type(Box::new(ty)));
+                }
+                OA_KEY_REQUEST_SCHEMA_JSON => {
+                    let _: Token![=] = input.parse()?;
+                    let lit: LitStr = input.parse()?;
+                    out.request_schema = Some(OpenApiSchemaSource::Json(lit.value()));
                 }
                 OA_KEY_PARAM => {
                     let content: ParseBuffer<'_>;
@@ -12267,6 +13217,15 @@ impl Parse for OpenApiAttrArgs {
     }
 }
 ```
+# Path: hyperlane/macros/src/openapi/enum.rs
+```rust
+use super::*;
+#[derive(Clone)]
+pub(crate) enum OpenApiSchemaSource {
+    Type(Box<Type>),
+    Json(String),
+}
+```
 # Path: hyperlane/macros/src/openapi/const.rs
 ```rust
 pub(crate) const OA_KEY_PATH: &str = "path";
@@ -12281,15 +13240,31 @@ pub(crate) const OA_KEY_DEPRECATED: &str = "deprecated";
 pub(crate) const OA_KEY_PARAM: &str = "param";
 pub(crate) const OA_KEY_RESPONSE: &str = "response";
 pub(crate) const OA_KEY_REQUEST_BODY: &str = "request_body";
+pub(crate) const OA_KEY_REQUEST_SCHEMA: &str = "request_schema";
+pub(crate) const OA_KEY_REQUEST_SCHEMA_JSON: &str = "request_schema_json";
 pub(crate) const OA_KEY_NAME: &str = "name";
 pub(crate) const OA_KEY_LOCATION: &str = "location";
 pub(crate) const OA_KEY_REQUIRED: &str = "required";
 pub(crate) const OA_KEY_STATUS: &str = "status";
 pub(crate) const OA_KEY_CONTENT_TYPE: &str = "content_type";
+pub(crate) const OA_KEY_SCHEMA: &str = "schema";
+pub(crate) const OA_KEY_SCHEMA_JSON: &str = "schema_json";
 pub(crate) const OA_LOC_QUERY: &str = "query";
 pub(crate) const OA_LOC_HEADER: &str = "header";
 pub(crate) const OA_LOC_COOKIE: &str = "cookie";
 pub(crate) const OA_CONTENT_JSON: &str = "application/json";
+pub(crate) const OA_CONTENT_OCTET_STREAM: &str = "application/octet-stream";
+pub(crate) const OA_CONTENT_TEXT_PLAIN: &str = "text/plain";
+pub(crate) const OA_CONTENT_TEXT_HTML: &str = "text/html";
+pub(crate) const OA_CONTENT_XML: &str = "application/xml";
+pub(crate) const OA_CONTENT_EVENT_STREAM: &str = "text/event-stream";
+pub(crate) const OA_HEADER_CONTENT_TYPE: &str = "content-type";
+pub(crate) const OA_CONST_CONTENT_TYPE: &str = "CONTENT_TYPE";
+pub(crate) const OA_CONST_APPLICATION_JSON: &str = "APPLICATION_JSON";
+pub(crate) const OA_CONST_TEXT_PLAIN: &str = "TEXT_PLAIN";
+pub(crate) const OA_CONST_TEXT_HTML: &str = "TEXT_HTML";
+pub(crate) const OA_CONST_APPLICATION_XML: &str = "APPLICATION_XML";
+pub(crate) const OA_CONST_TEXT_EVENT_STREAM: &str = "TEXT_EVENT_STREAM";
 pub(crate) const OA_HANDLE_FN_NAME: &str = "handle";
 pub(crate) const OA_ATTR_DOC: &str = "doc";
 pub(crate) const OA_MACRO_PROLOGUE: &str = "prologue_macros";
@@ -12301,6 +13276,8 @@ pub(crate) const OA_MACRO_IS_DELETE: &str = "is_delete_method";
 pub(crate) const OA_MACRO_IS_PATCH: &str = "is_patch_method";
 pub(crate) const OA_MACRO_IS_HEAD: &str = "is_head_method";
 pub(crate) const OA_MACRO_IS_OPTIONS: &str = "is_options_method";
+pub(crate) const OA_MACRO_IS_CONNECT: &str = "is_connect_method";
+pub(crate) const OA_MACRO_IS_TRACE: &str = "is_trace_method";
 pub(crate) const OA_MACRO_ROUTE_PARAM: &str = "route_param";
 pub(crate) const OA_MACRO_TRY_ROUTE_PARAM: &str = "try_get_route_param";
 pub(crate) const OA_MACRO_REQ_QUERY: &str = "request_query";
@@ -12309,15 +13286,19 @@ pub(crate) const OA_MACRO_REQ_HEADER: &str = "request_header";
 pub(crate) const OA_MACRO_TRY_REQ_HEADER: &str = "try_get_request_header";
 pub(crate) const OA_MACRO_REQ_COOKIE: &str = "request_cookie";
 pub(crate) const OA_MACRO_TRY_REQ_COOKIE: &str = "try_get_request_cookie";
+pub(crate) const OA_MACRO_REQ_BODY: &str = "request_body";
 pub(crate) const OA_MACRO_REQ_BODY_JSON: &str = "request_body_json";
 pub(crate) const OA_MACRO_TRY_REQ_BODY_JSON: &str = "try_get_request_body_json";
 pub(crate) const OA_MACRO_REQ_BODY_JSON_RES: &str = "request_body_json_result";
 pub(crate) const OA_MACRO_RESP_STATUS: &str = "response_status_code";
+pub(crate) const OA_MACRO_RESP_HEADER: &str = "response_header";
 pub(crate) const OA_HTTP_POST: &str = "post";
 pub(crate) const OA_HTTP_DELETE: &str = "delete";
 pub(crate) const OA_HTTP_PATCH: &str = "patch";
 pub(crate) const OA_HTTP_HEAD: &str = "head";
 pub(crate) const OA_HTTP_OPTIONS: &str = "options";
+pub(crate) const OA_HTTP_CONNECT: &str = "connect";
+pub(crate) const OA_HTTP_TRACE: &str = "trace";
 pub(crate) const OA_DESC_CREATED: &str = "Created";
 pub(crate) const OA_DESC_ACCEPTED: &str = "Accepted";
 pub(crate) const OA_DESC_NO_CONTENT: &str = "No Content";
@@ -12330,10 +13311,11 @@ pub(crate) const OA_DESC_RESPONSE: &str = "Response";
 # Path: hyperlane/macros/src/openapi/mod.rs
 ```rust
 mod r#const;
+mod r#enum;
 mod r#fn;
 mod r#impl;
 mod r#struct;
-pub(crate) use {r#const::*, r#fn::*, r#struct::*};
+pub(crate) use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
 use super::*;
 ```
 # Path: hyperlane/macros/src/openapi/struct.rs
@@ -12346,13 +13328,14 @@ pub(crate) struct OpenApiParamSpec {
     pub(crate) required: bool,
     pub(crate) description: Option<String>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct OpenApiResponseSpec {
     pub(crate) status: u16,
     pub(crate) description: String,
     pub(crate) content_type: Option<String>,
+    pub(crate) schema: Option<OpenApiSchemaSource>,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OpenApiAttrArgs {
     pub(crate) path: Option<Expr>,
     pub(crate) methods: Vec<String>,
@@ -12360,10 +13343,11 @@ pub(crate) struct OpenApiAttrArgs {
     pub(crate) description: Option<String>,
     pub(crate) operation_id: Option<String>,
     pub(crate) tags: Vec<String>,
-    pub(crate) deprecated: bool,
+    pub(crate) deprecated: Option<bool>,
     pub(crate) params: Vec<OpenApiParamSpec>,
     pub(crate) responses: Vec<OpenApiResponseSpec>,
     pub(crate) request_body: Option<String>,
+    pub(crate) request_schema: Option<OpenApiSchemaSource>,
 }
 pub(crate) struct ResolvedOpenApiMeta {
     pub(crate) path_expr: proc_macro2::TokenStream,
@@ -12375,6 +13359,7 @@ pub(crate) struct ResolvedOpenApiMeta {
     pub(crate) params: Vec<OpenApiParamSpec>,
     pub(crate) responses: Vec<OpenApiResponseSpec>,
     pub(crate) request_body: Option<String>,
+    pub(crate) request_body_schema: Option<OpenApiSchemaSource>,
     pub(crate) deprecated: bool,
 }
 ```
@@ -12444,6 +13429,61 @@ fn merge_param(params: &mut Vec<OpenApiParamSpec>, candidate: OpenApiParamSpec) 
     }
     params.push(candidate);
 }
+fn has_deprecated_attr(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr: &Attribute| attr.path().is_ident(OA_KEY_DEPRECATED))
+}
+fn resolve_content_type_expr(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(lit_str),
+            ..
+        }) => Some(lit_str.value()),
+        Expr::Path(expr_path) => {
+            let ident: String = expr_path
+                .path
+                .segments
+                .last()
+                .map(|seg: &PathSegment| seg.ident.to_string())
+                .unwrap_or_default();
+            match ident.as_str() {
+                OA_CONST_APPLICATION_JSON => Some(OA_CONTENT_JSON.to_owned()),
+                OA_CONST_TEXT_PLAIN => Some(OA_CONTENT_TEXT_PLAIN.to_owned()),
+                OA_CONST_TEXT_HTML => Some(OA_CONTENT_TEXT_HTML.to_owned()),
+                OA_CONST_APPLICATION_XML => Some(OA_CONTENT_XML.to_owned()),
+                OA_CONST_TEXT_EVENT_STREAM => Some(OA_CONTENT_EVENT_STREAM.to_owned()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+fn is_content_type_key_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(lit_str),
+            ..
+        }) => lit_str.value().eq_ignore_ascii_case(OA_HEADER_CONTENT_TYPE),
+        Expr::Path(expr_path) => expr_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg: &PathSegment| seg.ident == OA_CONST_CONTENT_TYPE),
+        _ => false,
+    }
+}
+fn schema_source_tokens(source: Option<&OpenApiSchemaSource>) -> proc_macro2::TokenStream {
+    match source {
+        Some(OpenApiSchemaSource::Type(ty)) => {
+            quote! { ::core::option::Option::Some(<#ty>::OPENAPI_SCHEMA_JSON) }
+        }
+        Some(OpenApiSchemaSource::Json(json)) => {
+            quote! { ::core::option::Option::Some(#json) }
+        }
+        None => quote! { ::core::option::Option::None },
+    }
+}
 fn merge_response(responses: &mut Vec<OpenApiResponseSpec>, candidate: OpenApiResponseSpec) {
     if let Some(existing) = responses
         .iter_mut()
@@ -12452,6 +13492,9 @@ fn merge_response(responses: &mut Vec<OpenApiResponseSpec>, candidate: OpenApiRe
         existing.description = candidate.description;
         if candidate.content_type.is_some() {
             existing.content_type = candidate.content_type;
+        }
+        if candidate.schema.is_some() {
+            existing.schema = candidate.schema;
         }
         return;
     }
@@ -12496,6 +13539,7 @@ fn inspect_single_macro(
     params: &mut Vec<OpenApiParamSpec>,
     responses: &mut Vec<OpenApiResponseSpec>,
     request_body: &mut Option<String>,
+    response_content_type: &mut Option<String>,
 ) {
     match name {
         OA_MACRO_IS_GET => push_unique_method(methods, "get"),
@@ -12505,6 +13549,8 @@ fn inspect_single_macro(
         OA_MACRO_IS_PATCH => push_unique_method(methods, OA_HTTP_PATCH),
         OA_MACRO_IS_HEAD => push_unique_method(methods, OA_HTTP_HEAD),
         OA_MACRO_IS_OPTIONS => push_unique_method(methods, OA_HTTP_OPTIONS),
+        OA_MACRO_IS_CONNECT => push_unique_method(methods, OA_HTTP_CONNECT),
+        OA_MACRO_IS_TRACE => push_unique_method(methods, OA_HTTP_TRACE),
         OA_KEY_METHODS => {
             if let Some(toks) = arg_tokens {
                 let _: Result<()> = (|input: ParseStream<'_>| -> Result<()> {
@@ -12632,10 +13678,13 @@ fn inspect_single_macro(
                 }
             }
         }
-        OA_MACRO_REQ_BODY_JSON | OA_MACRO_TRY_REQ_BODY_JSON | OA_MACRO_REQ_BODY_JSON_RES => {
+        OA_MACRO_REQ_BODY => {
             if request_body.is_none() {
-                *request_body = Some(OA_CONTENT_JSON.to_owned());
+                *request_body = Some(OA_CONTENT_OCTET_STREAM.to_owned());
             }
+        }
+        OA_MACRO_REQ_BODY_JSON | OA_MACRO_TRY_REQ_BODY_JSON | OA_MACRO_REQ_BODY_JSON_RES => {
+            *request_body = Some(OA_CONTENT_JSON.to_owned());
         }
         OA_MACRO_RESP_STATUS => {
             if let Some(toks) = arg_tokens
@@ -12648,8 +13697,18 @@ fn inspect_single_macro(
                         status: code,
                         description: default_status_description(code).to_owned(),
                         content_type: None,
+                        schema: None,
                     },
                 );
+            }
+        }
+        OA_MACRO_RESP_HEADER => {
+            if let Some(toks) = arg_tokens
+                && let Ok(header_data) = parse2::<ResponseHeaderData>(toks)
+                && is_content_type_key_expr(&header_data.key)
+                && let Some(ct) = resolve_content_type_expr(&header_data.value)
+            {
+                *response_content_type = Some(ct);
             }
         }
         OA_MACRO_PROLOGUE | OA_MACRO_EPILOGUE => {
@@ -12676,6 +13735,7 @@ fn inspect_single_macro(
                             params,
                             responses,
                             request_body,
+                            response_content_type,
                         );
                         if input.peek(Token![,]) {
                             let _: Token![,] = input.parse()?;
@@ -12695,6 +13755,7 @@ fn inspect_handler_attrs(
     params: &mut Vec<OpenApiParamSpec>,
     responses: &mut Vec<OpenApiResponseSpec>,
     request_body: &mut Option<String>,
+    response_content_type: &mut Option<String>,
 ) {
     for attr in attrs {
         let macro_name: String = attr
@@ -12714,6 +13775,7 @@ fn inspect_handler_attrs(
             params,
             responses,
             request_body,
+            response_content_type,
         );
     }
 }
@@ -12735,6 +13797,8 @@ fn build_inventory_submission(meta: &ResolvedOpenApiMeta) -> proc_macro2::TokenS
         Some(ct) => quote! { ::core::option::Option::Some(#ct) },
         None => quote! { ::core::option::Option::None },
     };
+    let req_schema_tokens: proc_macro2::TokenStream =
+        schema_source_tokens(meta.request_body_schema.as_ref());
     let param_tokens: Vec<proc_macro2::TokenStream> = meta
         .params
         .iter()
@@ -12761,8 +13825,10 @@ fn build_inventory_submission(meta: &ResolvedOpenApiMeta) -> proc_macro2::TokenS
                 Some(ct) => quote! { ::core::option::Option::Some(#ct) },
                 None => quote! { ::core::option::Option::None },
             };
+            let r_schema: proc_macro2::TokenStream = schema_source_tokens(r.schema.as_ref());
             quote! {
                 ::hyperlane::OpenApiResponseMeta::new(#r_status, #r_desc, #r_ct)
+                    .with_schema(#r_schema)
             }
         })
         .collect();
@@ -12775,6 +13841,7 @@ fn build_inventory_submission(meta: &ResolvedOpenApiMeta) -> proc_macro2::TokenS
                 .with_parameters(&[#(#param_tokens),*])
                 .with_responses(&[#(#resp_tokens),*])
                 .with_request_body_content_type(#req_body_tokens)
+                .with_request_body_schema(#req_schema_tokens)
                 .with_deprecated(#deprecated)
         }
     }
@@ -12795,17 +13862,21 @@ pub(crate) fn openapi_macro(
     let mut params: Vec<OpenApiParamSpec> = Vec::new();
     let mut responses: Vec<OpenApiResponseSpec> = Vec::new();
     let mut request_body: Option<String> = None;
+    let mut inferred_resp_ct: Option<String> = None;
+    let mut rust_deprecated: bool;
     let doc_summary: Option<String>;
     let doc_description: Option<String>;
     let mut default_op_id: Option<String> = None;
     let path_expr: proc_macro2::TokenStream = match &parsed_item {
         Item::Impl(item_impl) => {
+            rust_deprecated = has_deprecated_attr(&item_impl.attrs);
             let (mut sum, mut desc): (Option<String>, Option<String>) =
                 extract_docs(&item_impl.attrs);
             for impl_item in &item_impl.items {
                 if let ImplItem::Fn(method_fn) = impl_item
                     && method_fn.sig.ident == OA_HANDLE_FN_NAME
                 {
+                    rust_deprecated = rust_deprecated || has_deprecated_attr(&method_fn.attrs);
                     let (fn_sum, fn_desc): (Option<String>, Option<String>) =
                         extract_docs(&method_fn.attrs);
                     if fn_sum.is_some() {
@@ -12820,6 +13891,7 @@ pub(crate) fn openapi_macro(
                         &mut params,
                         &mut responses,
                         &mut request_body,
+                        &mut inferred_resp_ct,
                     );
                 }
             }
@@ -12839,6 +13911,7 @@ pub(crate) fn openapi_macro(
             }
         }
         Item::Struct(item_struct) => {
+            rust_deprecated = has_deprecated_attr(&item_struct.attrs);
             let (sum, desc): (Option<String>, Option<String>) = extract_docs(&item_struct.attrs);
             doc_summary = sum;
             doc_description = desc;
@@ -12850,6 +13923,7 @@ pub(crate) fn openapi_macro(
             }
         }
         Item::Fn(item_fn) => {
+            rust_deprecated = has_deprecated_attr(&item_fn.attrs);
             let (sum, desc): (Option<String>, Option<String>) = extract_docs(&item_fn.attrs);
             doc_summary = sum;
             doc_description = desc;
@@ -12860,6 +13934,7 @@ pub(crate) fn openapi_macro(
                 &mut params,
                 &mut responses,
                 &mut request_body,
+                &mut inferred_resp_ct,
             );
             match &args.path {
                 Some(expr) => quote! { #expr },
@@ -12902,11 +13977,20 @@ pub(crate) fn openapi_macro(
         responses.push(OpenApiResponseSpec {
             status: 200,
             description: default_status_description(200).to_owned(),
-            content_type: None,
+            content_type: inferred_resp_ct.clone(),
+            schema: None,
         });
+    } else if let Some(ct) = inferred_resp_ct {
+        for resp in &mut responses {
+            if resp.content_type.is_none() {
+                resp.content_type = Some(ct.clone());
+            }
+        }
     }
     if let Some(explicit_ct) = args.request_body {
         request_body = Some(explicit_ct);
+    } else if args.request_schema.is_some() && request_body.is_none() {
+        request_body = Some(OA_CONTENT_JSON.to_owned());
     }
     let final_summary: String = args
         .summary
@@ -12915,6 +13999,7 @@ pub(crate) fn openapi_macro(
         .unwrap_or_default();
     let final_description: Option<String> = args.description.or(doc_description);
     let final_op_id: Option<String> = args.operation_id.or(default_op_id);
+    let final_deprecated: bool = args.deprecated.unwrap_or(rust_deprecated);
     let resolved: ResolvedOpenApiMeta = ResolvedOpenApiMeta {
         path_expr,
         methods,
@@ -12925,7 +14010,8 @@ pub(crate) fn openapi_macro(
         params,
         responses,
         request_body,
-        deprecated: args.deprecated,
+        request_body_schema: args.request_schema,
+        deprecated: final_deprecated,
     };
     let submission: proc_macro2::TokenStream = build_inventory_submission(&resolved);
     quote! {
@@ -12936,7 +14022,7 @@ pub(crate) fn openapi_macro(
 ```
 # Path: hyperlane/macros/src/stream/const.rs
 ```rust
-pub(crate) const TRY_GET_HTTP_REQUEST_METHOD_NAME: &str = "try_get_http_request";
+pub(crate) const TRY_FILL_HTTP_REQUEST_METHOD_NAME: &str = "try_fill_http_request";
 pub(crate) const TRY_GET_WEBSOCKET_REQUEST_METHOD_NAME: &str = "try_get_websocket_request";
 ```
 # Path: hyperlane/macros/src/stream/mod.rs
@@ -12955,12 +14041,12 @@ pub(crate) fn generate_http_stream(
     data: &FromStreamData,
     stmts: &[Stmt],
 ) -> proc_macro2::TokenStream {
-    let method_ident: Ident = Ident::new(TRY_GET_HTTP_REQUEST_METHOD_NAME, Span::call_site());
+    let method_ident: Ident = Ident::new(TRY_FILL_HTTP_REQUEST_METHOD_NAME, Span::call_site());
     match data.variable_name.clone() {
         Some(variable_name) => {
             quote! {
-                while let Ok(#variable_name) = #stream.#method_ident().await {
-                    #context.set_request(#variable_name.clone());
+                while #stream.#method_ident(#context.get_mut_request()).await.is_ok() {
+                    let #variable_name: ::hyperlane::Request = ::core::clone::Clone::clone(#context.get_request());
                     #(#stmts)*
                 }
                 ::hyperlane::Status::Continue
@@ -12968,7 +14054,7 @@ pub(crate) fn generate_http_stream(
         }
         None => {
             quote! {
-                while #stream.try_fill_http_request(#context.get_mut_request()).await.is_ok() {
+                while #stream.#method_ident(#context.get_mut_request()).await.is_ok() {
                     #(#stmts)*
                 }
                 ::hyperlane::Status::Continue
@@ -12987,7 +14073,9 @@ pub(crate) fn generate_websocket_stream(
         Some(variable_name) => {
             quote! {
                 while let Ok(#variable_name) = #stream.#method_ident().await {
-                    #context.get_mut_request().set_body(#variable_name.clone());
+                    let __hyperlane_req_body: &mut ::std::vec::Vec<u8> = #context.get_mut_request().get_mut_body();
+                    __hyperlane_req_body.clear();
+                    __hyperlane_req_body.extend_from_slice(&#variable_name);
                     #(#stmts)*
                 }
                 ::hyperlane::Status::Continue
@@ -13168,122 +14256,6 @@ pub(crate) enum Position {
 use super::*;
 pub(crate) static INJECTABLE_MACROS: &[InjectableMacro] = &[
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_CLOSED,
-        handler: Handler::NoAttrPosition(closed_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_FILTER,
-        handler: Handler::WithAttrPosition(filter_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_FLUSH,
-        handler: Handler::NoAttrPosition(try_flush_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_FLUSH,
-        handler: Handler::NoAttrPosition(flush_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TASK_PANIC,
-        handler: Handler::WithAttr(task_panic_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_ERROR,
-        handler: Handler::WithAttr(request_error_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_PROLOGUE_HOOKS,
-        handler: Handler::WithAttrPosition(prologue_hooks_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_EPILOGUE_HOOKS,
-        handler: Handler::WithAttrPosition(epilogue_hooks_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_HOST,
-        handler: Handler::WithAttrPosition(host_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REJECT_HOST,
-        handler: Handler::WithAttrPosition(reject_host_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_HYPERLANE,
-        handler: Handler::WithAttr(hyperlane_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_METHODS,
-        handler: Handler::WithAttrPosition(methods_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_GET_METHOD,
-        handler: Handler::NoAttrPosition(is_get_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_POST_METHOD,
-        handler: Handler::NoAttrPosition(is_post_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_PUT_METHOD,
-        handler: Handler::NoAttrPosition(is_put_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_DELETE_METHOD,
-        handler: Handler::NoAttrPosition(is_delete_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_PATCH_METHOD,
-        handler: Handler::NoAttrPosition(is_patch_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_HEAD_METHOD,
-        handler: Handler::NoAttrPosition(is_head_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_OPTIONS_METHOD,
-        handler: Handler::NoAttrPosition(is_options_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_CONNECT_METHOD,
-        handler: Handler::NoAttrPosition(is_connect_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_TRACE_METHOD,
-        handler: Handler::NoAttrPosition(is_trace_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_UNKNOWN_METHOD,
-        handler: Handler::NoAttrPosition(is_unknown_method_handler),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REFERER,
-        handler: Handler::WithAttrPosition(referer_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REJECT_REFERER,
-        handler: Handler::WithAttrPosition(reject_referer_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REJECT,
-        handler: Handler::WithAttrPosition(reject_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_BODY,
-        handler: Handler::WithAttrPosition(request_body_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_BODY_JSON_RESULT,
-        handler: Handler::WithAttrPosition(request_body_json_result_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_BODY_JSON,
-        handler: Handler::WithAttrPosition(request_body_json_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_ATTRIBUTE,
-        handler: Handler::WithAttrPosition(try_get_attribute_macro),
-    },
-    InjectableMacro {
         name: INJECTABLE_MACRO_NAME_ATTRIBUTE,
         handler: Handler::WithAttrPosition(attribute_macro),
     },
@@ -13292,144 +14264,52 @@ pub(crate) static INJECTABLE_MACROS: &[InjectableMacro] = &[
         handler: Handler::WithAttrPosition(attributes_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_TASK_PANIC_DATA,
-        handler: Handler::WithAttrPosition(try_get_task_panic_data_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TASK_PANIC_DATA,
-        handler: Handler::WithAttrPosition(task_panic_data_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_ERROR_DATA,
-        handler: Handler::WithAttrPosition(try_get_request_error_data_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_ERROR_DATA,
-        handler: Handler::WithAttrPosition(request_error_data_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_ROUTE_PARAM,
-        handler: Handler::WithAttrPosition(try_get_route_param_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_ROUTE_PARAM,
-        handler: Handler::WithAttrPosition(route_param_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_ROUTE_PARAMS,
-        handler: Handler::WithAttrPosition(route_params_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_QUERY,
-        handler: Handler::WithAttrPosition(try_get_request_query_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_QUERY,
-        handler: Handler::WithAttrPosition(request_query_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_QUERYS,
-        handler: Handler::WithAttrPosition(request_querys_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_HEADER,
-        handler: Handler::WithAttrPosition(try_get_request_header_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_HEADER,
-        handler: Handler::WithAttrPosition(request_header_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_HEADERS,
-        handler: Handler::WithAttrPosition(request_headers_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_COOKIE,
-        handler: Handler::WithAttrPosition(try_get_request_cookie_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_COOKIE,
-        handler: Handler::WithAttrPosition(request_cookie_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_COOKIES,
-        handler: Handler::WithAttrPosition(request_cookies_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_VERSION,
-        handler: Handler::WithAttrPosition(request_version_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_PATH,
-        handler: Handler::WithAttrPosition(request_path_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_REQUEST_MIDDLEWARE,
-        handler: Handler::WithAttr(request_middleware_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_RESPONSE_STATUS_CODE,
-        handler: Handler::WithAttrPosition(response_status_code_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_RESPONSE_REASON_PHRASE,
-        handler: Handler::WithAttrPosition(response_reason_phrase_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_RESPONSE_HEADER,
-        handler: Handler::WithAttrPosition(response_header_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_RESPONSE_BODY,
-        handler: Handler::WithAttrPosition(response_body_macro),
-    },
-    InjectableMacro {
         name: INJECTABLE_MACRO_NAME_CLEAR_RESPONSE_HEADERS,
         handler: Handler::NoAttrPosition(clear_response_headers_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_RESPONSE_VERSION,
-        handler: Handler::WithAttrPosition(response_version_macro),
+        name: INJECTABLE_MACRO_NAME_CLOSED,
+        handler: Handler::NoAttrPosition(closed_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_RESPONSE_MIDDLEWARE,
-        handler: Handler::WithAttr(response_middleware_macro),
+        name: INJECTABLE_MACRO_NAME_EPILOGUE_HOOKS,
+        handler: Handler::WithAttrPosition(epilogue_hooks_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_ROUTE,
-        handler: Handler::WithAttr(route_macro),
+        name: INJECTABLE_MACRO_NAME_FILTER,
+        handler: Handler::WithAttrPosition(filter_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_SEND,
-        handler: Handler::WithAttrPosition(try_send_macro),
+        name: INJECTABLE_MACRO_NAME_FLUSH,
+        handler: Handler::NoAttrPosition(flush_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_SEND,
-        handler: Handler::WithAttrPosition(send_macro),
+        name: INJECTABLE_MACRO_NAME_HOST,
+        handler: Handler::WithAttrPosition(host_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_HTTP_REQUEST,
-        handler: Handler::WithAttr(try_get_http_request_macro),
+        name: INJECTABLE_MACRO_NAME_HYPERLANE,
+        handler: Handler::WithAttr(hyperlane_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_TRY_GET_WEBSOCKET_REQUEST,
-        handler: Handler::WithAttr(try_get_websocket_request_macro),
+        name: INJECTABLE_MACRO_NAME_IS_CONNECT_METHOD,
+        handler: Handler::NoAttrPosition(is_connect_method_handler),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_WS_UPGRADE_TYPE,
-        handler: Handler::NoAttrPosition(is_ws_upgrade_type_macro),
+        name: INJECTABLE_MACRO_NAME_IS_DELETE_METHOD,
+        handler: Handler::NoAttrPosition(is_delete_method_handler),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_GET_METHOD,
+        handler: Handler::NoAttrPosition(is_get_method_handler),
     },
     InjectableMacro {
         name: INJECTABLE_MACRO_NAME_IS_H2C_UPGRADE_TYPE,
         handler: Handler::NoAttrPosition(is_h2c_upgrade_type_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_TLS_UPGRADE_TYPE,
-        handler: Handler::NoAttrPosition(is_tls_upgrade_type_macro),
-    },
-    InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_UNKNOWN_UPGRADE_TYPE,
-        handler: Handler::NoAttrPosition(is_unknown_upgrade_type_macro),
+        name: INJECTABLE_MACRO_NAME_IS_HEAD_METHOD,
+        handler: Handler::NoAttrPosition(is_head_method_handler),
     },
     InjectableMacro {
         name: INJECTABLE_MACRO_NAME_IS_HTTP0_9_VERSION,
@@ -13438,6 +14318,10 @@ pub(crate) static INJECTABLE_MACROS: &[InjectableMacro] = &[
     InjectableMacro {
         name: INJECTABLE_MACRO_NAME_IS_HTTP1_0_VERSION,
         handler: Handler::NoAttrPosition(is_http1_0_version_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_HTTP1_1_OR_HIGHER_VERSION,
+        handler: Handler::NoAttrPosition(is_http1_1_or_higher_version_macro),
     },
     InjectableMacro {
         name: INJECTABLE_MACRO_NAME_IS_HTTP1_1_VERSION,
@@ -13452,16 +14336,220 @@ pub(crate) static INJECTABLE_MACROS: &[InjectableMacro] = &[
         handler: Handler::NoAttrPosition(is_http3_version_macro),
     },
     InjectableMacro {
-        name: INJECTABLE_MACRO_NAME_IS_HTTP1_1_OR_HIGHER_VERSION,
-        handler: Handler::NoAttrPosition(is_http1_1_or_higher_version_macro),
-    },
-    InjectableMacro {
         name: INJECTABLE_MACRO_NAME_IS_HTTP_VERSION,
         handler: Handler::NoAttrPosition(is_http_version_macro),
     },
     InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_OPTIONS_METHOD,
+        handler: Handler::NoAttrPosition(is_options_method_handler),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_PATCH_METHOD,
+        handler: Handler::NoAttrPosition(is_patch_method_handler),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_POST_METHOD,
+        handler: Handler::NoAttrPosition(is_post_method_handler),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_PUT_METHOD,
+        handler: Handler::NoAttrPosition(is_put_method_handler),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_TLS_UPGRADE_TYPE,
+        handler: Handler::NoAttrPosition(is_tls_upgrade_type_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_TRACE_METHOD,
+        handler: Handler::NoAttrPosition(is_trace_method_handler),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_UNKNOWN_METHOD,
+        handler: Handler::NoAttrPosition(is_unknown_method_handler),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_UNKNOWN_UPGRADE_TYPE,
+        handler: Handler::NoAttrPosition(is_unknown_upgrade_type_macro),
+    },
+    InjectableMacro {
         name: INJECTABLE_MACRO_NAME_IS_UNKNOWN_VERSION,
         handler: Handler::NoAttrPosition(is_unknown_version_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_IS_WS_UPGRADE_TYPE,
+        handler: Handler::NoAttrPosition(is_ws_upgrade_type_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_METHODS,
+        handler: Handler::WithAttrPosition(methods_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_PROLOGUE_HOOKS,
+        handler: Handler::WithAttrPosition(prologue_hooks_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REFERER,
+        handler: Handler::WithAttrPosition(referer_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REJECT,
+        handler: Handler::WithAttrPosition(reject_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REJECT_HOST,
+        handler: Handler::WithAttrPosition(reject_host_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REJECT_REFERER,
+        handler: Handler::WithAttrPosition(reject_referer_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_BODY,
+        handler: Handler::WithAttrPosition(request_body_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_BODY_JSON,
+        handler: Handler::WithAttrPosition(request_body_json_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_BODY_JSON_RESULT,
+        handler: Handler::WithAttrPosition(request_body_json_result_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_COOKIE,
+        handler: Handler::WithAttrPosition(request_cookie_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_COOKIES,
+        handler: Handler::WithAttrPosition(request_cookies_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_ERROR,
+        handler: Handler::WithAttr(request_error_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_ERROR_DATA,
+        handler: Handler::WithAttrPosition(request_error_data_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_HEADER,
+        handler: Handler::WithAttrPosition(request_header_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_HEADERS,
+        handler: Handler::WithAttrPosition(request_headers_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_MIDDLEWARE,
+        handler: Handler::WithAttr(request_middleware_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_PATH,
+        handler: Handler::WithAttrPosition(request_path_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_QUERY,
+        handler: Handler::WithAttrPosition(request_query_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_QUERYS,
+        handler: Handler::WithAttrPosition(request_querys_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_REQUEST_VERSION,
+        handler: Handler::WithAttrPosition(request_version_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_RESPONSE_BODY,
+        handler: Handler::WithAttrPosition(response_body_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_RESPONSE_HEADER,
+        handler: Handler::WithAttrPosition(response_header_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_RESPONSE_MIDDLEWARE,
+        handler: Handler::WithAttr(response_middleware_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_RESPONSE_REASON_PHRASE,
+        handler: Handler::WithAttrPosition(response_reason_phrase_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_RESPONSE_STATUS_CODE,
+        handler: Handler::WithAttrPosition(response_status_code_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_RESPONSE_VERSION,
+        handler: Handler::WithAttrPosition(response_version_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_ROUTE,
+        handler: Handler::WithAttr(route_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_ROUTE_PARAM,
+        handler: Handler::WithAttrPosition(route_param_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_ROUTE_PARAMS,
+        handler: Handler::WithAttrPosition(route_params_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_SEND,
+        handler: Handler::WithAttrPosition(send_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TASK_PANIC,
+        handler: Handler::WithAttr(task_panic_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TASK_PANIC_DATA,
+        handler: Handler::WithAttrPosition(task_panic_data_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_FLUSH,
+        handler: Handler::NoAttrPosition(try_flush_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_ATTRIBUTE,
+        handler: Handler::WithAttrPosition(try_get_attribute_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_HTTP_REQUEST,
+        handler: Handler::WithAttr(try_get_http_request_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_COOKIE,
+        handler: Handler::WithAttrPosition(try_get_request_cookie_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_ERROR_DATA,
+        handler: Handler::WithAttrPosition(try_get_request_error_data_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_HEADER,
+        handler: Handler::WithAttrPosition(try_get_request_header_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_REQUEST_QUERY,
+        handler: Handler::WithAttrPosition(try_get_request_query_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_ROUTE_PARAM,
+        handler: Handler::WithAttrPosition(try_get_route_param_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_TASK_PANIC_DATA,
+        handler: Handler::WithAttrPosition(try_get_task_panic_data_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_GET_WEBSOCKET_REQUEST,
+        handler: Handler::WithAttr(try_get_websocket_request_macro),
+    },
+    InjectableMacro {
+        name: INJECTABLE_MACRO_NAME_TRY_SEND,
+        handler: Handler::WithAttrPosition(try_send_macro),
     },
 ];
 ```
@@ -13585,110 +14673,103 @@ pub(crate) struct InjectableMacro {
 # Path: hyperlane/macros/src/common/fn.rs
 ```rust
 use super::*;
-fn inject_at_start<F>(input: proc_macro2::TokenStream, before_fn: F) -> proc_macro2::TokenStream
-where
-    F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
-{
-    let input_fn: ItemFn = match parse2(input) {
-        Ok(item) => item,
-        Err(err) => return err.to_compile_error(),
-    };
+pub(crate) fn splice_into_fn(
+    position: Position,
+    input_fn: &ItemFn,
+    injected_code: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
     let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
     let block: &Block = &input_fn.block;
     let attrs: &Vec<Attribute> = &input_fn.attrs;
-    match parse_context_from_signature(sig) {
-        Ok(context) => match parse_stream_from_signature(sig) {
-            Ok(stream) => {
-                let before_code: proc_macro2::TokenStream = before_fn(&context, &stream);
-                let stmts: &Vec<Stmt> = &block.stmts;
-                quote! {
+    let stmts: &Vec<Stmt> = &block.stmts;
+    match position {
+        Position::Prologue => quote! {
+            #(#attrs)*
+            #vis #sig {
+                #injected_code
+                #(#stmts)*
+            }
+        },
+        Position::Epilogue => {
+            let (leading_stmts, tail_expr, tail_is_trivial): (
+                &[Stmt],
+                Option<proc_macro2::TokenStream>,
+                bool,
+            ) = if let Some((last, leading)) = stmts.split_last() {
+                match last {
+                    Stmt::Expr(expr, None) => {
+                        let trivial: bool = matches!(expr, Expr::Lit(_))
+                            || matches!(expr, Expr::Path(path) if path.path.segments.len() >= 2);
+                        (leading, Some(quote! { #expr }), trivial)
+                    }
+                    _ => (stmts.as_slice(), None, false),
+                }
+            } else {
+                (stmts.as_slice(), None, false)
+            };
+            let normalized_leading: Vec<proc_macro2::TokenStream> = leading_stmts
+                .iter()
+                .map(|stmt: &Stmt| match stmt {
+                    Stmt::Expr(expr, None) => quote! { #expr; },
+                    _ => quote! { #stmt },
+                })
+                .collect();
+            match tail_expr {
+                Some(expr) if matches!(sig.output, ReturnType::Default) => quote! {
                     #(#attrs)*
                     #vis #sig {
-                        #before_code
-                        #(#stmts)*
+                        #(#normalized_leading)*
+                        #expr;
+                        #injected_code
                     }
-                }
+                },
+                Some(expr) if tail_is_trivial => quote! {
+                    #(#attrs)*
+                    #vis #sig {
+                        #(#normalized_leading)*
+                        #injected_code
+                        #expr
+                    }
+                },
+                Some(expr) => quote! {
+                    #(#attrs)*
+                    #vis #sig {
+                        #(#normalized_leading)*
+                        let __hyperlane_epilogue_result = { #expr };
+                        #injected_code
+                        __hyperlane_epilogue_result
+                    }
+                },
+                None => quote! {
+                    #(#attrs)*
+                    #vis #sig {
+                        #(#normalized_leading)*
+                        #injected_code
+                    }
+                },
             }
-            Err(err) => err.to_compile_error(),
-        },
-        Err(err) => err.to_compile_error(),
+        }
     }
 }
-fn inject_at_end<F>(input: proc_macro2::TokenStream, after_fn: F) -> proc_macro2::TokenStream
+pub(crate) fn inject_with_ctx_mut<F>(
+    position: Position,
+    input: proc_macro2::TokenStream,
+    hook: F,
+) -> proc_macro2::TokenStream
 where
-    F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
+    F: FnOnce(&Ident, bool, &Ident) -> proc_macro2::TokenStream,
 {
     let input_fn: ItemFn = match parse2(input) {
         Ok(item) => item,
         Err(err) => return err.to_compile_error(),
     };
-    let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
-    let block: &Block = &input_fn.block;
-    let attrs: &Vec<Attribute> = &input_fn.attrs;
-    match parse_context_from_signature(sig) {
-        Ok(context) => match parse_stream_from_signature(sig) {
+    match parse_context_info_from_signature(sig) {
+        Ok((context, ctx_is_mut)) => match parse_stream_from_signature(sig) {
             Ok(stream) => {
-                let after_code: proc_macro2::TokenStream = after_fn(&context, &stream);
-                let stmts: &Vec<Stmt> = &block.stmts;
-                let (leading_stmts, tail_expr, tail_is_trivial): (
-                    &[Stmt],
-                    Option<proc_macro2::TokenStream>,
-                    bool,
-                ) = if let Some((last, leading)) = stmts.split_last() {
-                    match last {
-                        Stmt::Expr(expr, None) => {
-                            let trivial: bool = matches!(expr, Expr::Lit(_))
-                                || matches!(expr, Expr::Path(path) if path.path.segments.len() >= 2);
-                            (leading, Some(quote! { #expr }), trivial)
-                        }
-                        _ => (stmts.as_slice(), None, false),
-                    }
-                } else {
-                    (stmts.as_slice(), None, false)
-                };
-                let normalized_leading: Vec<proc_macro2::TokenStream> = leading_stmts
-                    .iter()
-                    .map(|stmt: &Stmt| match stmt {
-                        Stmt::Expr(expr, None) => quote! { #expr; },
-                        _ => quote! { #stmt },
-                    })
-                    .collect();
-                match tail_expr {
-                    Some(expr) if matches!(sig.output, ReturnType::Default) => quote! {
-                        #(#attrs)*
-                        #vis #sig {
-                            #(#normalized_leading)*
-                            #expr;
-                            #after_code
-                        }
-                    },
-                    Some(expr) if tail_is_trivial => quote! {
-                        #(#attrs)*
-                        #vis #sig {
-                            #(#normalized_leading)*
-                            #after_code
-                            #expr
-                        }
-                    },
-                    Some(expr) => quote! {
-                        #(#attrs)*
-                        #vis #sig {
-                            #(#normalized_leading)*
-                            let __hyperlane_epilogue_result = { #expr };
-                            #after_code
-                            __hyperlane_epilogue_result
-                        }
-                    },
-                    None => quote! {
-                        #(#attrs)*
-                        #vis #sig {
-                            #(#normalized_leading)*
-                            #after_code
-                        }
-                    },
-                }
+                let injected_code: proc_macro2::TokenStream = hook(&context, ctx_is_mut, &stream);
+                splice_into_fn(position, &input_fn, injected_code)
             }
             Err(err) => err.to_compile_error(),
         },
@@ -13703,9 +14784,40 @@ pub(crate) fn inject<F>(
 where
     F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
 {
-    match position {
-        Position::Prologue => inject_at_start(input, hook),
-        Position::Epilogue => inject_at_end(input, hook),
+    inject_with_ctx_mut(
+        position,
+        input,
+        |context: &Ident, _: bool, stream: &Ident| hook(context, stream),
+    )
+}
+pub(crate) fn is_context_independent_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Path(path) => path.path.segments.len() >= 2,
+        Expr::Reference(expr_ref) => is_context_independent_expr(&expr_ref.expr),
+        _ => false,
+    }
+}
+pub(crate) fn response_target_tokens(
+    context: &Ident,
+    ctx_is_mut: bool,
+    is_independent: bool,
+) -> proc_macro2::TokenStream {
+    if ctx_is_mut && is_independent {
+        quote! { #context.get_mut_response() }
+    } else {
+        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
+        quote! { #new_context.get_mut_response() }
+    }
+}
+pub(crate) fn str_ref_expr_tokens(expr: &Expr) -> proc_macro2::TokenStream {
+    if let Expr::Lit(ExprLit {
+        lit: Lit::Str(_), ..
+    }) = expr
+    {
+        quote! { #expr }
+    } else {
+        quote! { ::core::convert::AsRef::<str>::as_ref(&(#expr)) }
     }
 }
 fn is_context_type(ty: &Type) -> bool {
@@ -13744,11 +14856,12 @@ fn is_stream_type(ty: &Type) -> bool {
     }
     false
 }
-pub(crate) fn parse_context_from_signature(sig: &Signature) -> Result<Ident> {
+pub(crate) fn parse_context_info_from_signature(sig: &Signature) -> Result<(Ident, bool)> {
     for arg in sig.inputs.iter() {
         if let FnArg::Typed(pat_type) = arg
             && is_context_type(&pat_type.ty)
         {
+            let is_mut: bool = is_mutable_reference_type(&pat_type.ty);
             let ident: Ident = match &*pat_type.pat {
                 Pat::Ident(pat_ident) => pat_ident.ident.clone(),
                 Pat::Wild(_) => Ident::new("_", Span::call_site()),
@@ -13759,10 +14872,13 @@ pub(crate) fn parse_context_from_signature(sig: &Signature) -> Result<Ident> {
                     ));
                 }
             };
-            return Ok(ident);
+            return Ok((ident, is_mut));
         }
     }
     Err(Error::new_spanned(&sig.inputs, EXPECTED_CONTEXT_PARAMETER))
+}
+pub(crate) fn parse_context_from_signature(sig: &Signature) -> Result<Ident> {
+    parse_context_info_from_signature(sig).map(|(ident, _): (Ident, bool)| ident)
 }
 pub(crate) fn parse_stream_from_signature(sig: &Signature) -> Result<Ident> {
     for arg in sig.inputs.iter() {
@@ -13927,6 +15043,18 @@ pub(crate) fn methods_macro(
         Ok(methods) => methods,
         Err(err) => return err.to_compile_error(),
     };
+    if methods.methods.len() == 1 {
+        let only_method: &Ident = &methods.methods[0];
+        let method_str: String = only_method.to_string();
+        let check_fn: Ident = Ident::new(&format!("is_{method_str}"), only_method.span());
+        return inject(position, item, |context: &Ident, _: &Ident| {
+            quote! {
+                if !#context.get_request().get_method().#check_fn() {
+                    return ::hyperlane::Status::Continue;
+                }
+            }
+        });
+    }
     let method_checks: Vec<proc_macro2::TokenStream> = methods
         .methods
         .iter()
@@ -14003,6 +15131,582 @@ pub(crate) fn response_middleware_macro(
             ::hyperlane::HookType::ResponseMiddleware(#order, || ::hyperlane::Hook::factory::<#struct_name>())
         }
     }
+}
+```
+# Path: hyperlane/macros/src/openapi_schema/const.rs
+```rust
+pub(crate) const OAS_ATTR_SCHEMA: &str = "openapi_schema";
+pub(crate) const OAS_ATTR_SERDE: &str = "serde";
+pub(crate) const OAS_KEY_RENAME: &str = "rename";
+pub(crate) const OAS_KEY_RENAME_ALL: &str = "rename_all";
+pub(crate) const OAS_KEY_SKIP: &str = "skip";
+pub(crate) const OAS_KEY_SKIP_SER: &str = "skip_serializing";
+pub(crate) const OAS_KEY_SKIP_DE: &str = "skip_deserializing";
+pub(crate) const OAS_KEY_DESCRIPTION: &str = "description";
+pub(crate) const OAS_KEY_FORMAT: &str = "format";
+pub(crate) const OAS_KEY_EXAMPLE: &str = "example";
+pub(crate) const OAS_KEY_NULLABLE: &str = "nullable";
+pub(crate) const OAS_CASE_LOWER: &str = "lowercase";
+pub(crate) const OAS_CASE_UPPER: &str = "UPPERCASE";
+pub(crate) const OAS_CASE_SNAKE: &str = "snake_case";
+pub(crate) const OAS_CASE_SCREAMING_SNAKE: &str = "SCREAMING_SNAKE_CASE";
+pub(crate) const OAS_CASE_CAMEL: &str = "camelCase";
+pub(crate) const OAS_CASE_PASCAL: &str = "PascalCase";
+pub(crate) const OAS_CASE_KEBAB: &str = "kebab-case";
+pub(crate) const OAS_SCHEMA_BOOL: &str = "{\"type\":\"boolean\"}";
+pub(crate) const OAS_SCHEMA_INT32: &str = "{\"type\":\"integer\",\"format\":\"int32\"}";
+pub(crate) const OAS_SCHEMA_INT64: &str = "{\"type\":\"integer\",\"format\":\"int64\"}";
+pub(crate) const OAS_SCHEMA_UINT32: &str =
+    "{\"type\":\"integer\",\"format\":\"int32\",\"minimum\":0}";
+pub(crate) const OAS_SCHEMA_UINT64: &str =
+    "{\"type\":\"integer\",\"format\":\"int64\",\"minimum\":0}";
+pub(crate) const OAS_SCHEMA_FLOAT: &str = "{\"type\":\"number\",\"format\":\"float\"}";
+pub(crate) const OAS_SCHEMA_DOUBLE: &str = "{\"type\":\"number\",\"format\":\"double\"}";
+pub(crate) const OAS_SCHEMA_STRING: &str = "{\"type\":\"string\"}";
+pub(crate) const OAS_SCHEMA_NULL: &str = "{\"type\":\"null\"}";
+pub(crate) const OAS_SCHEMA_OBJECT: &str = "{\"type\":\"object\"}";
+pub(crate) const OAS_PREFIX_OBJECT: &str = "{\"type\":\"object\"";
+pub(crate) const OAS_PREFIX_ARRAY_ITEMS: &str = "{\"type\":\"array\",\"items\":";
+pub(crate) const OAS_PREFIX_ARRAY_TUPLE: &str = "{\"type\":\"array\",\"prefixItems\":[";
+pub(crate) const OAS_PREFIX_MAP_VALUES: &str = "{\"type\":\"object\",\"additionalProperties\":";
+pub(crate) const OAS_PREFIX_STRING_ENUM: &str = "{\"type\":\"string\",\"enum\":[";
+pub(crate) const OAS_PREFIX_ONE_OF: &str = "{\"oneOf\":[";
+pub(crate) const OAS_PREFIX_ANY_OF: &str = "{\"anyOf\":[";
+pub(crate) const OAS_SUFFIX_NULLABLE_ANY_OF: &str = ",{\"type\":\"null\"}]}";
+pub(crate) const OAS_FIELD_PROPERTIES: &str = ",\"properties\":{";
+pub(crate) const OAS_FIELD_REQUIRED: &str = ",\"required\":[";
+pub(crate) const OAS_FIELD_DESCRIPTION: &str = ",\"description\":";
+pub(crate) const OAS_FIELD_FORMAT: &str = ",\"format\":";
+pub(crate) const OAS_FIELD_EXAMPLE: &str = ",\"example\":";
+pub(crate) const OAS_PREFIX_CONST: &str = "{\"const\":";
+pub(crate) const OAS_TY_OPTION: &str = "Option";
+pub(crate) const OAS_TY_BOOL: &str = "bool";
+pub(crate) const OAS_TY_STRING: &str = "String";
+pub(crate) const OAS_TY_CHAR: &str = "char";
+pub(crate) const OAS_TY_ISIZE: &str = "isize";
+pub(crate) const OAS_TY_USIZE: &str = "usize";
+pub(crate) const OAS_TY_I128: &str = "i128";
+pub(crate) const OAS_TY_U128: &str = "u128";
+pub(crate) const OAS_TY_VEC_DEQUE: &str = "VecDeque";
+pub(crate) const OAS_TY_HASH_SET: &str = "HashSet";
+pub(crate) const OAS_TY_BTREE_SET: &str = "BTreeSet";
+pub(crate) const OAS_TY_HASH_MAP: &str = "HashMap";
+pub(crate) const OAS_TY_BTREE_MAP: &str = "BTreeMap";
+pub(crate) const OAS_TY_HASH_MAP_XX: &str = "HashMapXxHash3_64";
+pub(crate) const OAS_TY_VALUE: &str = "Value";
+pub(crate) const OAS_ERR_UNSUPPORTED_UNION: &str =
+    "#[derive(OpenApiSchema)] does not support unions";
+```
+# Path: hyperlane/macros/src/openapi_schema/mod.rs
+```rust
+mod r#const;
+mod r#fn;
+mod r#struct;
+pub(crate) use {r#const::*, r#fn::*, r#struct::*};
+use super::*;
+```
+# Path: hyperlane/macros/src/openapi_schema/struct.rs
+```rust
+#[derive(Default)]
+pub(crate) struct OpenApiContainerMeta {
+    pub(crate) rename_all: Option<String>,
+    pub(crate) description: Option<String>,
+}
+#[derive(Default)]
+pub(crate) struct OpenApiFieldMeta {
+    pub(crate) rename: Option<String>,
+    pub(crate) skip: bool,
+    pub(crate) description: Option<String>,
+    pub(crate) format: Option<String>,
+    pub(crate) example: Option<String>,
+    pub(crate) nullable: bool,
+}
+```
+# Path: hyperlane/macros/src/openapi_schema/fn.rs
+```rust
+use super::*;
+fn push_json_escaped(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let code: u32 = c as u32;
+                let escaped: String = format!("\\u{code:04x}");
+                out.push_str(&escaped);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+fn split_ident_words(ident: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut current: String = String::new();
+    for ch in ident.chars() {
+        if ch == '_' || ch == '-' {
+            if !current.is_empty() {
+                words.push(current);
+                current = String::new();
+            }
+            continue;
+        }
+        if ch.is_uppercase() && !current.is_empty() {
+            words.push(current);
+            current = String::new();
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+fn push_capitalized(out: &mut String, word: &str) {
+    for (idx, ch) in word.chars().enumerate() {
+        if idx == 0 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+}
+pub(crate) fn apply_rename_all(raw: &str, rule: Option<&str>) -> String {
+    let Some(strategy) = rule else {
+        return raw.to_owned();
+    };
+    let words: Vec<String> = split_ident_words(raw);
+    match strategy {
+        OAS_CASE_LOWER => raw.to_ascii_lowercase(),
+        OAS_CASE_UPPER => raw.to_ascii_uppercase(),
+        OAS_CASE_SNAKE => words.join("_"),
+        OAS_CASE_SCREAMING_SNAKE => words.join("_").to_ascii_uppercase(),
+        OAS_CASE_KEBAB => words.join("-"),
+        OAS_CASE_CAMEL => {
+            let mut out: String = String::new();
+            for (idx, word) in words.iter().enumerate() {
+                if idx == 0 {
+                    out.push_str(word);
+                } else {
+                    push_capitalized(&mut out, word);
+                }
+            }
+            out
+        }
+        OAS_CASE_PASCAL => {
+            let mut out: String = String::new();
+            for word in &words {
+                push_capitalized(&mut out, word);
+            }
+            out
+        }
+        _ => raw.to_owned(),
+    }
+}
+fn extract_doc_text(attrs: &[Attribute]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident(OA_ATTR_DOC) {
+            continue;
+        }
+        if let Meta::NameValue(nv) = &attr.meta
+            && let Expr::Lit(expr_lit) = &nv.value
+            && let Lit::Str(lit_str) = &expr_lit.lit
+        {
+            for line in lit_str.value().lines() {
+                let trimmed: &str = line.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+fn extract_container_meta(attrs: &[Attribute]) -> OpenApiContainerMeta {
+    let mut meta: OpenApiContainerMeta = OpenApiContainerMeta {
+        rename_all: None,
+        description: extract_doc_text(attrs),
+    };
+    for attr in attrs {
+        let is_serde: bool = attr.path().is_ident(OAS_ATTR_SERDE);
+        let is_oa: bool = attr.path().is_ident(OAS_ATTR_SCHEMA);
+        if !is_serde && !is_oa {
+            continue;
+        }
+        let _: Result<()> = attr.parse_nested_meta(|nested: meta::ParseNestedMeta<'_>| {
+            if nested.path.is_ident(OAS_KEY_RENAME_ALL) {
+                let lit: LitStr = nested.value()?.parse()?;
+                meta.rename_all = Some(lit.value());
+            } else if is_oa && nested.path.is_ident(OAS_KEY_DESCRIPTION) {
+                let lit: LitStr = nested.value()?.parse()?;
+                meta.description = Some(lit.value());
+            } else if nested.input.peek(Token![=]) {
+                let _: Token![=] = nested.input.parse()?;
+                let _: Expr = nested.input.parse()?;
+            }
+            Ok(())
+        });
+    }
+    meta
+}
+fn extract_field_meta(attrs: &[Attribute]) -> OpenApiFieldMeta {
+    let mut meta: OpenApiFieldMeta = OpenApiFieldMeta {
+        rename: None,
+        skip: false,
+        description: extract_doc_text(attrs),
+        format: None,
+        example: None,
+        nullable: false,
+    };
+    for attr in attrs {
+        let is_serde: bool = attr.path().is_ident(OAS_ATTR_SERDE);
+        let is_oa: bool = attr.path().is_ident(OAS_ATTR_SCHEMA);
+        if !is_serde && !is_oa {
+            continue;
+        }
+        let _: Result<()> = attr.parse_nested_meta(|nested: meta::ParseNestedMeta<'_>| {
+            if nested.path.is_ident(OAS_KEY_RENAME) {
+                let lit: LitStr = nested.value()?.parse()?;
+                meta.rename = Some(lit.value());
+            } else if nested.path.is_ident(OAS_KEY_SKIP)
+                || nested.path.is_ident(OAS_KEY_SKIP_SER)
+                || nested.path.is_ident(OAS_KEY_SKIP_DE)
+            {
+                meta.skip = true;
+            } else if is_oa && nested.path.is_ident(OAS_KEY_DESCRIPTION) {
+                let lit: LitStr = nested.value()?.parse()?;
+                meta.description = Some(lit.value());
+            } else if is_oa && nested.path.is_ident(OAS_KEY_FORMAT) {
+                let lit: LitStr = nested.value()?.parse()?;
+                meta.format = Some(lit.value());
+            } else if is_oa && nested.path.is_ident(OAS_KEY_EXAMPLE) {
+                let lit: LitStr = nested.value()?.parse()?;
+                meta.example = Some(lit.value());
+            } else if is_oa && nested.path.is_ident(OAS_KEY_NULLABLE) {
+                meta.nullable = true;
+            } else if nested.input.peek(Token![=]) {
+                let _: Token![=] = nested.input.parse()?;
+                let _: Expr = nested.input.parse()?;
+            }
+            Ok(())
+        });
+    }
+    meta
+}
+fn extract_generic_type_arg(segment: &PathSegment, index: usize) -> Option<&Type> {
+    let PathArguments::AngleBracketed(ref args) = segment.arguments else {
+        return None;
+    };
+    args.args
+        .iter()
+        .filter_map(|arg: &GenericArgument| match arg {
+            GenericArgument::Type(ty) => Some(ty),
+            _ => None,
+        })
+        .nth(index)
+}
+fn unwrap_option_type(ty: &Type) -> (&Type, bool) {
+    if let Type::Path(type_path) = ty {
+        let last: &PathSegment = &type_path.path.segments[type_path.path.segments.len() - 1];
+        if last.ident == OAS_TY_OPTION
+            && let Some(inner) = extract_generic_type_arg(last, 0)
+        {
+            return (inner, true);
+        }
+    }
+    (ty, false)
+}
+fn type_to_schema_json(ty: &Type) -> String {
+    match ty {
+        Type::Reference(type_ref) => type_to_schema_json(&type_ref.elem),
+        Type::Slice(type_slice) => {
+            let inner: String = type_to_schema_json(&type_slice.elem);
+            format!("{OAS_PREFIX_ARRAY_ITEMS}{inner}}}")
+        }
+        Type::Array(type_array) => {
+            let inner: String = type_to_schema_json(&type_array.elem);
+            format!("{OAS_PREFIX_ARRAY_ITEMS}{inner}}}")
+        }
+        Type::Tuple(type_tuple) => {
+            if type_tuple.elems.is_empty() {
+                OAS_SCHEMA_NULL.to_owned()
+            } else {
+                let mut out: String = OAS_PREFIX_ARRAY_TUPLE.to_owned();
+                for (idx, elem) in type_tuple.elems.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&type_to_schema_json(elem));
+                }
+                out.push_str("]}");
+                out
+            }
+        }
+        Type::Path(type_path) => {
+            let last: &PathSegment = &type_path.path.segments[type_path.path.segments.len() - 1];
+            let ident: String = last.ident.to_string();
+            match ident.as_str() {
+                OAS_TY_BOOL => OAS_SCHEMA_BOOL.to_owned(),
+                "i8" | "i16" | "i32" => OAS_SCHEMA_INT32.to_owned(),
+                "i64" | OAS_TY_I128 | OAS_TY_ISIZE => OAS_SCHEMA_INT64.to_owned(),
+                "u8" | "u16" | "u32" => OAS_SCHEMA_UINT32.to_owned(),
+                "u64" | OAS_TY_U128 | OAS_TY_USIZE => OAS_SCHEMA_UINT64.to_owned(),
+                "f32" => OAS_SCHEMA_FLOAT.to_owned(),
+                "f64" => OAS_SCHEMA_DOUBLE.to_owned(),
+                OAS_TY_STRING | "str" | OAS_TY_CHAR => OAS_SCHEMA_STRING.to_owned(),
+                "Cow" | "Box" | "Arc" | "Rc" => extract_generic_type_arg(last, 0)
+                    .map(type_to_schema_json)
+                    .unwrap_or_else(|| OAS_SCHEMA_OBJECT.to_owned()),
+                "Vec" | OAS_TY_VEC_DEQUE | OAS_TY_HASH_SET | OAS_TY_BTREE_SET => {
+                    let inner: String = extract_generic_type_arg(last, 0)
+                        .map(type_to_schema_json)
+                        .unwrap_or_else(|| OAS_SCHEMA_OBJECT.to_owned());
+                    format!("{OAS_PREFIX_ARRAY_ITEMS}{inner}}}")
+                }
+                OAS_TY_HASH_MAP | OAS_TY_BTREE_MAP | OAS_TY_HASH_MAP_XX => {
+                    let val: String = extract_generic_type_arg(last, 1)
+                        .map(type_to_schema_json)
+                        .unwrap_or_else(|| OAS_SCHEMA_OBJECT.to_owned());
+                    format!("{OAS_PREFIX_MAP_VALUES}{val}}}")
+                }
+                OAS_TY_VALUE => "{}".to_owned(),
+                _ => OAS_SCHEMA_OBJECT.to_owned(),
+            }
+        }
+        _ => OAS_SCHEMA_OBJECT.to_owned(),
+    }
+}
+fn decorate_field_schema(mut base: String, meta: &OpenApiFieldMeta) -> String {
+    let _: Option<char> = base.pop();
+    if let Some(desc) = &meta.description {
+        base.push_str(OAS_FIELD_DESCRIPTION);
+        push_json_escaped(&mut base, desc);
+    }
+    if let Some(fmt_val) = &meta.format {
+        base.push_str(OAS_FIELD_FORMAT);
+        push_json_escaped(&mut base, fmt_val);
+    }
+    if let Some(ex) = &meta.example {
+        base.push_str(OAS_FIELD_EXAMPLE);
+        push_json_escaped(&mut base, ex);
+    }
+    base.push('}');
+    if meta.nullable {
+        format!("{OAS_PREFIX_ANY_OF}{base}{OAS_SUFFIX_NULLABLE_ANY_OF}")
+    } else {
+        base
+    }
+}
+fn attach_description(mut base: String, description: Option<&str>) -> String {
+    let Some(desc) = description else {
+        return base;
+    };
+    let _: Option<char> = base.pop();
+    base.push_str(OAS_FIELD_DESCRIPTION);
+    push_json_escaped(&mut base, desc);
+    base.push('}');
+    base
+}
+fn named_fields_to_schema(
+    fields: &FieldsNamed,
+    rename_all: Option<&str>,
+    description: Option<&str>,
+) -> String {
+    let mut out: String = OAS_PREFIX_OBJECT.to_owned();
+    if let Some(desc) = description {
+        out.push_str(OAS_FIELD_DESCRIPTION);
+        push_json_escaped(&mut out, desc);
+    }
+    let mut props: Vec<(String, String)> = Vec::new();
+    let mut required: Vec<String> = Vec::new();
+    for field in &fields.named {
+        let fmeta: OpenApiFieldMeta = extract_field_meta(&field.attrs);
+        if fmeta.skip {
+            continue;
+        }
+        let raw_name: String = field
+            .ident
+            .as_ref()
+            .map(Ident::to_string)
+            .unwrap_or_default();
+        let wire_name: String = fmeta
+            .rename
+            .clone()
+            .unwrap_or_else(|| apply_rename_all(&raw_name, rename_all));
+        let (inner_ty, is_opt): (&Type, bool) = unwrap_option_type(&field.ty);
+        let schema: String = decorate_field_schema(type_to_schema_json(inner_ty), &fmeta);
+        if !is_opt {
+            required.push(wire_name.clone());
+        }
+        props.push((wire_name, schema));
+    }
+    if !props.is_empty() {
+        out.push_str(OAS_FIELD_PROPERTIES);
+        for (idx, (name, schema)) in props.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_json_escaped(&mut out, name);
+            out.push(':');
+            out.push_str(schema);
+        }
+        out.push('}');
+    }
+    if !required.is_empty() {
+        out.push_str(OAS_FIELD_REQUIRED);
+        for (idx, req) in required.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_json_escaped(&mut out, req);
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
+}
+fn unnamed_fields_to_schema(fields: &FieldsUnnamed, description: Option<&str>) -> String {
+    let active: Vec<(&Field, OpenApiFieldMeta)> = fields
+        .unnamed
+        .iter()
+        .map(|f: &Field| (f, extract_field_meta(&f.attrs)))
+        .filter(|(_, m): &(&Field, OpenApiFieldMeta)| !m.skip)
+        .collect();
+    if active.len() == 1 {
+        let (field, fmeta): &(&Field, OpenApiFieldMeta) = &active[0];
+        let (inner_ty, _): (&Type, bool) = unwrap_option_type(&field.ty);
+        let base: String = decorate_field_schema(type_to_schema_json(inner_ty), fmeta);
+        return attach_description(base, description);
+    }
+    let mut out: String = OAS_PREFIX_ARRAY_TUPLE.to_owned();
+    for (idx, (field, fmeta)) in active.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let (inner_ty, _): (&Type, bool) = unwrap_option_type(&field.ty);
+        out.push_str(&decorate_field_schema(type_to_schema_json(inner_ty), fmeta));
+    }
+    out.push_str("]}");
+    attach_description(out, description)
+}
+fn enum_to_schema(data_enum: &DataEnum, cmeta: &OpenApiContainerMeta) -> String {
+    let active: Vec<(&Variant, OpenApiFieldMeta)> = data_enum
+        .variants
+        .iter()
+        .map(|v: &Variant| (v, extract_field_meta(&v.attrs)))
+        .filter(|(_, m): &(&Variant, OpenApiFieldMeta)| !m.skip)
+        .collect();
+    let all_unit: bool = active
+        .iter()
+        .all(|(v, _): &(&Variant, OpenApiFieldMeta)| matches!(v.fields, Fields::Unit));
+    if all_unit {
+        let mut out: String = OAS_PREFIX_STRING_ENUM.to_owned();
+        for (idx, (variant, vmeta)) in active.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let wire: String = vmeta.rename.clone().unwrap_or_else(|| {
+                apply_rename_all(&variant.ident.to_string(), cmeta.rename_all.as_deref())
+            });
+            push_json_escaped(&mut out, &wire);
+        }
+        out.push_str("]}");
+        return attach_description(out, cmeta.description.as_deref());
+    }
+    let mut out: String = OAS_PREFIX_ONE_OF.to_owned();
+    for (idx, (variant, vmeta)) in active.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let wire: String = vmeta.rename.clone().unwrap_or_else(|| {
+            apply_rename_all(&variant.ident.to_string(), cmeta.rename_all.as_deref())
+        });
+        match &variant.fields {
+            Fields::Unit => {
+                out.push_str(OAS_PREFIX_CONST);
+                push_json_escaped(&mut out, &wire);
+                out.push('}');
+            }
+            Fields::Unnamed(unnamed) => {
+                let inner: String = unnamed_fields_to_schema(unnamed, vmeta.description.as_deref());
+                out.push_str(OAS_PREFIX_OBJECT);
+                out.push_str(OAS_FIELD_PROPERTIES);
+                push_json_escaped(&mut out, &wire);
+                out.push(':');
+                out.push_str(&inner);
+                out.push('}');
+                out.push_str(OAS_FIELD_REQUIRED);
+                push_json_escaped(&mut out, &wire);
+                out.push_str("]}");
+            }
+            Fields::Named(named) => {
+                let inner: String =
+                    named_fields_to_schema(named, None, vmeta.description.as_deref());
+                out.push_str(OAS_PREFIX_OBJECT);
+                out.push_str(OAS_FIELD_PROPERTIES);
+                push_json_escaped(&mut out, &wire);
+                out.push(':');
+                out.push_str(&inner);
+                out.push('}');
+                out.push_str(OAS_FIELD_REQUIRED);
+                push_json_escaped(&mut out, &wire);
+                out.push_str("]}");
+            }
+        }
+    }
+    out.push_str("]}");
+    attach_description(out, cmeta.description.as_deref())
+}
+pub(crate) fn openapi_schema_derive_macro(
+    input: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let derive_input: DeriveInput = match parse2(input) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.to_compile_error(),
+    };
+    let cmeta: OpenApiContainerMeta = extract_container_meta(&derive_input.attrs);
+    let schema_json: String = match &derive_input.data {
+        Data::Struct(data_struct) => match &data_struct.fields {
+            Fields::Named(named) => named_fields_to_schema(
+                named,
+                cmeta.rename_all.as_deref(),
+                cmeta.description.as_deref(),
+            ),
+            Fields::Unnamed(unnamed) => {
+                unnamed_fields_to_schema(unnamed, cmeta.description.as_deref())
+            }
+            Fields::Unit => {
+                attach_description(OAS_SCHEMA_OBJECT.to_owned(), cmeta.description.as_deref())
+            }
+        },
+        Data::Enum(data_enum) => enum_to_schema(data_enum, &cmeta),
+        Data::Union(_) => {
+            return Error::new_spanned(&derive_input.ident, OAS_ERR_UNSUPPORTED_UNION)
+                .to_compile_error();
+        }
+    };
+    let ident: &Ident = &derive_input.ident;
+    let name_str: String = ident.to_string();
+    let (impl_generics, ty_generics, where_clause): (
+        ImplGenerics<'_>,
+        TypeGenerics<'_>,
+        Option<&WhereClause>,
+    ) = derive_input.generics.split_for_impl();
+    quote! {
+            impl #impl_generics #ident #ty_generics #where_clause {
+                pub const OPENAPI_SCHEMA_NAME: &'static str = #name_str;
+                pub const OPENAPI_SCHEMA_JSON: &'static str = #schema_json;
+            }
+        }
 }
 ```
 # Path: hyperlane/macros/src/reject/mod.rs
@@ -14085,21 +15789,23 @@ pub(crate) fn referer_macro(
             .referer_values
             .iter()
             .map(|referer_value: &Expr| {
+                let value_ref: proc_macro2::TokenStream = str_ref_expr_tokens(referer_value);
                 quote! {
-                    referer_header.as_str() == ::std::convert::AsRef::<str>::as_ref(&(#referer_value))
+                    referer_header.as_str() == #value_ref
                 }
             })
             .collect();
         quote! {
-            if #context
-                .get_request()
-                .get_headers()
-                .get(::hyperlane::REFERER)
-                .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
-                .map_or(true, |referer_header: &::std::string::String| {
-                    !(#(#checks)||*)
-                })
-            {
+            if {
+                let __hyperlane_headers: &::hyperlane::RequestHeaders = #context.get_request().get_headers();
+                __hyperlane_headers.is_empty()
+                    || __hyperlane_headers
+                        .get(::hyperlane::REFERER)
+                        .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
+                        .map_or(true, |referer_header: &::std::string::String| {
+                            !(#(#checks)||*)
+                        })
+            } {
                 return ::hyperlane::Status::Continue;
             }
         }
@@ -14119,21 +15825,23 @@ pub(crate) fn reject_referer_macro(
             .referer_values
             .iter()
             .map(|referer_value: &Expr| {
+                let value_ref: proc_macro2::TokenStream = str_ref_expr_tokens(referer_value);
                 quote! {
-                    referer_header.as_str() == ::std::convert::AsRef::<str>::as_ref(&(#referer_value))
+                    referer_header.as_str() == #value_ref
                 }
             })
             .collect();
         quote! {
-            if #context
-                .get_request()
-                .get_headers()
-                .get(::hyperlane::REFERER)
-                .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
-                .map_or(false, |referer_header: &::std::string::String| {
-                    #(#checks)||*
-                })
-            {
+            if {
+                let __hyperlane_headers: &::hyperlane::RequestHeaders = #context.get_request().get_headers();
+                !__hyperlane_headers.is_empty()
+                    && __hyperlane_headers
+                        .get(::hyperlane::REFERER)
+                        .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
+                        .map_or(false, |referer_header: &::std::string::String| {
+                            #(#checks)||*
+                        })
+            } {
                 return ::hyperlane::Status::Continue;
             }
         }
@@ -14512,17 +16220,18 @@ pub(crate) fn request_body_macro(
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_body
-            .variables
+        let first: &Ident = &multi_body.variables[0];
+        let rest: Vec<proc_macro2::TokenStream> = multi_body.variables[1..]
             .iter()
             .map(|variable: &Ident| {
                 quote! {
-                    let #variable: &::std::vec::Vec<u8> = #new_context.get_request().get_body();
+                    let #variable: &::std::vec::Vec<u8> = #first;
                 }
             })
             .collect();
         quote! {
-            #(#statements)*
+            let #first: &::std::vec::Vec<u8> = #new_context.get_request().get_body();
+            #(#rest)*
         }
     })
 }
@@ -14604,28 +16313,109 @@ pub(crate) fn try_get_attribute_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
+        let preformatted_keys: Vec<Option<String>> = multi_attr
+            .params
+            .iter()
+            .map(|(key_name, _, _): &(Expr, Ident, Type)| try_preformat_external_attr_key(key_name))
+            .collect();
+        let all_preformatted: bool = preformatted_keys
+            .iter()
+            .all(|key_opt: &Option<String>| key_opt.is_some());
+        if all_preformatted && multi_attr.params.len() >= 2 {
+            let tys: Vec<proc_macro2::TokenStream> = multi_attr
+                .params
+                .iter()
+                .map(|(_, _, type_name): &(Expr, Ident, Type)| quote! { Option<#type_name> })
+                .collect();
+            let nones: Vec<proc_macro2::TokenStream> = multi_attr
+                .params
+                .iter()
+                .map(|_: &(Expr, Ident, Type)| quote! { ::core::option::Option::None })
+                .collect();
+            let lookups: Vec<proc_macro2::TokenStream> = multi_attr
+                .params
+                .iter()
+                .zip(preformatted_keys.iter())
+                .map(
+                    |((_, _, type_name), preformatted_opt): (
+                        &(Expr, Ident, Type),
+                        &Option<String>,
+                    )| {
+                        let preformatted: &str = preformatted_opt.as_deref().unwrap_or_default();
+                        quote! {
+                            __hyperlane_attrs
+                                .get(#preformatted)
+                                .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
+                                    __hyperlane_attr.downcast_ref::<#type_name>()
+                                })
+                                .cloned()
+                        }
+                    },
+                )
+                .collect();
+            let bindings: Vec<proc_macro2::TokenStream> = multi_attr
+                .params
+                .iter()
+                .enumerate()
+                .map(
+                    |(idx, (_, variable, type_name)): (usize, &(Expr, Ident, Type))| {
+                        let index: Index = Index::from(idx);
+                        quote! {
+                            let #variable: Option<#type_name> = __hyperlane_attr_tuple.#index;
+                        }
+                    },
+                )
+                .collect();
+            return quote! {
+                let __hyperlane_attr_tuple: (#(#tys),*) = {
+                    let __hyperlane_attrs: &::hyperlane::ThreadSafeAttributeStore = #context.get_attributes();
+                    if __hyperlane_attrs.is_empty() {
+                        (#(#nones),*)
+                    } else {
+                        (#(#lookups),*)
+                    }
+                };
+                #(#bindings)*
+            };
+        }
+        let has_preformatted: bool = preformatted_keys
+            .iter()
+            .any(|key_opt: &Option<String>| key_opt.is_some());
+        let bind_map: proc_macro2::TokenStream = if has_preformatted {
+            quote! {
+                let __hyperlane_attrs: &::hyperlane::ThreadSafeAttributeStore = #context.get_attributes();
+            }
+        } else {
+            quote! {}
+        };
         let statements: Vec<proc_macro2::TokenStream> = multi_attr
             .params
             .iter()
-            .map(|(key_name, variable, type_name): &(Expr, Ident, Type)| {
-                if let Some(preformatted) = try_preformat_external_attr_key(key_name) {
-                    quote! {
-                        let #variable: Option<#type_name> = #context
-                            .get_attributes()
-                            .get(#preformatted)
-                            .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
-                                __hyperlane_attr.downcast_ref::<#type_name>()
-                            })
-                            .cloned();
+            .zip(preformatted_keys.iter())
+            .map(
+                |((key_name, variable, type_name), preformatted_opt): (
+                    &(Expr, Ident, Type),
+                    &Option<String>,
+                )| {
+                    if let Some(preformatted) = preformatted_opt {
+                        quote! {
+                            let #variable: Option<#type_name> = __hyperlane_attrs
+                                .get(#preformatted)
+                                .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
+                                    __hyperlane_attr.downcast_ref::<#type_name>()
+                                })
+                                .cloned();
+                        }
+                    } else {
+                        quote! {
+                            let #variable: Option<#type_name> = #context.try_get_attribute(&#key_name);
+                        }
                     }
-                } else {
-                    quote! {
-                        let #variable: Option<#type_name> = #context.try_get_attribute(&#key_name);
-                    }
-                }
-            })
+                },
+            )
             .collect();
         quote! {
+            #bind_map
             #(#statements)*
         }
     })
@@ -14640,29 +16430,53 @@ pub(crate) fn attribute_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
+        let preformatted_keys: Vec<Option<String>> = multi_attr
+            .params
+            .iter()
+            .map(|(key_name, _, _): &(Expr, Ident, Type)| try_preformat_external_attr_key(key_name))
+            .collect();
+        let has_preformatted: bool = preformatted_keys
+            .iter()
+            .any(|key_opt: &Option<String>| key_opt.is_some());
+        let bind_map: proc_macro2::TokenStream = if has_preformatted {
+            quote! {
+                let __hyperlane_attrs: &::hyperlane::ThreadSafeAttributeStore = #context.get_attributes();
+            }
+        } else {
+            quote! {}
+        };
         let statements: Vec<proc_macro2::TokenStream> = multi_attr
             .params
             .iter()
-            .map(|(key_name, variable, type_name): &(Expr, Ident, Type)| {
-                if let Some(preformatted) = try_preformat_external_attr_key(key_name) {
-                    quote! {
-                        let #variable: #type_name = #context
-                            .get_attributes()
-                            .get(#preformatted)
-                            .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
-                                __hyperlane_attr.downcast_ref::<#type_name>()
-                            })
-                            .cloned()
-                            .unwrap();
+            .zip(preformatted_keys.iter())
+            .map(
+                |((key_name, variable, type_name), preformatted_opt): (
+                    &(Expr, Ident, Type),
+                    &Option<String>,
+                )| {
+                    if let Some(preformatted) = preformatted_opt {
+                        quote! {
+                            let #variable: #type_name = match __hyperlane_attrs
+                                .get(#preformatted)
+                                .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
+                                    __hyperlane_attr.downcast_ref::<#type_name>()
+                                })
+                                .cloned()
+                            {
+                                ::core::option::Option::Some(__hyperlane_val) => __hyperlane_val,
+                                ::core::option::Option::None => #context.get_attribute(&#key_name),
+                            };
+                        }
+                    } else {
+                        quote! {
+                            let #variable: #type_name = #context.get_attribute(&#key_name);
+                        }
                     }
-                } else {
-                    quote! {
-                        let #variable: #type_name = #context.get_attribute(&#key_name);
-                    }
-                }
-            })
+                },
+            )
             .collect();
         quote! {
+            #bind_map
             #(#statements)*
         }
     })
@@ -14678,13 +16492,18 @@ pub(crate) fn attributes_macro(
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_attrs.variables.iter().map(|variable: &Ident| {
-            quote! {
-                let #variable: &::hyperlane::ThreadSafeAttributeStore = #new_context.get_attributes();
-            }
-        }).collect();
+        let first: &Ident = &multi_attrs.variables[0];
+        let rest: Vec<proc_macro2::TokenStream> = multi_attrs.variables[1..]
+            .iter()
+            .map(|variable: &Ident| {
+                quote! {
+                    let #variable: &::hyperlane::ThreadSafeAttributeStore = #first;
+                }
+            })
+            .collect();
         quote! {
-            #(#statements)*
+            let #first: &::hyperlane::ThreadSafeAttributeStore = #new_context.get_attributes();
+            #(#rest)*
         }
     })
 }
@@ -14786,17 +16605,52 @@ pub(crate) fn try_get_route_param_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_param
-            .params
-            .iter()
-            .map(|(key_name, variable): &(Expr, Ident)| {
-                quote! {
-                    let #variable: Option<String> = #context.try_get_route_param(#key_name);
-                }
-            })
-            .collect();
+        if multi_param.params.len() >= 2 {
+            let tys: Vec<proc_macro2::TokenStream> = multi_param
+                .params
+                .iter()
+                .map(|_: &(Expr, Ident)| quote! { Option<String> })
+                .collect();
+            let nones: Vec<proc_macro2::TokenStream> = multi_param
+                .params
+                .iter()
+                .map(|_: &(Expr, Ident)| quote! { ::core::option::Option::None })
+                .collect();
+            let lookups: Vec<proc_macro2::TokenStream> = multi_param
+                .params
+                .iter()
+                .map(|(key_name, _): &(Expr, Ident)| {
+                    let key_ref: proc_macro2::TokenStream = str_ref_expr_tokens(key_name);
+                    quote! { __hyperlane_route_params.get(#key_ref).cloned() }
+                })
+                .collect();
+            let bindings: Vec<proc_macro2::TokenStream> = multi_param
+                .params
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, variable)): (usize, &(Expr, Ident))| {
+                    let index: Index = Index::from(idx);
+                    quote! {
+                        let #variable: Option<String> = __hyperlane_param_tuple.#index;
+                    }
+                })
+                .collect();
+            return quote! {
+                let __hyperlane_param_tuple: (#(#tys),*) = {
+                    let __hyperlane_route_params: &::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #context.get_route_params();
+                    if __hyperlane_route_params.is_empty() {
+                        (#(#nones),*)
+                    } else {
+                        (#(#lookups),*)
+                    }
+                };
+                #(#bindings)*
+            };
+        }
+        let (key_name, variable): &(Expr, Ident) = &multi_param.params[0];
+        let key_ref: proc_macro2::TokenStream = str_ref_expr_tokens(key_name);
         quote! {
-            #(#statements)*
+            let #variable: Option<String> = #context.get_route_params().get(#key_ref).cloned();
         }
     })
 }
@@ -14814,12 +16668,17 @@ pub(crate) fn route_param_macro(
             .params
             .iter()
             .map(|(key_name, variable): &(Expr, Ident)| {
+                let key_ref: proc_macro2::TokenStream = str_ref_expr_tokens(key_name);
                 quote! {
-                    let #variable: String = #context.get_route_param(#key_name);
+                    let #variable: String = match __hyperlane_route_params.get(#key_ref).cloned() {
+                        ::core::option::Option::Some(__hyperlane_val) => __hyperlane_val,
+                        ::core::option::Option::None => #context.get_route_param(#key_name),
+                    };
                 }
             })
             .collect();
         quote! {
+            let __hyperlane_route_params: &::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #context.get_route_params();
             #(#statements)*
         }
     })
@@ -14835,17 +16694,18 @@ pub(crate) fn route_params_macro(
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_route_params
-            .variables
+        let first: &Ident = &multi_route_params.variables[0];
+        let rest: Vec<proc_macro2::TokenStream> = multi_route_params.variables[1..]
             .iter()
             .map(|variable: &Ident| {
                 quote! {
-                    let #variable: &::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #new_context.get_route_params();
+                    let #variable: &::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #first;
                 }
             })
             .collect();
         quote! {
-            #(#statements)*
+            let #first: &::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #new_context.get_route_params();
+            #(#rest)*
         }
     })
 }
@@ -14859,13 +16719,52 @@ pub(crate) fn try_get_request_query_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_query.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: Option<::std::collections::VecDeque<::std::string::String>> = #context.get_request().try_get_query(#key_name);
-            }
-        }).collect();
+        if multi_query.params.len() >= 2 {
+            let tys: Vec<proc_macro2::TokenStream> = multi_query
+                .params
+                .iter()
+                .map(|_: &(Expr, Ident)| quote! { Option<::std::collections::VecDeque<::std::string::String>> })
+                .collect();
+            let nones: Vec<proc_macro2::TokenStream> = multi_query
+                .params
+                .iter()
+                .map(|_: &(Expr, Ident)| quote! { ::core::option::Option::None })
+                .collect();
+            let lookups: Vec<proc_macro2::TokenStream> = multi_query
+                .params
+                .iter()
+                .map(|(key_name, _): &(Expr, Ident)| {
+                    let key_ref: proc_macro2::TokenStream = str_ref_expr_tokens(key_name);
+                    quote! { __hyperlane_querys.get(#key_ref).cloned() }
+                })
+                .collect();
+            let bindings: Vec<proc_macro2::TokenStream> = multi_query
+                .params
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, variable)): (usize, &(Expr, Ident))| {
+                    let index: Index = Index::from(idx);
+                    quote! {
+                        let #variable: Option<::std::collections::VecDeque<::std::string::String>> = __hyperlane_query_tuple.#index;
+                    }
+                })
+                .collect();
+            return quote! {
+                let __hyperlane_query_tuple: (#(#tys),*) = {
+                    let __hyperlane_querys: &::hyperlane::RequestQuerys = #context.get_request().get_querys();
+                    if __hyperlane_querys.is_empty() {
+                        (#(#nones),*)
+                    } else {
+                        (#(#lookups),*)
+                    }
+                };
+                #(#bindings)*
+            };
+        }
+        let (key_name, variable): &(Expr, Ident) = &multi_query.params[0];
+        let key_ref: proc_macro2::TokenStream = str_ref_expr_tokens(key_name);
         quote! {
-            #(#statements)*
+            let #variable: Option<::std::collections::VecDeque<::std::string::String>> = #context.get_request().get_querys().get(#key_ref).cloned();
         }
     })
 }
@@ -14879,12 +16778,22 @@ pub(crate) fn request_query_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_query.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: ::std::collections::VecDeque<::std::string::String> = #context.get_request().get_query(#key_name);
-            }
-        }).collect();
+        let statements: Vec<proc_macro2::TokenStream> = multi_query
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                let key_ref: proc_macro2::TokenStream = str_ref_expr_tokens(key_name);
+                quote! {
+                    let #variable: ::std::collections::VecDeque<::std::string::String> =
+                        match __hyperlane_querys.get(#key_ref).cloned() {
+                            ::core::option::Option::Some(__hyperlane_val) => __hyperlane_val,
+                            ::core::option::Option::None => #context.get_request().get_query(#key_name),
+                        };
+                }
+            })
+            .collect();
         quote! {
+            let __hyperlane_querys: &::hyperlane::RequestQuerys = #context.get_request().get_querys();
             #(#statements)*
         }
     })
@@ -14900,13 +16809,18 @@ pub(crate) fn request_querys_macro(
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_querys.variables.iter().map(|variable: &Ident| {
-            quote! {
-                let #variable: &::hyperlane::RequestQuerys = #new_context.get_request().get_querys();
-            }
-        }).collect();
+        let first: &Ident = &multi_querys.variables[0];
+        let rest: Vec<proc_macro2::TokenStream> = multi_querys.variables[1..]
+            .iter()
+            .map(|variable: &Ident| {
+                quote! {
+                    let #variable: &::hyperlane::RequestQuerys = #first;
+                }
+            })
+            .collect();
         quote! {
-            #(#statements)*
+            let #first: &::hyperlane::RequestQuerys = #new_context.get_request().get_querys();
+            #(#rest)*
         }
     })
 }
@@ -14920,28 +16834,93 @@ pub(crate) fn try_get_request_header_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
+        let lowered_keys: Vec<(proc_macro2::TokenStream, bool)> = multi_header
+            .params
+            .iter()
+            .map(|(key_name, _): &(Expr, Ident)| lower_header_key_tokens(key_name))
+            .collect();
+        let all_static: bool = lowered_keys
+            .iter()
+            .all(|(_, is_static): &(proc_macro2::TokenStream, bool)| *is_static);
+        if all_static && multi_header.params.len() >= 2 {
+            let tys: Vec<proc_macro2::TokenStream> = multi_header
+                .params
+                .iter()
+                .map(|_: &(Expr, Ident)| quote! { Option<::std::string::String> })
+                .collect();
+            let nones: Vec<proc_macro2::TokenStream> = multi_header
+                .params
+                .iter()
+                .map(|_: &(Expr, Ident)| quote! { ::core::option::Option::None })
+                .collect();
+            let lookups: Vec<proc_macro2::TokenStream> = lowered_keys
+                .iter()
+                .map(|(lowered, _): &(proc_macro2::TokenStream, bool)| {
+                    quote! {
+                        __hyperlane_headers
+                            .get(#lowered)
+                            .and_then(|__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| __hyperlane_vals.back().cloned())
+                    }
+                })
+                .collect();
+            let bindings: Vec<proc_macro2::TokenStream> = multi_header
+                .params
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, variable)): (usize, &(Expr, Ident))| {
+                    let index: Index = Index::from(idx);
+                    quote! {
+                        let #variable: Option<::std::string::String> = __hyperlane_hdr_tuple.#index;
+                    }
+                })
+                .collect();
+            return quote! {
+                let __hyperlane_hdr_tuple: (#(#tys),*) = {
+                    let __hyperlane_headers: &::hyperlane::RequestHeaders = #context.get_request().get_headers();
+                    if __hyperlane_headers.is_empty() {
+                        (#(#nones),*)
+                    } else {
+                        (#(#lookups),*)
+                    }
+                };
+                #(#bindings)*
+            };
+        }
+        let has_static: bool = lowered_keys
+            .iter()
+            .any(|(_, is_static): &(proc_macro2::TokenStream, bool)| *is_static);
+        let bind_map: proc_macro2::TokenStream = if has_static {
+            quote! {
+                let __hyperlane_headers: &::hyperlane::RequestHeaders = #context.get_request().get_headers();
+            }
+        } else {
+            quote! {}
+        };
         let statements: Vec<proc_macro2::TokenStream> = multi_header
             .params
             .iter()
-            .map(|(key_name, variable): &(Expr, Ident)| {
-                let (lowered, is_static_lower): (proc_macro2::TokenStream, bool) =
-                    lower_header_key_tokens(key_name);
-                if is_static_lower {
-                    quote! {
-                        let #variable: Option<::std::string::String> = #context
-                            .get_request()
-                            .get_headers()
-                            .get(#lowered)
-                            .and_then(|__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| __hyperlane_vals.back().cloned());
+            .zip(lowered_keys.iter())
+            .map(
+                |((_, variable), (lowered, is_static_lower)): (
+                    &(Expr, Ident),
+                    &(proc_macro2::TokenStream, bool),
+                )| {
+                    if *is_static_lower {
+                        quote! {
+                            let #variable: Option<::std::string::String> = __hyperlane_headers
+                                .get(#lowered)
+                                .and_then(|__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| __hyperlane_vals.back().cloned());
+                        }
+                    } else {
+                        quote! {
+                            let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#lowered);
+                        }
                     }
-                } else {
-                    quote! {
-                        let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#lowered);
-                    }
-                }
-            })
+                },
+            )
             .collect();
         quote! {
+            #bind_map
             #(#statements)*
         }
     })
@@ -14956,20 +16935,35 @@ pub(crate) fn request_header_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
+        let lowered_keys: Vec<(proc_macro2::TokenStream, bool)> = multi_header
+            .params
+            .iter()
+            .map(|(key_name, _): &(Expr, Ident)| lower_header_key_tokens(key_name))
+            .collect();
+        let has_static: bool = lowered_keys
+            .iter()
+            .any(|(_, is_static): &(proc_macro2::TokenStream, bool)| *is_static);
+        let bind_map: proc_macro2::TokenStream = if has_static {
+            quote! {
+                let __hyperlane_headers: &::hyperlane::RequestHeaders = #context.get_request().get_headers();
+            }
+        } else {
+            quote! {}
+        };
         let statements: Vec<proc_macro2::TokenStream> = multi_header
             .params
             .iter()
-            .map(|(key_name, variable): &(Expr, Ident)| {
-                let (lowered, is_static_lower): (proc_macro2::TokenStream, bool) =
-                    lower_header_key_tokens(key_name);
-                if is_static_lower {
+            .zip(lowered_keys.iter())
+            .map(|((_, variable), (lowered, is_static_lower)): (&(Expr, Ident), &(proc_macro2::TokenStream, bool))| {
+                if *is_static_lower {
                     quote! {
-                        let #variable: ::std::string::String = #context
-                            .get_request()
-                            .get_headers()
+                        let #variable: ::std::string::String = match __hyperlane_headers
                             .get(#lowered)
                             .and_then(|__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| __hyperlane_vals.back().cloned())
-                            .unwrap();
+                        {
+                            ::core::option::Option::Some(__hyperlane_val) => __hyperlane_val,
+                            ::core::option::Option::None => #context.get_request().get_header_back(#lowered),
+                        };
                     }
                 } else {
                     quote! {
@@ -14979,6 +16973,7 @@ pub(crate) fn request_header_macro(
             })
             .collect();
         quote! {
+            #bind_map
             #(#statements)*
         }
     })
@@ -14994,15 +16989,171 @@ pub(crate) fn request_headers_macro(
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_headers.variables.iter().map(|variable: &Ident| {
-            quote! {
-                let #variable: &::hyperlane::RequestHeaders = #new_context.get_request().get_headers();
-            }
-        }).collect();
+        let first: &Ident = &multi_headers.variables[0];
+        let rest: Vec<proc_macro2::TokenStream> = multi_headers.variables[1..]
+            .iter()
+            .map(|variable: &Ident| {
+                quote! {
+                    let #variable: &::hyperlane::RequestHeaders = #first;
+                }
+            })
+            .collect();
         quote! {
-            #(#statements)*
+            let #first: &::hyperlane::RequestHeaders = #new_context.get_request().get_headers();
+            #(#rest)*
         }
     })
+}
+pub(crate) fn emit_cookie_extraction(
+    context: &Ident,
+    params: &[(Expr, Ident)],
+    unwrap_missing: bool,
+) -> proc_macro2::TokenStream {
+    if params.len() >= 2 {
+        let count: usize = params.len();
+        let vars: Vec<&Ident> = params
+            .iter()
+            .map(|(_, variable): &(Expr, Ident)| variable)
+            .collect();
+        let tys: Vec<proc_macro2::TokenStream> = params
+            .iter()
+            .map(|_: &(Expr, Ident)| {
+                if unwrap_missing {
+                    quote! { ::std::string::String }
+                } else {
+                    quote! { Option<::std::string::String> }
+                }
+            })
+            .collect();
+        let empty_vals: Vec<proc_macro2::TokenStream> = params
+            .iter()
+            .map(|(key_name, _): &(Expr, Ident)| {
+                if unwrap_missing {
+                    quote! { #context.get_request().get_cookie(#key_name) }
+                } else {
+                    quote! { ::core::option::Option::None }
+                }
+            })
+            .collect();
+        let key_inits: Vec<proc_macro2::TokenStream> = params
+            .iter()
+            .map(|(key_name, _): &(Expr, Ident)| str_ref_expr_tokens(key_name))
+            .collect();
+        let fast_maps: Vec<proc_macro2::TokenStream> = params
+            .iter()
+            .enumerate()
+            .map(|(idx, (key_name, _)): (usize, &(Expr, Ident))| {
+                if unwrap_missing {
+                    quote! {
+                        match __hyperlane_found[#idx] {
+                            ::core::option::Option::Some(__hyperlane_val) => {
+                                ::std::borrow::ToOwned::to_owned(__hyperlane_val)
+                            }
+                            ::core::option::Option::None => #context.get_request().get_cookie(#key_name),
+                        }
+                    }
+                } else {
+                    quote! {
+                        __hyperlane_found[#idx].map(::std::borrow::ToOwned::to_owned)
+                    }
+                }
+            })
+            .collect();
+        let slow_takes: Vec<proc_macro2::TokenStream> = params
+            .iter()
+            .enumerate()
+            .map(|(idx, (key_name, _)): (usize, &(Expr, Ident))| {
+                if unwrap_missing {
+                    quote! {
+                        match __hyperlane_cookie_slots[#idx].take() {
+                            ::core::option::Option::Some(__hyperlane_val) => __hyperlane_val,
+                            ::core::option::Option::None => #context.get_request().get_cookie(#key_name),
+                        }
+                    }
+                } else {
+                    quote! { __hyperlane_cookie_slots[#idx].take() }
+                }
+            })
+            .collect();
+        return quote! {
+            let (#(#vars),*): (#(#tys),*) = {
+                let __hyperlane_headers: &::hyperlane::RequestHeaders = #context.get_request().get_headers();
+                if __hyperlane_headers.is_empty() {
+                    (#(#empty_vals),*)
+                } else if let ::core::option::Option::Some(__hyperlane_vals) = __hyperlane_headers.get(::hyperlane::COOKIE) {
+                    let __hyperlane_keys: [&str; #count] = [#(#key_inits),*];
+                    if __hyperlane_vals.len() == 1 {
+                        let __hyperlane_found: [::core::option::Option<&str>; #count] =
+                            ::hyperlane::Cookie::find_values(&__hyperlane_vals[0], __hyperlane_keys);
+                        (#(#fast_maps),*)
+                    } else {
+                        let mut __hyperlane_cookie_slots: [::core::option::Option<::std::string::String>; #count] =
+                            [const { ::core::option::Option::None }; #count];
+                        let mut __hyperlane_remaining: usize = #count;
+                        for __hyperlane_hdr in __hyperlane_vals {
+                            let __hyperlane_found: [::core::option::Option<&str>; #count] =
+                                ::hyperlane::Cookie::find_values(__hyperlane_hdr, __hyperlane_keys);
+                            let mut __hyperlane_k_idx: usize = 0;
+                            while __hyperlane_k_idx < #count {
+                                if __hyperlane_cookie_slots[__hyperlane_k_idx].is_none()
+                                    && let ::core::option::Option::Some(__hyperlane_val) = __hyperlane_found[__hyperlane_k_idx]
+                                {
+                                    __hyperlane_cookie_slots[__hyperlane_k_idx] =
+                                        ::core::option::Option::Some(::std::borrow::ToOwned::to_owned(__hyperlane_val));
+                                    __hyperlane_remaining -= 1;
+                                }
+                                __hyperlane_k_idx += 1;
+                            }
+                            if __hyperlane_remaining == 0 {
+                                break;
+                            }
+                        }
+                        (#(#slow_takes),*)
+                    }
+                } else {
+                    (#(#empty_vals),*)
+                }
+            };
+        };
+    }
+    let (key_name, variable): &(Expr, Ident) = &params[0];
+    let key_ref: proc_macro2::TokenStream = str_ref_expr_tokens(key_name);
+    let lookup_expr: proc_macro2::TokenStream = quote! {
+        #context
+            .get_request()
+            .get_headers()
+            .get(::hyperlane::COOKIE)
+            .and_then(|__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| {
+                let __hyperlane_key: &str = #key_ref;
+                if __hyperlane_vals.len() == 1 {
+                    ::hyperlane::Cookie::find_value(&__hyperlane_vals[0], __hyperlane_key)
+                } else {
+                    let mut __hyperlane_match: ::core::option::Option<&str> = ::core::option::Option::None;
+                    for __hyperlane_hdr in __hyperlane_vals {
+                        if let ::core::option::Option::Some(__hyperlane_val) =
+                            ::hyperlane::Cookie::find_value(__hyperlane_hdr, __hyperlane_key)
+                        {
+                            __hyperlane_match = ::core::option::Option::Some(__hyperlane_val);
+                            break;
+                        }
+                    }
+                    __hyperlane_match
+                }
+            })
+            .map(::std::borrow::ToOwned::to_owned)
+    };
+    if unwrap_missing {
+        quote! {
+            let #variable: ::std::string::String = match #lookup_expr {
+                ::core::option::Option::Some(__hyperlane_val) => __hyperlane_val,
+                ::core::option::Option::None => #context.get_request().get_cookie(#key_name),
+            };
+        }
+    } else {
+        quote! {
+            let #variable: Option<::std::string::String> = #lookup_expr;
+        }
+    }
 }
 pub(crate) fn try_get_request_cookie_macro(
     attr: proc_macro2::TokenStream,
@@ -15014,65 +17165,7 @@ pub(crate) fn try_get_request_cookie_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
-        if multi_cookie.params.len() >= 2 {
-            let count: usize = multi_cookie.params.len();
-            let key_inits: Vec<proc_macro2::TokenStream> = multi_cookie
-                .params
-                .iter()
-                .map(|(key_name, _): &(Expr, Ident)| {
-                    quote! { ::core::convert::AsRef::<str>::as_ref(&#key_name) }
-                })
-                .collect();
-            let bindings: Vec<proc_macro2::TokenStream> = multi_cookie
-                .params
-                .iter()
-                .enumerate()
-                .map(|(idx, (_, variable)): (usize, &(Expr, Ident))| {
-                    quote! {
-                        let #variable: Option<::std::string::String> = __hyperlane_cookie_slots[#idx].take();
-                    }
-                })
-                .collect();
-            return quote! {
-                let mut __hyperlane_cookie_slots: [Option<::std::string::String>; #count] =
-                    [const { None }; #count];
-                if let Some(__hyperlane_vals) = #context.get_request().get_headers().get(::hyperlane::COOKIE) {
-                    let __hyperlane_keys: [&str; #count] = [#(#key_inits),*];
-                    let mut __hyperlane_remaining: usize = #count;
-                    for __hyperlane_hdr in __hyperlane_vals {
-                        let __hyperlane_found: [Option<&str>; #count] =
-                            ::hyperlane::Cookie::find_values(__hyperlane_hdr, __hyperlane_keys);
-                        let mut __hyperlane_k_idx: usize = 0;
-                        while __hyperlane_k_idx < #count {
-                            if __hyperlane_cookie_slots[__hyperlane_k_idx].is_none()
-                                && let Some(__hyperlane_val) = __hyperlane_found[__hyperlane_k_idx]
-                            {
-                                __hyperlane_cookie_slots[__hyperlane_k_idx] =
-                                    Some(::std::borrow::ToOwned::to_owned(__hyperlane_val));
-                                __hyperlane_remaining -= 1;
-                            }
-                            __hyperlane_k_idx += 1;
-                        }
-                        if __hyperlane_remaining == 0 {
-                            break;
-                        }
-                    }
-                }
-                #(#bindings)*
-            };
-        }
-        let statements: Vec<proc_macro2::TokenStream> = multi_cookie
-            .params
-            .iter()
-            .map(|(key_name, variable): &(Expr, Ident)| {
-                quote! {
-                    let #variable: Option<::std::string::String> = #context.get_request().try_get_cookie(#key_name);
-                }
-            })
-            .collect();
-        quote! {
-            #(#statements)*
-        }
+        emit_cookie_extraction(context, &multi_cookie.params, false)
     })
 }
 pub(crate) fn request_cookie_macro(
@@ -15085,65 +17178,7 @@ pub(crate) fn request_cookie_macro(
         Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
-        if multi_cookie.params.len() >= 2 {
-            let count: usize = multi_cookie.params.len();
-            let key_inits: Vec<proc_macro2::TokenStream> = multi_cookie
-                .params
-                .iter()
-                .map(|(key_name, _): &(Expr, Ident)| {
-                    quote! { ::core::convert::AsRef::<str>::as_ref(&#key_name) }
-                })
-                .collect();
-            let bindings: Vec<proc_macro2::TokenStream> = multi_cookie
-                .params
-                .iter()
-                .enumerate()
-                .map(|(idx, (_, variable)): (usize, &(Expr, Ident))| {
-                    quote! {
-                        let #variable: ::std::string::String = __hyperlane_cookie_slots[#idx].take().unwrap_or_default();
-                    }
-                })
-                .collect();
-            return quote! {
-                let mut __hyperlane_cookie_slots: [Option<::std::string::String>; #count] =
-                    [const { None }; #count];
-                if let Some(__hyperlane_vals) = #context.get_request().get_headers().get(::hyperlane::COOKIE) {
-                    let __hyperlane_keys: [&str; #count] = [#(#key_inits),*];
-                    let mut __hyperlane_remaining: usize = #count;
-                    for __hyperlane_hdr in __hyperlane_vals {
-                        let __hyperlane_found: [Option<&str>; #count] =
-                            ::hyperlane::Cookie::find_values(__hyperlane_hdr, __hyperlane_keys);
-                        let mut __hyperlane_k_idx: usize = 0;
-                        while __hyperlane_k_idx < #count {
-                            if __hyperlane_cookie_slots[__hyperlane_k_idx].is_none()
-                                && let Some(__hyperlane_val) = __hyperlane_found[__hyperlane_k_idx]
-                            {
-                                __hyperlane_cookie_slots[__hyperlane_k_idx] =
-                                    Some(::std::borrow::ToOwned::to_owned(__hyperlane_val));
-                                __hyperlane_remaining -= 1;
-                            }
-                            __hyperlane_k_idx += 1;
-                        }
-                        if __hyperlane_remaining == 0 {
-                            break;
-                        }
-                    }
-                }
-                #(#bindings)*
-            };
-        }
-        let statements: Vec<proc_macro2::TokenStream> = multi_cookie
-            .params
-            .iter()
-            .map(|(key_name, variable): &(Expr, Ident)| {
-                quote! {
-                    let #variable: ::std::string::String = #context.get_request().get_cookie(#key_name);
-                }
-            })
-            .collect();
-        quote! {
-            #(#statements)*
-        }
+        emit_cookie_extraction(context, &multi_cookie.params, true)
     })
 }
 pub(crate) fn request_cookies_macro(
@@ -15183,13 +17218,18 @@ pub(crate) fn request_version_macro(
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_version.variables.iter().map(|variable: &Ident| {
-            quote! {
-                let #variable: &::hyperlane::HttpVersion = #new_context.get_request().get_version();
-            }
-        }).collect();
+        let first: &Ident = &multi_version.variables[0];
+        let rest: Vec<proc_macro2::TokenStream> = multi_version.variables[1..]
+            .iter()
+            .map(|variable: &Ident| {
+                quote! {
+                    let #variable: &::hyperlane::HttpVersion = #first;
+                }
+            })
+            .collect();
         quote! {
-            #(#statements)*
+            let #first: &::hyperlane::HttpVersion = #new_context.get_request().get_version();
+            #(#rest)*
         }
     })
 }
@@ -15204,17 +17244,18 @@ pub(crate) fn request_path_macro(
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_path
-            .variables
+        let first: &Ident = &multi_path.variables[0];
+        let rest: Vec<proc_macro2::TokenStream> = multi_path.variables[1..]
             .iter()
             .map(|variable: &Ident| {
                 quote! {
-                    let #variable: &::std::string::String = #new_context.get_request().get_path();
+                    let #variable: &::std::string::String = #first;
                 }
             })
             .collect();
         quote! {
-            #(#statements)*
+            let #first: &::std::string::String = #new_context.get_request().get_path();
+            #(#rest)*
         }
     })
 }
@@ -15339,8 +17380,9 @@ pub(crate) fn host_macro(
             .host_values
             .iter()
             .map(|host_value: &Expr| {
+                let value_ref: proc_macro2::TokenStream = str_ref_expr_tokens(host_value);
                 quote! {
-                    __hyperlane_host.eq_ignore_ascii_case(::std::convert::AsRef::<str>::as_ref(&(#host_value)))
+                    __hyperlane_host.eq_ignore_ascii_case(#value_ref)
                 }
             })
             .collect();
@@ -15368,8 +17410,9 @@ pub(crate) fn reject_host_macro(
             .host_values
             .iter()
             .map(|host_value: &Expr| {
+                let value_ref: proc_macro2::TokenStream = str_ref_expr_tokens(host_value);
                 quote! {
-                    __hyperlane_host.eq_ignore_ascii_case(::std::convert::AsRef::<str>::as_ref(&(#host_value)))
+                    __hyperlane_host.eq_ignore_ascii_case(#value_ref)
                 }
             })
             .collect();
@@ -15977,6 +18020,47 @@ fn test_chunked_decoder_and_parser_edge_branches() {
             .get("x-fourteen-chr")
             .map(String::as_str),
         Some("1")
+    );
+    let long_lo: String = "x-".to_owned() + &"a".repeat(66);
+    let long_up: String = "X-".to_owned() + &"B".repeat(66);
+    let long_utf8: String = "x-".to_owned() + &"c".repeat(66);
+    let long_bad: String = "x-".to_owned() + &"d".repeat(66);
+    let long_empty: String = "x-".to_owned() + &"e".repeat(66);
+    let mut long_wire: Vec<u8> = Vec::new();
+    long_wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nConnection: Upgrade, Close\r\n");
+    long_wire.extend_from_slice(format!("{long_lo}: 1\r\n").as_bytes());
+    long_wire.extend_from_slice(format!("{long_up}: 2\r\n").as_bytes());
+    long_wire.extend_from_slice(format!("{long_utf8}: café\r\n").as_bytes());
+    long_wire.extend_from_slice(long_bad.as_bytes());
+    long_wire.extend_from_slice(b": \xff\r\n");
+    long_wire.extend_from_slice(format!("{long_empty}:\r\nContent-Length: 0\r\n\r\n").as_bytes());
+    let parsed_long: ParsedFinalHead =
+        parse_final_response_head(&long_wire, long_wire.len(), false)
+            .unwrap()
+            .unwrap();
+    assert!(!parsed_long.allows_keep_alive);
+    assert_eq!(
+        parsed_long.headers.get(&long_lo).map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        parsed_long
+            .headers
+            .get(&long_up.to_ascii_lowercase())
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        parsed_long.headers.get(&long_utf8).map(String::as_str),
+        Some("café")
+    );
+    assert!(!parsed_long.headers.contains_key(&long_bad));
+    assert!(!parsed_long.headers.contains_key(&long_empty));
+    let long_interim: String = format!("HTTP/1.1 100 Continue\r\n{long_lo}: 1\r\n\r\n");
+    assert!(
+        parse_final_response_head(long_interim.as_bytes(), long_interim.len(), false)
+            .unwrap()
+            .is_none()
     );
 }
 ```
@@ -17464,6 +19548,16 @@ fn test_byte_constants() {
     assert_eq!(COLON_U8, b':');
     assert_eq!(BR_BYTES, b"\n");
     assert_eq!(HTTP_BR_BYTES, b"\r\n");
+}
+#[test]
+fn test_parse_url_fast_ipv4_edge_cases() {
+    assert!(parse_url_fast("http://127.0.0.1:8080/ok").is_some());
+    assert!(parse_url_fast("http://0.0.0.0/zero").is_some());
+    assert!(parse_url_fast("http://01.2.3.4/leading-zero").is_none());
+    assert!(parse_url_fast("http://999.1.1.1/overflow").is_none());
+    assert!(parse_url_fast("http://1000.1.1.1/four-digits").is_none());
+    assert!(parse_url_fast("http://1.2.3/short").is_none());
+    assert!(parse_url_fast("http://1.2.3.4.5/long").is_none());
 }
 ```
 # Path: hyperlane/request/tests/client/mod.rs
@@ -23321,6 +25415,18 @@ pub(crate) const HEADER_NAME_TOKEN_TABLE: [bool; 256] = {
     }
     table
 };
+pub(crate) const HEADER_NAME_LOWER_TABLE: [u8; 256] = {
+    let mut table: [u8; 256] = [0; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        if HEADER_NAME_TOKEN_TABLE[i] {
+            table[i] = (i as u8).to_ascii_lowercase();
+        }
+        i += 1;
+    }
+    table
+};
+pub(crate) const STACK_RESP_HEADER_KEY_LIMIT: usize = 64;
 pub(crate) const INVALID_REQUEST_HEADER: &str = "Invalid HTTP request header";
 pub(crate) const MAX_RESPONSE_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
@@ -23973,6 +26079,7 @@ pub(crate) fn parse_final_response_head(
     } else {
         new_response_headers()
     };
+    let mut lower_buf: [u8; STACK_RESP_HEADER_KEY_LIMIT] = [0u8; STACK_RESP_HEADER_KEY_LIMIT];
     while pos < headers_bytes.len() {
         let end: usize = find_crlf(headers_bytes, pos).unwrap_or(headers_bytes.len());
         let line: &[u8] = &headers_bytes[pos..end];
@@ -23982,14 +26089,17 @@ pub(crate) fn parse_final_response_head(
         let mut separator: usize = line.len();
         let mut has_upper: bool = false;
         for (scan_idx, &byte) in line.iter().enumerate() {
-            if byte == COLON_U8 {
-                separator = scan_idx;
-                break;
-            }
-            if !HEADER_NAME_TOKEN_TABLE[usize::from(byte)] {
+            let lowered: u8 = HEADER_NAME_LOWER_TABLE[usize::from(byte)];
+            if lowered == 0 {
+                if byte == COLON_U8 {
+                    separator = scan_idx;
+                    break;
+                }
                 return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
             }
-            if byte.is_ascii_uppercase() {
+            if scan_idx < STACK_RESP_HEADER_KEY_LIMIT {
+                lower_buf[scan_idx] = lowered;
+            } else if lowered != byte {
                 has_upper = true;
             }
         }
@@ -24002,38 +26112,65 @@ pub(crate) fn parse_final_response_head(
             return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
         };
         let trimmed_value: &[u8] = raw_value.trim_ascii();
-        match name.len() {
-            14 if !is_head && name.eq_ignore_ascii_case(cl_name) => {
-                if cl_raw.is_some() {
-                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        if separator <= STACK_RESP_HEADER_KEY_LIMIT {
+            let lower_name: &[u8] = &lower_buf[..separator];
+            match separator {
+                14 if !is_head && lower_name == cl_name => {
+                    if cl_raw.is_some() {
+                        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                    }
+                    cl_raw = Some(trimmed_value);
                 }
-                cl_raw = Some(trimmed_value);
-            }
-            17 if !is_head && name.eq_ignore_ascii_case(te_name) => {
-                if te_raw.is_some() {
-                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                17 if !is_head && lower_name == te_name => {
+                    if te_raw.is_some() {
+                        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                    }
+                    te_raw = Some(trimmed_value);
                 }
-                te_raw = Some(trimmed_value);
-            }
-            8 if is_redirect_status && name.eq_ignore_ascii_case(loc_name) => {
-                if loc_raw.is_some() {
-                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                8 if is_redirect_status && lower_name == loc_name => {
+                    if loc_raw.is_some() {
+                        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                    }
+                    loc_raw = Some(trimmed_value);
                 }
-                loc_raw = Some(trimmed_value);
-            }
-            10 if !is_interim && name.eq_ignore_ascii_case(conn_name) => {
-                for token in trimmed_value.split(|b: &u8| *b == COMMA_U8) {
-                    let tok: &[u8] = token.trim_ascii();
-                    if tok.eq_ignore_ascii_case(CLOSE.as_bytes()) {
-                        saw_close = true;
-                    } else if tok.eq_ignore_ascii_case(KEEP_ALIVE.as_bytes()) {
+                10 if !is_interim && lower_name == conn_name => {
+                    if trimmed_value == KEEP_ALIVE.as_bytes() {
                         saw_keep_alive = true;
+                    } else if trimmed_value == CLOSE.as_bytes() {
+                        saw_close = true;
+                    } else {
+                        for token in trimmed_value.split(|b: &u8| *b == COMMA_U8) {
+                            let tok: &[u8] = token.trim_ascii();
+                            if tok.eq_ignore_ascii_case(CLOSE.as_bytes()) {
+                                saw_close = true;
+                            } else if tok.eq_ignore_ascii_case(KEEP_ALIVE.as_bytes()) {
+                                saw_keep_alive = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !is_interim && separator + 1 < line.len() {
+                let val_opt: Option<&str> = if is_ascii_val {
+                    Some(unsafe { from_utf8_unchecked(trimmed_value) })
+                } else {
+                    from_utf8(trimmed_value).ok()
+                };
+                if let Some(val_str) = val_opt {
+                    let lower_key: &str = unsafe { from_utf8_unchecked(lower_name) };
+                    if separator == SET_COOKIE.len()
+                        && lower_key == SET_COOKIE
+                        && let Some(existing) = headers.get_mut(SET_COOKIE)
+                    {
+                        existing.push(SET_COOKIE_DELIMITER);
+                        existing.push_str(val_str);
+                    } else {
+                        headers.insert(lower_key.to_owned(), val_str.to_owned());
                     }
                 }
             }
-            _ => {}
-        }
-        if !is_interim && separator + 1 < line.len() {
+        } else if !is_interim && separator + 1 < line.len() {
             let val_opt: Option<&str> = if is_ascii_val {
                 Some(unsafe { from_utf8_unchecked(trimmed_value) })
             } else {
@@ -24046,14 +26183,7 @@ pub(crate) fn parse_final_response_head(
                 } else {
                     key_str.to_ascii_lowercase()
                 };
-                if key_owned == SET_COOKIE
-                    && let Some(existing) = headers.get_mut(SET_COOKIE)
-                {
-                    existing.push(SET_COOKIE_DELIMITER);
-                    existing.push_str(val_str);
-                } else {
-                    headers.insert(key_owned, val_str.to_owned());
-                }
+                headers.insert(key_owned, val_str.to_owned());
             }
         }
         if end == headers_bytes.len() {
@@ -25376,10 +27506,7 @@ impl HttpRequest {
             {
                 (cached, true)
             } else {
-                (
-                    self.open_sync_stream(host.to_owned(), port, is_https)?,
-                    false,
-                )
+                (self.open_sync_stream(host, port, is_https)?, false)
             };
             let write_res: Result<(), RequestError> = stream
                 .write_all(request_bytes)
@@ -25604,7 +27731,7 @@ impl HttpRequest {
                 (cached, true)
             } else {
                 (
-                    Box::pin(self.open_async_stream(host.to_owned(), port, is_https)).await?,
+                    Box::pin(self.open_async_stream(host, port, is_https)).await?,
                     false,
                 )
             };
@@ -25736,19 +27863,22 @@ impl HttpRequest {
     }
     fn open_sync_stream(
         &self,
-        host: String,
+        host: &str,
         port: u16,
         is_https: bool,
     ) -> Result<SyncClientTransport, RequestError> {
         if let Some(proxy) = self.get_config().proxy_ref() {
-            return Ok(SyncClientTransport::Proxy(
-                self.open_sync_proxy_stream(host, port, is_https, proxy)?,
-            ));
+            return Ok(SyncClientTransport::Proxy(self.open_sync_proxy_stream(
+                host.to_owned(),
+                port,
+                is_https,
+                proxy,
+            )?));
         }
-        let tcp: TcpStream = self.connect_sync_tcp(&host, port)?;
+        let tcp: TcpStream = self.connect_sync_tcp(host, port)?;
         if is_https {
             let tls_cfg: Arc<ClientConfig> = self.tls_client_config();
-            let dns: ServerName<'static> = Self::server_name_for_host(&host)?;
+            let dns: ServerName<'static> = Self::server_name_for_host(host)?;
             let session: ClientConnection =
                 ClientConnection::new(tls_cfg, dns).map_err(Self::map_request_error)?;
             Ok(SyncClientTransport::Tls(Box::new(StreamOwned::new(
@@ -25988,20 +28118,20 @@ impl HttpRequest {
     }
     async fn open_async_stream(
         &self,
-        host: String,
+        host: &str,
         port: u16,
         is_https: bool,
     ) -> Result<AsyncClientTransport, RequestError> {
         if let Some(proxy) = self.get_config().proxy_ref() {
             return Ok(AsyncClientTransport::Proxy(
-                self.open_async_proxy_stream(host, port, is_https, proxy, false)
+                self.open_async_proxy_stream(host.to_owned(), port, is_https, proxy, false)
                     .await?,
             ));
         }
-        let tcp: tokio::net::TcpStream = self.connect_async_tcp(&host, port).await?;
+        let tcp: tokio::net::TcpStream = self.connect_async_tcp(host, port).await?;
         if is_https {
             let connector: TlsConnector = TlsConnector::from(self.tls_client_config());
-            let dns: ServerName<'static> = Self::server_name_for_host(&host)?;
+            let dns: ServerName<'static> = Self::server_name_for_host(host)?;
             let tls: TlsStream<tokio::net::TcpStream> = connector
                 .connect(dns, tcp)
                 .await
@@ -26985,6 +29115,10 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
     let mut prev: u8 = 0;
     let mut all_numeric_or_dot: bool = true;
     let mut last_label_start: usize = 0;
+    let mut ipv4_dots: u8 = 0;
+    let mut ipv4_val: u16 = 0;
+    let mut ipv4_digits: u8 = 0;
+    let mut ipv4_ok: bool = true;
     for (idx, &byte) in host_bytes.iter().enumerate() {
         let ok: bool = byte.is_ascii_lowercase()
             || byte.is_ascii_digit()
@@ -26997,18 +29131,33 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
             if prev == POINT_U8 || prev == HYPHEN_U8 {
                 return None;
             }
+            ipv4_dots = ipv4_dots.saturating_add(1);
+            ipv4_val = 0;
+            ipv4_digits = 0;
             last_label_start = idx + 1;
-        }
-        if byte == HYPHEN_U8 && prev == POINT_U8 {
-            return None;
-        }
-        if !byte.is_ascii_digit() && byte != POINT_U8 {
+        } else if byte == HYPHEN_U8 {
+            if prev == POINT_U8 {
+                return None;
+            }
+            all_numeric_or_dot = false;
+        } else if byte.is_ascii_digit() {
+            if ipv4_digits == 1 && ipv4_val == 0 {
+                ipv4_ok = false;
+            }
+            ipv4_val = ipv4_val
+                .saturating_mul(10)
+                .saturating_add(u16::from(byte - ZERO_STR_U8));
+            ipv4_digits = ipv4_digits.saturating_add(1);
+            if ipv4_digits > 3 || ipv4_val > 255 {
+                ipv4_ok = false;
+            }
+        } else {
             all_numeric_or_dot = false;
         }
         prev = byte;
     }
     if all_numeric_or_dot {
-        if host.parse::<Ipv4Addr>().is_err() {
+        if !ipv4_ok || ipv4_dots != 3 {
             return None;
         }
     } else if host_bytes[last_label_start].is_ascii_digit()
@@ -30518,6 +32667,160 @@ fn response_build_into_head_into_fast_and_slow_wire_paths() {
         assert!(!v_out.is_empty());
     }
 }
+#[test]
+fn response_fast_paths_and_one_pass_headers_full_coverage() {
+    let mut r_empty: Response = Response::default();
+    let mut out_zero: Vec<u8> = Vec::new();
+    r_empty.build_into(&mut out_zero);
+    assert!(String::from_utf8_lossy(&out_zero).contains("content-length:0\r\n"));
+    let mut r_small: Response = Response::default();
+    r_small.set_body(b"hi");
+    let mut out_small: Vec<u8> = Vec::with_capacity(256);
+    r_small.build_into(&mut out_small);
+    assert!(String::from_utf8_lossy(&out_small).contains("content-length:2\r\n"));
+    let mut r_two: Response = Response::default();
+    r_two.set_body(b"0123456789ab");
+    let mut out_two: Vec<u8> = Vec::new();
+    r_two.build_into(&mut out_two);
+    assert!(String::from_utf8_lossy(&out_two).contains("content-length:12\r\n"));
+    let mut r_big: Response = Response::default();
+    r_big.set_body(vec![b'a'; 128]);
+    let mut out_big: Vec<u8> = Vec::new();
+    r_big.build_into(&mut out_big);
+    assert!(String::from_utf8_lossy(&out_big).contains("content-length:128\r\n"));
+    let mut r_h2: Response = Response::default();
+    r_h2.set_version(HttpVersion::Http2)
+        .set_body(b"0123456789ab");
+    let mut out_h2: Vec<u8> = Vec::with_capacity(256);
+    r_h2.build_into(&mut out_h2);
+    assert!(String::from_utf8_lossy(&out_h2).starts_with("HTTP/2 200 OK\r\n"));
+    let mut r_status: Response = Response::default();
+    r_status.set_status_code(201).set_body(b"ok");
+    let mut out_201: Vec<u8> = Vec::with_capacity(256);
+    r_status.build_into(&mut out_201);
+    assert!(String::from_utf8_lossy(&out_201).starts_with("HTTP/1.1 201 Created\r\n"));
+    let mut r_headers: Response = Response::default();
+    r_headers.set_header(CONNECTION, CLOSE);
+    r_headers.set_header(CONTENT_TYPE, "application/json");
+    r_headers.set_header(CONTENT_ENCODING, GZIP);
+    r_headers.set_header("x-10-chars", "v1");
+    r_headers.set_header("x-12-headers", "v2");
+    r_headers.set_header("x-16-header-name", "v3");
+    r_headers.set_header("x-17-header-names", "v4");
+    r_headers.set_header("x-14-header-nm", "v".repeat(256));
+    r_headers
+        .get_mut_headers()
+        .insert("x-empty".to_string(), VecDeque::new());
+    r_headers.get_mut_headers().insert(
+        "ab\x01".to_string(),
+        VecDeque::from(["bad-short-key".to_string()]),
+    );
+    r_headers.get_mut_headers().insert(
+        "abcd\x01".to_string(),
+        VecDeque::from(["bad-tail-key".to_string()]),
+    );
+    r_headers.get_mut_headers().insert(
+        "x-bad-val".to_string(),
+        VecDeque::from(["ok\r\nbad".to_string()]),
+    );
+    r_headers.set_body(b"compressed-body-payload");
+    let mut out_hdr: Vec<u8> = Vec::with_capacity(1);
+    r_headers.build_into(&mut out_hdr);
+    let hdr_text: String = String::from_utf8_lossy(&out_hdr).into_owned();
+    assert!(hdr_text.contains("connection:close\r\n"));
+    assert!(!hdr_text.contains("bad-short-key"));
+    assert!(!hdr_text.contains("bad-tail-key"));
+    assert!(!hdr_text.contains("x-bad-val"));
+    let mut r_raw_cl: Response = Response::default();
+    r_raw_cl.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["99".to_string()]),
+    );
+    r_raw_cl.set_body(b"abc");
+    let mut out_raw_cl: Vec<u8> = Vec::with_capacity(256);
+    r_raw_cl.build_into(&mut out_raw_cl);
+    assert!(String::from_utf8_lossy(&out_raw_cl).contains("content-length:3\r\n"));
+    let mut r_sse_short: Response = Response::default();
+    r_sse_short.set_header(CONTENT_TYPE, "text/plain");
+    r_sse_short.set_body(b"a");
+    let mut out_sse_short: Vec<u8> = Vec::with_capacity(256);
+    r_sse_short.build_into(&mut out_sse_short);
+    assert!(String::from_utf8_lossy(&out_sse_short).contains("content-length:1\r\n"));
+    let mut r_batch: Response = Response::default();
+    r_batch.set_headers_batch(&[
+        ("x-a", "1"),
+        ("x-a", "2"),
+        ("bad key", "3"),
+        ("content-length", "99"),
+        ("x-fourteen-chr", "ok"),
+        ("x-b", "bad\r\n"),
+    ]);
+    assert_eq!(r_batch.try_get_header_front("x-a").as_deref(), Some("2"));
+    assert_eq!(
+        r_batch.try_get_header_front("x-fourteen-chr").as_deref(),
+        Some("ok")
+    );
+    assert!(!r_batch.has_header("content-length"));
+    assert!(!r_batch.has_header("x-b"));
+    r_batch.set_headers_batch(&[("x-a", "3"), ("x-c", "4")]);
+    assert_eq!(r_batch.try_get_header_front("x-a").as_deref(), Some("3"));
+    assert_eq!(r_batch.try_get_header_front("x-c").as_deref(), Some("4"));
+    let mut r_tail_grow: Response = Response::default();
+    r_tail_grow.set_header("x-grow", "1");
+    r_tail_grow.set_body(vec![b'z'; 64]);
+    let mut out_tight: Vec<u8> = Vec::with_capacity(32);
+    r_tail_grow.build_into(&mut out_tight);
+    assert!(out_tight.ends_with(&[b'z'; 64]));
+    let mut r_unk_enc: Response = Response::default();
+    r_unk_enc.set_header(CONTENT_ENCODING, "custom-unknown");
+    r_unk_enc.set_body(b"raw");
+    let mut out_unk: Vec<u8> = Vec::with_capacity(256);
+    r_unk_enc.build_into(&mut out_unk);
+    assert!(out_unk.ends_with(b"raw"));
+    let mut r_empty_body_hdr: Response = Response::default();
+    r_empty_body_hdr.set_header("x-empty-body", "1");
+    let mut out_ebh: Vec<u8> = Vec::with_capacity(256);
+    r_empty_body_hdr.build_into(&mut out_ebh);
+    assert!(String::from_utf8_lossy(&out_ebh).contains("content-length:0\r\n"));
+    let mut r_custom_phrase: Response = Response::default();
+    r_custom_phrase.set_reason_phrase("Custom").set_body(b"ok");
+    let mut out_cp: Vec<u8> = Vec::with_capacity(256);
+    r_custom_phrase.build_into(&mut out_cp);
+    assert!(String::from_utf8_lossy(&out_cp).starts_with("HTTP/1.1 200 Custom\r\n"));
+    let mut r_big_hdr: Response = Response::default();
+    r_big_hdr.set_header("x-big", "a".repeat(300));
+    let mut out_bh: Vec<u8> = Vec::new();
+    r_big_hdr.build_into(&mut out_bh);
+    assert!(out_bh.len() > 300);
+    let mut r_tail_overflow: Response = Response::default();
+    r_tail_overflow.set_header("x-mid", "b".repeat(175));
+    r_tail_overflow.set_body(b"0123456789012345678901234567890123456789");
+    let mut out_to: Vec<u8> = Vec::new();
+    r_tail_overflow.build_into(&mut out_to);
+    assert!(out_to.ends_with(b"0123456789012345678901234567890123456789"));
+    let mut r_cl_te_gz: Response = Response::default();
+    r_cl_te_gz.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["99".to_string()]),
+    );
+    r_cl_te_gz.set_header(TRANSFER_ENCODING, CHUNKED);
+    r_cl_te_gz.set_header(CONTENT_ENCODING, GZIP);
+    r_cl_te_gz.set_body(b"gzip-chunked-fallback");
+    let mut out_cl_te_gz: Vec<u8> = Vec::new();
+    r_cl_te_gz.build_into(&mut out_cl_te_gz);
+    assert!(!String::from_utf8_lossy(&out_cl_te_gz).contains("content-length:99"));
+    let mut r_cl_sse_unk: Response = Response::default();
+    r_cl_sse_unk.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["10".to_string()]),
+    );
+    r_cl_sse_unk.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    r_cl_sse_unk.set_header(CONTENT_ENCODING, "custom-unknown");
+    r_cl_sse_unk.set_body(b"data: 1\n\n");
+    let mut out_cl_sse: Vec<u8> = Vec::new();
+    r_cl_sse_unk.build_into(&mut out_cl_sse);
+    assert!(out_cl_sse.ends_with(b"data: 1\n\n"));
+}
 ```
 # Path: hyperlane/type/tests/attribute/mod.rs
 ```rust
@@ -31111,6 +33414,11 @@ fn test_cookie_trim_find_value_find_values_and_parse_edges() {
     assert_eq!(parsed.get("a"), Some(&"1=2".to_string()));
     assert_eq!(parsed.get("b"), Some(&"val".to_string()));
     assert_eq!(parsed.get("c"), Some(&"u".to_string()));
+    assert_eq!(Cookie::find_value("a=1;   ", "z"), None);
+    assert_eq!(Cookie::find_value("a=\x01", "a"), None);
+    assert_eq!(Cookie::find_value("a = ok; b=2", "a"), Some("ok"));
+    assert_eq!(Cookie::find_value("a = \x01; a = good", "a"), Some("good"));
+    assert_eq!(Cookie::find_value("b=1=2; a=3", "a"), Some("3"));
 }
 ```
 # Path: hyperlane/type/tests/task/mod.rs
@@ -33439,6 +35747,92 @@ async fn test_ws_heartbeat_wheel_revive_and_cleanup() {
     }
     assert!(!registry.lock().unwrap().contains_key(&key));
 }
+#[tokio::test]
+async fn test_stream_parsed_keep_alive_write_buffer_flushes_and_direct_buffered() {
+    let (mut client, server): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut stream: Stream =
+        Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
+    assert_eq!(stream.get_parsed_keep_alive(), None);
+    client
+        .write_all(
+            b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\nGET /y HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut req: Request = Request::default();
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/x");
+    assert_eq!(stream.get_parsed_keep_alive(), Some(true));
+    stream.try_send(b"buf0").await.unwrap();
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/y");
+    let writer_z: JoinHandle<()> = spawn(async move {
+        let mut drain: [u8; 4] = [0u8; 4];
+        client.read_exact(&mut drain).await.unwrap();
+        assert_eq!(&drain, b"buf0");
+        client
+            .write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\nGET /b HTTP/1.1\r\nHo")
+            .await
+            .unwrap();
+        let mut buf: [u8; 4] = [0u8; 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"buf1");
+        client
+            .write_all(b"st: localhost\r\nContent-Length: 4\r\n\r\nab")
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(10)).await;
+        client.write_all(b"cd").await.unwrap();
+    });
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/a");
+    stream.try_send(b"buf1").await.unwrap();
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/b");
+    assert_eq!(req.get_body(), b"abcd");
+    writer_z.await.unwrap();
+    let (mut c_fb, s_fb): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut fb_stream: Stream =
+        Stream::from_transport(TestTransport::new(s_fb), RequestConfig::default(), false);
+    c_fb.write_all(b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhi")
+        .await
+        .unwrap();
+    fb_stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/1");
+    fb_stream.try_send(b"buf2").await.unwrap();
+    let fb_writer: JoinHandle<()> = spawn(async move {
+        let mut buf: [u8; 4] = [0u8; 4];
+        c_fb.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"buf2");
+        c_fb.write_all(b"123").await.unwrap();
+    });
+    fb_stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/2");
+    assert_eq!(req.get_body(), b"hi123");
+    fb_writer.await.unwrap();
+    let (mut c_dir, s_dir): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut dir_stream: Stream = Stream::from_transport(
+        DirectResponseTransport::new(s_dir, false, false),
+        RequestConfig::default(),
+        false,
+    );
+    c_dir
+        .write_all(
+            b"GET /d1 HTTP/1.1\r\nHost: localhost\r\n\r\nGET /d2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    dir_stream.try_fill_http_request(&mut req).await.unwrap();
+    dir_stream.try_send(b"pre").await.unwrap();
+    let mut resp: Response = Response::default();
+    resp.set_body(b"ok");
+    dir_stream.try_send_response(&mut resp).await.unwrap();
+    dir_stream.try_send_response_head(&mut resp).await.unwrap();
+    dir_stream.try_flush_write_buffer().await.unwrap();
+    let mut out: [u8; 16] = [0u8; 16];
+    let n: usize = c_dir.read(&mut out).await.unwrap();
+    assert!(n > 0);
+}
 ```
 # Path: hyperlane/type/tests/status/mod.rs
 ```rust
@@ -34737,6 +37131,88 @@ async fn request_parsing_methods_queries_headers_and_accessors() {
     assert!(Request::get_http_first_line("POSTX /p HTTP/1.1\r\n").is_ok());
     for bad in [
         " /p HTTP/1.1\r\n",
+#[test]
+fn test_request_reset_into_and_fast_header_parser_edges() {
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut req: Request = Request::default();
+    req.get_mut_querys()
+        .insert("k".to_string(), VecDeque::from(["v".to_string()]));
+    req.get_mut_querys().insert(
+        "q".repeat(MAX_POOLED_HEADER_STRING_CAPACITY + 8),
+        VecDeque::from(["v".to_string()]),
+    );
+    let mut big_q_vals: VecDeque<String> =
+        VecDeque::with_capacity(MAX_POOLED_HEADER_VALUE_CAPACITY + 8);
+    big_q_vals.push_back("v".to_string());
+    req.get_mut_querys().insert("bq".to_string(), big_q_vals);
+    req.get_mut_headers().insert(
+        "h".repeat(MAX_POOLED_HEADER_STRING_CAPACITY + 8),
+        VecDeque::from(["v".to_string()]),
+    );
+    let mut big_h_vals: VecDeque<String> =
+        VecDeque::with_capacity(MAX_POOLED_HEADER_VALUE_CAPACITY + 8);
+    big_h_vals.push_back("v".to_string());
+    req.get_mut_headers().insert("bh".to_string(), big_h_vals);
+    req.reset_into(&mut local_pool);
+    assert_eq!(local_pool.len(), 1);
+    while local_pool.len() < MAX_POOLED_HEADER_ENTRIES {
+        local_pool.push((String::new(), VecDeque::new()));
+    }
+    req.get_mut_querys()
+        .insert("k2".to_string(), VecDeque::from(["v2".to_string()]));
+    req.get_mut_headers()
+        .insert("h2".to_string(), VecDeque::from(["v2".to_string()]));
+    req.reset_into(&mut local_pool);
+    assert_eq!(local_pool.len(), MAX_POOLED_HEADER_ENTRIES);
+    local_pool.clear();
+    let mut line_buf: String = String::new();
+    let mut cfg: RequestConfig = RequestConfig::default();
+    cfg.set_max_header_key_size(80);
+    let long_lower: String = "x-".to_string() + &"a".repeat(66);
+    let long_upper: String = "X-".to_string() + &"B".repeat(66);
+    let raw: String = format!(
+        "GET /ws HTTP/1.0\r\nHost: localhost\r\nUpgrade: websocket\r\nX-Seven: ok\r\nConnection: keep-alive\r\n{long_lower}: 1\r\n{long_upper}: 2\r\n\r\n"
+    );
+    let parsed: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw.as_bytes(), &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(parsed.unwrap().4);
+    assert_eq!(req.try_get_header_front(&long_lower).as_deref(), Some("1"));
+    assert_eq!(
+        req.try_get_header_front(long_upper.to_ascii_lowercase())
+            .as_deref(),
+        Some("2")
+    );
+    let raw_tok_ka: &[u8] =
+        b"GET /ka HTTP/1.0\r\nHost: localhost\r\nConnection: Foo, Keep-Alive\r\n\r\n";
+    req.reset_into(&mut local_pool);
+    line_buf.clear();
+    let parsed_ka: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw_tok_ka, &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(parsed_ka.unwrap().4);
+    let raw_too_long_key: String = format!(
+        "GET / HTTP/1.1\r\nHost: localhost\r\n{}: 1\r\n\r\n",
+        "k".repeat(81)
+    );
+    req.reset_into(&mut local_pool);
+    line_buf.clear();
+    assert!(matches!(
+        req.parse_http_head_from_slice(
+            raw_too_long_key.as_bytes(),
+            &cfg,
+            &mut line_buf,
+            &mut local_pool
+        ),
+        Err(RequestError::HeaderKeyTooLong(_))
+    ));
+    let mut cookie_req: Request = Request::default();
+    cookie_req
+        .get_mut_headers()
+        .insert(COOKIE.to_string(), VecDeque::from(["sid=42".to_string()]));
+    assert_eq!(cookie_req.try_get_cookie_ref("sid"), Some("42"));
+    assert_eq!(cookie_req.try_get_cookie_ref("missing"), None);
+}
 ```
 # Path: hyperlane/type/tests/box_rwlock/mod.rs
 ```rust
@@ -36966,6 +39442,33 @@ fn test_http_url_error_from_parse_error() {
     let error: HttpUrlError = HttpUrlError::from(parse_error);
     assert_eq!(error, HttpUrlError::InvalidUrl);
 }
+#[test]
+fn test_http_url_fast_path_and_fallback_full_branch_coverage() {
+    let valid_cases: [&str; 25] = [
+        "http://example.com",
+        "http://example.com?q=1",
+        "http://example.com#frag",
+        "http://example.com:80/a",
+        "https://example.com:443/a",
+        "http://example.com:8080",
+        "http://example.com:8080?q=1",
+        "http://example.com:8080#frag",
+        "http://example.com/a#frag",
+        "http://example.com/a?q=1",
+        "http://example.com/a?q=1#frag",
+        "http://sub-domain.example.com/a-b/c",
+        "ftp://example.com/a",
+        "http://EXAMPLE.com/a",
+        "http://127.0.0.1:8080/a",
+        "http://xn--bcher-kva.example/a",
+        "http://a.xn--bcher-kva/a",
+        "http://example.com./a",
+        "http://example.com:/a",
+        "http://example.com/./a",
+        "http://example.com/../a",
+        "http://example.com/a b",
+        "http://example.com/a?x y",
+        "http://example.com/a#bad space",
 ```
 # Path: hyperlane/type/src/lib.rs
 ```rust
@@ -37726,50 +40229,68 @@ impl WebSocketOpcode {
     }
 }
 impl WebSocketFrame {
+    #[inline]
     pub fn decode_ws_frame<D>(data: D) -> Option<(WebSocketFrame, usize)>
     where
         D: AsRef<[u8]>,
     {
         let data_ref: &[u8] = data.as_ref();
-        if data_ref.len() < 2 {
+        let data_len: usize = data_ref.len();
+        if data_len < 2 {
             return None;
         }
-        let mut index: usize = 0;
-        let fin: bool = (data_ref[index] & 0b1000_0000) != 0;
-        let opcode: WebSocketOpcode = WebSocketOpcode::from_u8(data_ref[index] & 0b0000_1111);
-        index += 1;
-        let mask: bool = (data_ref[index] & 0b1000_0000) != 0;
-        let mut payload_len: usize = (data_ref[index] & 0b0111_1111) as usize;
-        index += 1;
-        if payload_len == 126 {
-            if data_ref.len() < index + 2 {
+        let b0: u8 = data_ref[0];
+        let b1: u8 = data_ref[1];
+        let fin: bool = (b0 & 0b1000_0000) != 0;
+        let opcode: WebSocketOpcode = WebSocketOpcode::from_u8(b0 & 0b0000_1111);
+        let mask: bool = (b1 & 0b1000_0000) != 0;
+        let len_code: u8 = b1 & 0b0111_1111;
+        let mut index: usize = 2;
+        let payload_len: usize = if len_code < 126 {
+            len_code as usize
+        } else if len_code == 126 {
+            if data_len < 4 {
                 return None;
             }
-            payload_len = u16::from_be_bytes(data_ref[index..index + 2].try_into().ok()?) as usize;
-            index += 2;
-        } else if payload_len == 127 {
-            if data_ref.len() < index + 8 {
+            index = 4;
+            u16::from_be_bytes([data_ref[2], data_ref[3]]) as usize
+        } else {
+            if data_len < 10 {
                 return None;
             }
-            let raw_len: u64 = u64::from_be_bytes(data_ref[index..index + 8].try_into().ok()?);
+            let raw_len: u64 = u64::from_be_bytes([
+                data_ref[2],
+                data_ref[3],
+                data_ref[4],
+                data_ref[5],
+                data_ref[6],
+                data_ref[7],
+                data_ref[8],
+                data_ref[9],
+            ]);
             if (raw_len >> 63) != 0 {
                 return None;
             }
-            payload_len = usize::try_from(raw_len).ok()?;
-            index += 8;
-        }
+            index = 10;
+            usize::try_from(raw_len).ok()?
+        };
         let mask_key: Option<[u8; 4]> = if mask {
-            if data_ref.len() < index + 4 {
+            if data_len < index + 4 {
                 return None;
             }
-            let key: [u8; 4] = data_ref[index..index + 4].try_into().ok()?;
+            let key: [u8; 4] = [
+                data_ref[index],
+                data_ref[index + 1],
+                data_ref[index + 2],
+                data_ref[index + 3],
+            ];
             index += 4;
             Some(key)
         } else {
             None
         };
         let total_len: usize = index.checked_add(payload_len)?;
-        if data_ref.len() < total_len {
+        if data_len < total_len {
             return None;
         }
         let payload: Vec<u8> = match mask_key {
@@ -38430,7 +40951,9 @@ impl Response {
         let val_len: usize = val_bytes.len();
         let total: usize = key_len + 1 + val_len + 2;
         let base: usize = response_bytes.len();
-        response_bytes.reserve(total);
+        if response_bytes.capacity() - base < total {
+            response_bytes.reserve(total);
+        }
         unsafe {
             let mut dst: *mut u8 = response_bytes.as_mut_ptr().add(base);
             ptr::copy_nonoverlapping(key_bytes.as_ptr(), dst, key_len);
@@ -38442,6 +40965,53 @@ impl Response {
             dst.write(b'\r');
             dst.add(1).write(b'\n');
             response_bytes.set_len(base + total);
+        }
+    }
+    #[inline(always)]
+    fn write_single_header_value(values: &mut VecDeque<String>, value: &str) {
+        if values.len() == 1 {
+            values[0].clear();
+            values[0].push_str(value);
+        } else {
+            values.truncate(1);
+            if let Some(slot) = values.front_mut() {
+                slot.clear();
+                slot.push_str(value);
+            } else {
+                values.push_back(value.to_owned());
+            }
+        }
+    }
+    #[inline(always)]
+    fn write_status_line_into(&self, out: &mut Vec<u8>, status_code: usize, is_default_ok: bool) {
+        let fast_status_line: Option<&[u8]> = if is_default_ok {
+            match self.get_version() {
+                HttpVersion::Http1_1 => Some(FAST_HTTP11_200_LINE),
+                HttpVersion::Http2 => Some(FAST_HTTP2_200_LINE),
+                HttpVersion::Http3 => Some(FAST_HTTP3_200_LINE),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(status_line) = fast_status_line {
+            out.extend_from_slice(status_line);
+        } else {
+            let raw_version: &str = self.get_version().as_str();
+            let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
+                || Self::is_valid_http_version(raw_version)
+            {
+                raw_version
+            } else {
+                HTTP_VERSION_1_1
+            };
+            out.extend_from_slice(version_str.as_bytes());
+            out.push(b' ');
+            let mut code: [u8; B_20] = [0; B_20];
+            out.extend_from_slice(render_length(status_code, &mut code).as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(self.get_reason_phrase().as_bytes());
+            out.extend_from_slice(HTTP_BR.as_bytes());
         }
     }
     #[inline(always)]
@@ -38555,10 +41125,29 @@ impl Response {
     }
     #[inline(always)]
     fn is_valid_header_name(key: &str) -> bool {
-        !key.is_empty()
-            && key
-                .bytes()
-                .all(|byte: u8| HTTP_HEADER_TOKEN_TABLE[byte as usize])
+        let bytes: &[u8] = key.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 {
+            return false;
+        }
+        let mut idx: usize = 0;
+        while idx + 4 <= len {
+            let ok: bool = HTTP_HEADER_TOKEN_TABLE[bytes[idx] as usize]
+                & HTTP_HEADER_TOKEN_TABLE[bytes[idx + 1] as usize]
+                & HTTP_HEADER_TOKEN_TABLE[bytes[idx + 2] as usize]
+                & HTTP_HEADER_TOKEN_TABLE[bytes[idx + 3] as usize];
+            if !ok {
+                return false;
+            }
+            idx += 4;
+        }
+        while idx < len {
+            if !HTTP_HEADER_TOKEN_TABLE[bytes[idx] as usize] {
+                return false;
+            }
+            idx += 1;
+        }
+        true
     }
     #[inline(always)]
     fn is_valid_header_value(value: &str) -> bool {
@@ -38580,7 +41169,8 @@ impl Response {
     }
     #[inline(always)]
     fn should_skip_header(&self, key: &str) -> bool {
-        !Self::is_valid_header_name(key) || key.eq_ignore_ascii_case(CONTENT_LENGTH)
+        !Self::is_valid_header_name(key)
+            || (key.len() == CONTENT_LENGTH.len() && key.eq_ignore_ascii_case(CONTENT_LENGTH))
     }
     #[inline(always)]
     fn set_header_without_check<K, V>(&mut self, key: K, value: V) -> &mut Self
@@ -38590,32 +41180,19 @@ impl Response {
     {
         let key: &str = key.as_ref();
         let value: &str = value.as_ref();
-        if !self.get_headers().is_empty()
-            && let Some(values) = self.get_mut_headers().get_mut(key)
+        let headers: &mut ResponseHeaders = self.get_mut_headers();
+        if !headers.is_empty()
+            && let Some(existing) = headers.get_mut(key)
         {
-            values.truncate(1);
-            if let Some(slot) = values.front_mut() {
-                slot.clear();
-                slot.push_str(value);
-            } else {
-                values.push_back(value.to_owned());
-            }
+            Self::write_single_header_value(existing, value);
             return self;
         }
         let (mut name, mut values): (String, VecDeque<String>) =
-            take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
+            take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
         name.clear();
         name.push_str(key);
-        while values.len() > 1 {
-            values.pop_back();
-        }
-        if let Some(slot) = values.front_mut() {
-            slot.clear();
-            slot.push_str(value);
-        } else {
-            values.push_back(value.to_owned());
-        }
-        self.get_mut_headers().insert(name, values);
+        Self::write_single_header_value(&mut values, value);
+        headers.insert(name, values);
         self
     }
     #[inline(always)]
@@ -38651,40 +41228,22 @@ impl Response {
                 let key: &str = raw_key.as_ref();
                 let value: &str = raw_value.as_ref();
                 if !Self::is_valid_header_name(key)
-                    || key.eq_ignore_ascii_case(CONTENT_LENGTH)
+                    || (key.len() == CONTENT_LENGTH.len()
+                        && key.eq_ignore_ascii_case(CONTENT_LENGTH))
                     || !Self::is_valid_header_value(value)
                 {
                     continue;
                 }
-                if !was_empty && let Some(values) = headers.get_mut(key) {
-                    values.truncate(1);
-                    if let Some(slot) = values.front_mut() {
-                        slot.clear();
-                        slot.push_str(value);
-                    } else {
-                        values.push_back(value.to_owned());
-                    }
+                if !was_empty && let Some(existing) = headers.get_mut(key) {
+                    Self::write_single_header_value(existing, value);
                     continue;
                 }
                 let (mut name, mut values): (String, VecDeque<String>) = pool
                     .pop()
-                    .unwrap_or_else(|| (String::new(), VecDeque::new()));
+                    .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
                 name.clear();
                 name.push_str(key);
-                if values.len() == 1 {
-                    values[0].clear();
-                    values[0].push_str(value);
-                } else {
-                    while values.len() > 1 {
-                        values.pop_back();
-                    }
-                    if let Some(slot) = values.front_mut() {
-                        slot.clear();
-                        slot.push_str(value);
-                    } else {
-                        values.push_back(value.to_owned());
-                    }
-                }
+                Self::write_single_header_value(&mut values, value);
                 headers.insert(name, values);
             }
         });
@@ -38846,8 +41405,53 @@ impl Response {
         Self::build_wire_into::<true, true>(self, &mut out);
         out
     }
-    #[inline]
+    #[inline(always)]
+    fn write_fast_default_200_into(&self, prefix: &[u8], out: &mut Vec<u8>) {
+        let body_slice: &[u8] = self.get_body().as_slice();
+        let body_len: usize = body_slice.len();
+        let mut digits: [u8; B_20] = [0; B_20];
+        let digits_bytes: &[u8] = if body_len < 10 {
+            digits[0] = b'0' + body_len as u8;
+            &digits[..1]
+        } else if body_len < 100 {
+            digits[0] = b'0' + (body_len / 10) as u8;
+            digits[1] = b'0' + (body_len % 10) as u8;
+            &digits[..2]
+        } else {
+            render_length(body_len, &mut digits).as_bytes()
+        };
+        let prefix_len: usize = prefix.len();
+        let digits_len: usize = digits_bytes.len();
+        let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
+        let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
+        let base: usize = out.len();
+        if out.capacity() - base < total_size {
+            out.reserve(total_size);
+        }
+        unsafe {
+            let mut dst: *mut u8 = out.as_mut_ptr().add(base);
+            ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix_len);
+            dst = dst.add(prefix_len);
+            ptr::copy_nonoverlapping(digits_bytes.as_ptr(), dst, digits_len);
+            dst = dst.add(digits_len);
+            ptr::copy_nonoverlapping(FAST_DEFAULT_HEADERS_SUFFIX.as_ptr(), dst, suffix_len);
+            dst = dst.add(suffix_len);
+            if body_len > 0 {
+                ptr::copy_nonoverlapping(body_slice.as_ptr(), dst, body_len);
+            }
+            out.set_len(base + total_size);
+        }
+    }
+    #[inline(always)]
     pub fn build_into(&mut self, out: &mut Vec<u8>) {
+        if self.get_headers().is_empty()
+            && self.get_status_code() == HttpStatus::Ok.code()
+            && self.get_reason_phrase().as_str() == OK
+            && matches!(self.get_version(), HttpVersion::Http1_1)
+        {
+            self.write_fast_default_200_into(FAST_HTTP11_200_CL_PREFIX, out);
+            return;
+        }
         Self::build_wire_into::<true, false>(self, out);
     }
     #[must_use]
@@ -38884,10 +41488,19 @@ impl Response {
             && status_code != HttpStatus::ResetContent.code()
             && status_code != HttpStatus::NotModified.code()
         {
-            let content_type: &str = default_content_type();
-            let body_len: usize = self.get_body().len();
+            let body_slice: &[u8] = self.get_body().as_slice();
+            let body_len: usize = body_slice.len();
             let mut digits: [u8; B_20] = [0; B_20];
-            let rendered_len: &str = render_length(body_len, &mut digits);
+            let rendered_len: &str = if body_len < 10 {
+                digits[0] = b'0' + body_len as u8;
+                unsafe { str::from_utf8_unchecked(&digits[..1]) }
+            } else if body_len < 100 {
+                digits[0] = b'0' + (body_len / 10) as u8;
+                digits[1] = b'0' + (body_len % 10) as u8;
+                unsafe { str::from_utf8_unchecked(&digits[..2]) }
+            } else {
+                render_length(body_len, &mut digits)
+            };
             let fast_prefix: Option<&[u8]> = if is_default_ok {
                 match self.get_version() {
                     HttpVersion::Http1_1 => Some(FAST_HTTP11_200_CL_PREFIX),
@@ -38898,7 +41511,6 @@ impl Response {
             } else {
                 None
             };
-            let body_slice: &[u8] = self.get_body().as_slice();
             if let Some(prefix) = fast_prefix {
                 let prefix_len: usize = prefix.len();
                 let digits_bytes: &[u8] = rendered_len.as_bytes();
@@ -38906,7 +41518,9 @@ impl Response {
                 let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
                 let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
                 let base: usize = out.len();
-                out.reserve(total_size);
+                if out.capacity() - base < total_size {
+                    out.reserve(total_size);
+                }
                 unsafe {
                     let mut dst: *mut u8 = out.as_mut_ptr().add(base);
                     ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix_len);
@@ -38941,7 +41555,9 @@ impl Response {
                     + rendered_len.len()
                     + FAST_DEFAULT_HEADERS_SUFFIX.len()
                     + body_len;
-                out.reserve(total_size);
+                if out.capacity() - out.len() < total_size {
+                    out.reserve(total_size);
+                }
                 out.extend_from_slice(version_str.as_bytes());
                 out.push(b' ');
                 out.extend_from_slice(rendered_code.as_bytes());
@@ -38953,9 +41569,164 @@ impl Response {
                 out.extend_from_slice(body_slice);
             }
             if POPULATE_HEADERS {
+                let content_type: &str = default_content_type();
                 self.populate_default_headers_batch(content_type, rendered_len);
             }
             return;
+        }
+        let is_bodyless: bool = (100..=199).contains(&status_code)
+            || status_code == HttpStatus::NoContent.code()
+            || status_code == HttpStatus::ResetContent.code()
+            || status_code == HttpStatus::NotModified.code();
+        if INCLUDE_BODY && !POPULATE_HEADERS && !is_bodyless {
+            let out_base: usize = out.len();
+            let est_reserve: usize =
+                self.get_headers().len() * B_64 + B_128 + self.get_body().len();
+            if out.capacity() - out_base < est_reserve {
+                out.reserve(est_reserve);
+            }
+            self.write_status_line_into(out, status_code, is_default_ok);
+            let mut has_connection: bool = false;
+            let mut has_content_type: bool = false;
+            let mut is_event_stream: bool = false;
+            let mut has_transfer_encoding: bool = false;
+            let mut compress_type: Option<Compress> = None;
+            let mut saw_content_length: bool = false;
+            for (name, values) in self.get_headers() {
+                let name_len: usize = name.len();
+                if name_len == CONTENT_LENGTH.len() && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+                    saw_content_length = true;
+                    break;
+                }
+                if values.is_empty() {
+                    continue;
+                }
+                let known_valid: bool = match name_len {
+                    10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                        has_connection = true;
+                        true
+                    }
+                    12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
+                        has_content_type = true;
+                        let value: &String = &values[values.len() - 1];
+                        is_event_stream = value.len() >= TEXT_EVENT_STREAM.len()
+                            && value
+                                .split(SEMICOLON)
+                                .next()
+                                .unwrap_or(EMPTY_STR)
+                                .trim()
+                                .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
+                        true
+                    }
+                    16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                        compress_type = values
+                            .back()
+                            .map(|value: &String| value.parse::<Compress>().unwrap_or_default());
+                        true
+                    }
+                    17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                        has_transfer_encoding = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if !known_valid && !Self::is_valid_header_name(name) {
+                    continue;
+                }
+                for header_value in values.iter() {
+                    if Self::is_valid_header_value(header_value) {
+                        Self::push_header(out, name, header_value);
+                    }
+                }
+            }
+            if !saw_content_length {
+                let mut compressed_body: Option<Vec<u8>> = None;
+                if let Some(encoding) = compress_type
+                    && !encoding.is_unknown()
+                {
+                    let mut buf: Vec<u8> = take_compress_buffer();
+                    let _: bool = encoding.encode_into(self.get_body(), &mut buf);
+                    compressed_body = Some(buf);
+                }
+                let body: &[u8] = compressed_body
+                    .as_deref()
+                    .unwrap_or_else(|| self.get_body().as_slice());
+                let mut extra_len: usize = HTTP_BR.len() + body.len();
+                if !has_connection {
+                    extra_len += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+                }
+                if !has_content_type {
+                    extra_len += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+                }
+                let emit_cl: bool = !has_transfer_encoding && !is_event_stream;
+                let mut cl_digits: [u8; B_20] = [0; B_20];
+                let rendered_cl: &[u8] = if emit_cl && !body.is_empty() {
+                    render_length(body.len(), &mut cl_digits).as_bytes()
+                } else {
+                    &[]
+                };
+                if emit_cl {
+                    extra_len += if body.is_empty() {
+                        FAST_CONTENT_LENGTH_ZERO_LINE.len()
+                    } else {
+                        FAST_CONTENT_LENGTH_PREFIX.len() + rendered_cl.len() + HTTP_BR.len()
+                    };
+                }
+                let base: usize = out.len();
+                if out.capacity() - base < extra_len {
+                    out.reserve(extra_len);
+                }
+                unsafe {
+                    let mut dst: *mut u8 = out.as_mut_ptr().add(base);
+                    if !has_connection {
+                        let n: usize = FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+                        ptr::copy_nonoverlapping(FAST_CONNECTION_KEEP_ALIVE_LINE.as_ptr(), dst, n);
+                        dst = dst.add(n);
+                    }
+                    if !has_content_type {
+                        let n: usize = FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+                        ptr::copy_nonoverlapping(FAST_DEFAULT_CONTENT_TYPE_LINE.as_ptr(), dst, n);
+                        dst = dst.add(n);
+                    }
+                    if emit_cl {
+                        if body.is_empty() {
+                            let n: usize = FAST_CONTENT_LENGTH_ZERO_LINE.len();
+                            ptr::copy_nonoverlapping(
+                                FAST_CONTENT_LENGTH_ZERO_LINE.as_ptr(),
+                                dst,
+                                n,
+                            );
+                            dst = dst.add(n);
+                        } else {
+                            let p_len: usize = FAST_CONTENT_LENGTH_PREFIX.len();
+                            ptr::copy_nonoverlapping(
+                                FAST_CONTENT_LENGTH_PREFIX.as_ptr(),
+                                dst,
+                                p_len,
+                            );
+                            dst = dst.add(p_len);
+                            let d_len: usize = rendered_cl.len();
+                            ptr::copy_nonoverlapping(rendered_cl.as_ptr(), dst, d_len);
+                            dst = dst.add(d_len);
+                            dst.write(b'\r');
+                            dst.add(1).write(b'\n');
+                            dst = dst.add(2);
+                        }
+                    }
+                    dst.write(b'\r');
+                    dst.add(1).write(b'\n');
+                    dst = dst.add(2);
+                    if !body.is_empty() {
+                        ptr::copy_nonoverlapping(body.as_ptr(), dst, body.len());
+                    }
+                    out.set_len(base + extra_len);
+                }
+                if let Some(buf) = compressed_body {
+                    return_compress_buffer(buf);
+                }
+                return;
+            }
+            out.truncate(out_base);
         }
         let mut has_connection: bool = false;
         let mut has_content_type: bool = false;
@@ -39003,10 +41774,6 @@ impl Response {
                 _ => {}
             }
         }
-        let is_bodyless: bool = (100..=199).contains(&status_code)
-            || status_code == HttpStatus::NoContent.code()
-            || status_code == HttpStatus::ResetContent.code()
-            || status_code == HttpStatus::NotModified.code();
         let mut compressed_body: Option<Vec<u8>> = None;
         let mut emit_content_length: Option<usize> = None;
         let mut skip_wire_cl: bool = false;
@@ -39136,35 +41903,7 @@ impl Response {
             + existing_headers_bytes
             + extra_default_bytes;
         out.reserve(head_size + body.len());
-        let fast_status_line: Option<&[u8]> = if is_default_ok {
-            match self.get_version() {
-                HttpVersion::Http1_1 => Some(FAST_HTTP11_200_LINE),
-                HttpVersion::Http2 => Some(FAST_HTTP2_200_LINE),
-                HttpVersion::Http3 => Some(FAST_HTTP3_200_LINE),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(status_line) = fast_status_line {
-            out.extend_from_slice(status_line);
-        } else {
-            let raw_version: &str = self.get_version().as_str();
-            let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
-                || Self::is_valid_http_version(raw_version)
-            {
-                raw_version
-            } else {
-                HTTP_VERSION_1_1
-            };
-            out.extend_from_slice(version_str.as_bytes());
-            out.push(b' ');
-            let mut code: [u8; B_20] = [0; B_20];
-            out.extend_from_slice(render_length(status_code, &mut code).as_bytes());
-            out.push(b' ');
-            out.extend_from_slice(self.get_reason_phrase().as_bytes());
-            out.extend_from_slice(HTTP_BR.as_bytes());
-        }
+        self.write_status_line_into(out, status_code, is_default_ok);
         for (header_key, header_values) in self.get_headers().iter() {
             if !POPULATE_HEADERS {
                 if skip_wire_cl
@@ -39681,13 +42420,36 @@ impl Cookie {
     #[inline]
     pub fn find_value<'a>(cookie: &'a str, target_name: &str) -> Option<&'a str> {
         let target_bytes: &[u8] = target_name.as_bytes();
-        if target_bytes.is_empty() || !is_cookie_name_valid(target_name) {
+        let target_len: usize = target_bytes.len();
+        if target_len == 0 || !is_cookie_name_valid(target_name) {
             return None;
         }
         let bytes: &[u8] = cookie.as_bytes();
         let len: usize = bytes.len();
         let mut pos: usize = 0;
         while pos < len {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len {
+                break;
+            }
+            if pos + target_len < len
+                && &bytes[pos..pos + target_len] == target_bytes
+                && bytes[pos + target_len] == EQUAL_U8
+            {
+                let val_start: usize = pos + target_len + 1;
+                let mut seg_end: usize = val_start;
+                while seg_end < len && bytes[seg_end] != SEMICOLON_U8 {
+                    seg_end += 1;
+                }
+                let raw_val: &str = trim_cookie_slice(&cookie[val_start..seg_end]);
+                if !raw_val.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                    return Some(raw_val);
+                }
+                pos = if seg_end < len { seg_end + 1 } else { len };
+                continue;
+            }
             let seg_start: usize = pos;
             let mut eq_pos: Option<usize> = None;
             while pos < len && bytes[pos] != SEMICOLON_U8 {
@@ -40291,16 +43053,35 @@ impl Default for WebSocketReadState {
         }
     }
 }
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let Self {
+            recycled_headers,
+            leftover,
+            ..
+        } = self;
+        if !recycled_headers.is_empty() {
+            return_header_entries(mem::take(recycled_headers));
+        }
+        if !leftover.is_empty() {
+            return_read_buffer(mem::take(leftover));
+        }
+    }
+}
 impl Stream {
     pub fn from_transport<T>(transport: T, request_config: RequestConfig, closed: bool) -> Self
     where
         T: Transport + 'static,
     {
+        let supports_direct_response: bool = transport.supports_direct_response();
         Self {
             stream: Box::new(transport),
             request_config,
             closed,
             ws_client_response: true,
+            supports_direct_response,
+            parsed_keep_alive: None,
+            recycled_headers: Vec::new(),
             leftover: Vec::new(),
             leftover_start: 0,
             leftover_end: 0,
@@ -40314,6 +43095,13 @@ impl Stream {
             cached_peer_addr: OnceLock::new(),
             cached_local_addr: OnceLock::new(),
         }
+    }
+    #[inline(always)]
+    pub fn get_parsed_keep_alive(&self) -> Option<bool> {
+        let Self {
+            parsed_keep_alive, ..
+        } = self;
+        *parsed_keep_alive
     }
     pub fn new(stream: TcpStream, request_config: RequestConfig, closed: bool) -> Self {
         Self::from_transport(stream, request_config, closed)
@@ -40385,7 +43173,15 @@ impl Stream {
         !self.get_closed() && keep_alive
     }
     async fn fill_http_from_stream(&mut self, request: &mut Request) -> Result<(), RequestError> {
-        request.reset();
+        {
+            let Stream {
+                recycled_headers,
+                parsed_keep_alive,
+                ..
+            } = self;
+            request.reset_into(recycled_headers);
+            *parsed_keep_alive = None;
+        }
         let config: RequestConfig = *self.get_request_config();
         let buffer_size: usize = config.get_buffer_size();
         let max_path_size: usize = config.get_max_path_size();
@@ -40396,7 +43192,9 @@ impl Stream {
         self.set_leftover_end(0);
         let mut pre_parsed_framing: Option<RequestFraming> = None;
         if start >= end {
-            self.flush_write_buffer_io().await?;
+            if !self.get_write_buffer().is_empty() {
+                self.flush_write_buffer_io().await?;
+            }
             let read_cap: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
                 STACK_READ_BUF_SIZE
             } else {
@@ -40408,6 +43206,8 @@ impl Stream {
                     line_buffer,
                     line_target_start,
                     line_target_end,
+                    parsed_keep_alive,
+                    recycled_headers,
                     ..
                 } = self;
                 line_buffer.clear();
@@ -40428,16 +43228,23 @@ impl Stream {
                                     HttpStatus::BadRequest,
                                 )));
                             }
-                            match request.parse_http_head_from_slice(filled, &config, line_buffer) {
+                            match request.parse_http_head_from_slice(
+                                filled,
+                                &config,
+                                line_buffer,
+                                recycled_headers,
+                            ) {
                                 Err(error) => Poll::Ready(Err(error)),
                                 Ok(Some((
                                     RequestFraming::Fixed(content_size),
                                     consumed,
                                     t_start,
                                     t_end,
+                                    keep_alive,
                                 ))) => {
                                     *line_target_start = t_start;
                                     *line_target_end = t_end;
+                                    *parsed_keep_alive = Some(keep_alive);
                                     let avail: usize = filled_len - consumed;
                                     if content_size <= avail {
                                         if content_size > 0 {
@@ -40476,9 +43283,16 @@ impl Stream {
                                         )))
                                     }
                                 }
-                                Ok(Some((RequestFraming::Chunked, consumed, t_start, t_end))) => {
+                                Ok(Some((
+                                    RequestFraming::Chunked,
+                                    consumed,
+                                    t_start,
+                                    t_end,
+                                    keep_alive,
+                                ))) => {
                                     *line_target_start = t_start;
                                     *line_target_end = t_end;
+                                    *parsed_keep_alive = Some(keep_alive);
                                     let avail: usize = filled_len - consumed;
                                     let pooled: Vec<u8> = if avail > 0 {
                                         let mut buf: Vec<u8> =
@@ -40535,26 +43349,43 @@ impl Stream {
                 line_buffer,
                 line_target_start,
                 line_target_end,
+                parsed_keep_alive,
+                recycled_headers,
                 ..
             } = self;
             line_buffer.clear();
             *line_target_start = 0;
             *line_target_end = 0;
-            match request.parse_http_head_from_slice(buffered_slice, &config, line_buffer)? {
-                Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end)) => {
+            match request.parse_http_head_from_slice(
+                buffered_slice,
+                &config,
+                line_buffer,
+                recycled_headers,
+            )? {
+                Some((
+                    RequestFraming::Fixed(content_size),
+                    consumed,
+                    t_start,
+                    t_end,
+                    keep_alive,
+                )) => {
                     *line_target_start = t_start;
                     *line_target_end = t_end;
+                    *parsed_keep_alive = Some(keep_alive);
                     start += consumed;
                     pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
                 }
-                Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
+                Some((RequestFraming::Chunked, consumed, t_start, t_end, keep_alive)) => {
                     *line_target_start = t_start;
                     *line_target_end = t_end;
+                    *parsed_keep_alive = Some(keep_alive);
                     start += consumed;
                     pre_parsed_framing = Some(RequestFraming::Chunked);
                 }
                 None => {
-                    self.flush_write_buffer_io().await?;
+                    if !self.get_write_buffer().is_empty() {
+                        self.flush_write_buffer_io().await?;
+                    }
                     if start > 0 {
                         buffer.copy_within(start..end, 0);
                         end -= start;
@@ -40587,6 +43418,8 @@ impl Stream {
                                 line_buffer,
                                 line_target_start,
                                 line_target_end,
+                                parsed_keep_alive,
+                                recycled_headers,
                                 ..
                             } = self;
                             line_buffer.clear();
@@ -40596,15 +43429,18 @@ impl Stream {
                                 &buffer[..end],
                                 &config,
                                 line_buffer,
+                                recycled_headers,
                             )? {
                                 Some((
                                     RequestFraming::Fixed(content_size),
                                     consumed,
                                     t_start,
                                     t_end,
+                                    keep_alive,
                                 )) => {
                                     *line_target_start = t_start;
                                     *line_target_end = t_end;
+                                    *parsed_keep_alive = Some(keep_alive);
                                     let avail: usize = end - consumed;
                                     if content_size <= avail {
                                         if content_size > 0 {
@@ -40627,9 +43463,16 @@ impl Stream {
                                     start = consumed;
                                     pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
                                 }
-                                Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
+                                Some((
+                                    RequestFraming::Chunked,
+                                    consumed,
+                                    t_start,
+                                    t_end,
+                                    keep_alive,
+                                )) => {
                                     *line_target_start = t_start;
                                     *line_target_end = t_end;
+                                    *parsed_keep_alive = Some(keep_alive);
                                     start = consumed;
                                     pre_parsed_framing = Some(RequestFraming::Chunked);
                                 }
@@ -40640,7 +43483,9 @@ impl Stream {
                 }
             }
         }
-        self.flush_write_buffer_io().await?;
+        if !self.get_write_buffer().is_empty() {
+            self.flush_write_buffer_io().await?;
+        }
         let Stream {
             stream,
             line_buffer,
@@ -40745,7 +43590,6 @@ impl Stream {
         if start >= end {
             return None;
         }
-        request.reset();
         let config: RequestConfig = *self.get_request_config();
         let Stream {
             leftover,
@@ -40754,15 +43598,25 @@ impl Stream {
             line_buffer,
             line_target_start,
             line_target_end,
+            parsed_keep_alive,
+            recycled_headers,
             ..
         } = self;
+        request.reset_into(recycled_headers);
+        *parsed_keep_alive = None;
         line_buffer.clear();
         *line_target_start = 0;
         *line_target_end = 0;
         let slice: &[u8] = &leftover[start..end];
-        match request.parse_http_head_from_slice(slice, &config, line_buffer) {
+        match request.parse_http_head_from_slice(slice, &config, line_buffer, recycled_headers) {
             Err(error) => Some(Err(error)),
-            Ok(Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end))) => {
+            Ok(Some((
+                RequestFraming::Fixed(content_size),
+                consumed,
+                t_start,
+                t_end,
+                keep_alive,
+            ))) => {
                 let body_start: usize = start + consumed;
                 let avail: usize = end - body_start;
                 if content_size > avail {
@@ -40770,6 +43624,7 @@ impl Stream {
                 }
                 *line_target_start = t_start;
                 *line_target_end = t_end;
+                *parsed_keep_alive = Some(keep_alive);
                 if content_size > 0 {
                     let body: &mut Vec<u8> = request.get_mut_body();
                     body.clear();
@@ -40785,7 +43640,7 @@ impl Stream {
                 }
                 Some(Ok(()))
             }
-            Ok(Some((RequestFraming::Chunked, _, _, _))) | Ok(None) => None,
+            Ok(Some((RequestFraming::Chunked, _, _, _, _))) | Ok(None) => None,
         }
     }
     pub async fn try_fill_http_request(
@@ -41109,7 +43964,14 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
-        if self.get_write_buffer().is_empty() && self.get_stream().supports_direct_response() {
+        let supports_direct: bool = {
+            let Self {
+                supports_direct_response,
+                ..
+            } = self;
+            *supports_direct_response
+        };
+        if supports_direct && self.get_write_buffer().is_empty() {
             let direct: Option<io::Result<()>> = future::poll_fn(|cx: &mut Context<'_>| {
                 match Pin::new(&mut **self.get_mut_stream())
                     .poll_write_response(cx, response, false)
@@ -41139,7 +44001,14 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
-        if self.get_write_buffer().is_empty() && self.get_stream().supports_direct_response() {
+        let supports_direct: bool = {
+            let Self {
+                supports_direct_response,
+                ..
+            } = self;
+            *supports_direct_response
+        };
+        if supports_direct && self.get_write_buffer().is_empty() {
             let direct: Option<io::Result<()>> = future::poll_fn(|cx: &mut Context<'_>| {
                 match Pin::new(&mut **self.get_mut_stream()).poll_write_response(cx, response, true)
                 {
@@ -41285,6 +44154,18 @@ pub struct Stream {
     #[get_mut(skip)]
     #[set(skip)]
     pub(super) ws_client_response: bool,
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) supports_direct_response: bool,
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) parsed_keep_alive: Option<bool>,
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) recycled_headers: Vec<(String, VecDeque<String>)>,
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) leftover: Vec<u8>,
@@ -42300,6 +45181,7 @@ pub type RwLockReadGuardRequest<'a> = RwLockReadGuard<'a, Request>;
 pub type RwLockWriteGuardRequest<'a> = RwLockWriteGuard<'a, Request>;
 pub(super) type ParsedHttpFirstLine<'a> =
     (Method, &'a str, Option<usize>, Option<usize>, HttpVersion);
+pub(crate) type ParsedHttpHead = (RequestFraming, usize, usize, usize, bool);
 ```
 # Path: hyperlane/type/src/request/impl.rs
 ```rust
@@ -42467,6 +45349,40 @@ impl Request {
         self.get_mut_path().clear();
         self.recycle_querys();
         self.recycle_headers();
+        self.get_mut_body().clear();
+        self
+    }
+    #[inline(always)]
+    pub(crate) fn reset_into(
+        &mut self,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) -> &mut Self {
+        self.set_method(Method::default());
+        self.get_mut_host().clear();
+        self.set_version(HttpVersion::default());
+        self.get_mut_path().clear();
+        let querys: &mut RequestQuerys = self.get_mut_querys();
+        if !querys.is_empty() {
+            for entry in querys.drain() {
+                if local_pool.len() < MAX_POOLED_HEADER_ENTRIES
+                    && entry.0.capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
+                    && entry.1.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
+                {
+                    local_pool.push(entry);
+                }
+            }
+        }
+        let headers: &mut RequestHeaders = self.get_mut_headers();
+        if !headers.is_empty() {
+            for entry in headers.drain() {
+                if local_pool.len() < MAX_POOLED_HEADER_ENTRIES
+                    && entry.0.capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
+                    && entry.1.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
+                {
+                    local_pool.push(entry);
+                }
+            }
+        }
         self.get_mut_body().clear();
         self
     }
@@ -42777,7 +45693,8 @@ impl Request {
         buffer: &[u8],
         config: &RequestConfig,
         line_buffer: &mut String,
-    ) -> Result<Option<(RequestFraming, usize, usize, usize)>, RequestError> {
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) -> Result<Option<ParsedHttpHead>, RequestError> {
         let Some(first_lf) = r#fn::find_byte_swar(buffer, BR_U8) else {
             return Ok(None);
         };
@@ -42830,129 +45747,160 @@ impl Request {
         let mut content_length_seen: bool = false;
         let mut transfer_encoding_seen: bool = false;
         let mut host_seen: bool = false;
+        let mut conn_close: bool = false;
+        let mut conn_keep_alive: bool = false;
+        let mut is_ws_upgrade: bool = false;
         let mut pos: usize = first_line_end;
         let mut incomplete_head: bool = false;
         if headers.capacity() == 0 {
             headers.reserve(8);
         }
-        let header_result: Result<(), RequestError> = HEADER_ENTRY_POOL.with(
-            |pool: &RefCell<Vec<(String, VecDeque<String>)>>| -> Result<(), RequestError> {
-                let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
-                if !query.is_empty() {
-                    Self::fill_http_querys_from_pool(query, querys, &mut pool, max_query_count)?;
-                }
-                loop {
-                    let rest: &[u8] = &buffer[pos..];
-                    let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
-                        incomplete_head = true;
-                        return Ok(());
-                    };
-                    let line_end: usize = pos + rel_lf;
-                    let raw_line: &[u8] = if line_end > pos && buffer[line_end - 1] == b'\r' {
-                        &buffer[pos..line_end - 1]
-                    } else {
-                        &buffer[pos..line_end]
-                    };
-                    pos = line_end + 1;
-                    if raw_line.is_empty() {
+        if !query.is_empty() {
+            Self::fill_http_querys_from_pool(query, querys, local_pool, max_query_count)?;
+        }
+        let mut lower_buf: [u8; STACK_HEADER_KEY_LIMIT] = [0u8; STACK_HEADER_KEY_LIMIT];
+        loop {
+            let rest: &[u8] = &buffer[pos..];
+            let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
+                incomplete_head = true;
+                break;
+            };
+            let line_end: usize = pos + rel_lf;
+            let raw_line: &[u8] = if line_end > pos && buffer[line_end - 1] == b'\r' {
+                &buffer[pos..line_end - 1]
+            } else {
+                &buffer[pos..line_end]
+            };
+            pos = line_end + 1;
+            if raw_line.is_empty() {
+                break;
+            }
+            let first_byte: u8 = raw_line[0];
+            if first_byte == SPACE_U8 || first_byte == TAB_U8 {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            header_count += 1;
+            Self::check_http_header_count(header_count, max_header_count)?;
+            let mut colon_pos: usize = raw_line.len();
+            let mut has_upper: bool = false;
+            for (scan_idx, &byte) in raw_line.iter().enumerate() {
+                let lowered: u8 = HTTP_HEADER_TOKEN_LOWER_TABLE[byte as usize];
+                if lowered == 0 {
+                    if byte == COLON_U8 {
+                        colon_pos = scan_idx;
                         break;
                     }
-                    let first_byte: u8 = raw_line[0];
-                    if first_byte == SPACE_U8 || first_byte == TAB_U8 {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                if scan_idx < STACK_HEADER_KEY_LIMIT {
+                    lower_buf[scan_idx] = lowered;
+                } else if lowered != byte {
+                    has_upper = true;
+                }
+            }
+            if colon_pos == 0 || colon_pos == raw_line.len() {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            if colon_pos > max_header_key_size {
+                return Err(RequestError::HeaderKeyTooLong(
+                    HttpStatus::RequestHeaderFieldsTooLarge,
+                ));
+            }
+            let raw_val: &[u8] = &raw_line[colon_pos + 1..];
+            let Some(is_ascii_val) = r#fn::validate_header_value_swar(raw_val) else {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            };
+            let mut val_start: usize = 0;
+            let mut val_end: usize = raw_val.len();
+            while val_start < val_end
+                && (raw_val[val_start] == SPACE_U8 || raw_val[val_start] == TAB_U8)
+            {
+                val_start += 1;
+            }
+            while val_end > val_start
+                && (raw_val[val_end - 1] == SPACE_U8 || raw_val[val_end - 1] == TAB_U8)
+            {
+                val_end -= 1;
+            }
+            let value: &str = if is_ascii_val {
+                unsafe { from_utf8_unchecked(&raw_val[val_start..val_end]) }
+            } else {
+                match from_utf8(&raw_val[val_start..val_end]) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        return Err(RequestError::ReadConnection(HttpStatus::BadRequest));
                     }
-                    header_count += 1;
-                    Self::check_http_header_count(header_count, max_header_count)?;
-                    let mut colon_pos: usize = raw_line.len();
-                    let mut has_upper: bool = false;
-                    for (scan_idx, &byte) in raw_line.iter().enumerate() {
-                        if byte == COLON_U8 {
-                            colon_pos = scan_idx;
-                            break;
-                        }
-                        if !HTTP_HEADER_TOKEN_TABLE[byte as usize] {
+                }
+            };
+            Self::check_http_header_value_size(value, max_header_value_size)?;
+            if colon_pos <= STACK_HEADER_KEY_LIMIT {
+                let lower_key: &str = unsafe { from_utf8_unchecked(&lower_buf[..colon_pos]) };
+                match colon_pos {
+                    4 if lower_key == HOST => {
+                        if host_seen || !is_valid_http_host(value) {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
-                        if byte.is_ascii_uppercase() {
-                            has_upper = true;
-                        }
+                        host_seen = true;
+                        host.clear();
+                        host.push_str(value);
                     }
-                    if colon_pos == 0 || colon_pos == raw_line.len() {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    7 if lower_key == UPGRADE => {
+                        is_ws_upgrade = value.eq_ignore_ascii_case(WEBSOCKET);
                     }
-                    let key_bytes: &[u8] = &raw_line[..colon_pos];
-                    let key: &str = unsafe { from_utf8_unchecked(key_bytes) };
-                    Self::check_http_header_key_size(key, max_header_key_size)?;
-                    let raw_val: &[u8] = &raw_line[colon_pos + 1..];
-                    let Some(is_ascii_val) = r#fn::validate_header_value_swar(raw_val) else {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    };
-                    let mut val_start: usize = 0;
-                    let mut val_end: usize = raw_val.len();
-                    while val_start < val_end
-                        && (raw_val[val_start] == SPACE_U8 || raw_val[val_start] == TAB_U8)
-                    {
-                        val_start += 1;
-                    }
-                    while val_end > val_start
-                        && (raw_val[val_end - 1] == SPACE_U8 || raw_val[val_end - 1] == TAB_U8)
-                    {
-                        val_end -= 1;
-                    }
-                    let value: &str = if is_ascii_val {
-                        unsafe { from_utf8_unchecked(&raw_val[val_start..val_end]) }
-                    } else {
-                        match from_utf8(&raw_val[val_start..val_end]) {
-                            Ok(text) => text,
-                            Err(_) => {
-                                return Err(RequestError::ReadConnection(HttpStatus::BadRequest));
+                    10 if lower_key == CONNECTION => {
+                        if value == KEEP_ALIVE {
+                            conn_keep_alive = true;
+                        } else {
+                            for token in value.split(COMMA_U8 as char) {
+                                let token: &str =
+                                    token.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
+                                if token.eq_ignore_ascii_case(CLOSE) {
+                                    conn_close = true;
+                                } else if token.eq_ignore_ascii_case(KEEP_ALIVE) {
+                                    conn_keep_alive = true;
+                                }
                             }
                         }
-                    };
-                    Self::check_http_header_value_size(value, max_header_value_size)?;
-                    match key.len() {
-                        4 if key.eq_ignore_ascii_case(HOST) => {
-                            if host_seen || !is_valid_http_host(value) {
-                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                            }
-                            host_seen = true;
-                            host.clear();
-                            host.push_str(value);
-                        }
-                        14 if key.eq_ignore_ascii_case(CONTENT_LENGTH) => {
-                            if transfer_encoding_seen {
-                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                            }
-                            if content_length_seen {
-                                return Err(RequestError::InvalidContentLength(
-                                    HttpStatus::BadRequest,
-                                ));
-                            }
-                            content_length_seen = true;
-                            content_size = Self::check_http_body_size(value, max_body_size)?;
-                        }
-                        17 if key.eq_ignore_ascii_case(HTTP_HEADER_TRANSFER_ENCODING) => {
-                            if *version != HTTP_HOST_REQUIRED_VERSION || content_length_seen {
-                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                            }
-                            transfer_encoding_seen = true;
-                        }
-                        _ => {}
                     }
-                    Self::insert_http_header_from_pool(headers, &mut pool, key, has_upper, value);
+                    14 if lower_key == CONTENT_LENGTH => {
+                        if transfer_encoding_seen {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        if content_length_seen {
+                            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                        }
+                        content_length_seen = true;
+                        content_size = Self::check_http_body_size(value, max_body_size)?;
+                    }
+                    17 if lower_key == HTTP_HEADER_TRANSFER_ENCODING => {
+                        if *version != HTTP_HOST_REQUIRED_VERSION || content_length_seen {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        transfer_encoding_seen = true;
+                    }
+                    _ => {}
                 }
-                Ok(())
-            },
-        );
-        header_result?;
+                Self::insert_http_header_from_pool(headers, local_pool, lower_key, false, value);
+            } else {
+                let key: &str = unsafe { from_utf8_unchecked(&raw_line[..colon_pos]) };
+                Self::insert_http_header_from_pool(headers, local_pool, key, has_upper, value);
+            }
+        }
         if incomplete_head {
-            self.reset();
+            self.reset_into(local_pool);
             line_buffer.clear();
             return Ok(None);
         }
         if *version == HTTP_HOST_REQUIRED_VERSION && !host_seen {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
+        let keep_alive: bool = if conn_close {
+            is_ws_upgrade
+        } else if conn_keep_alive {
+            true
+        } else {
+            version.is_http1_1_or_higher() || is_ws_upgrade
+        };
         if transfer_encoding_seen {
             let values: &VecDeque<String> = headers
                 .get(HTTP_HEADER_TRANSFER_ENCODING)
@@ -42962,6 +45910,7 @@ impl Request {
                 pos,
                 target_start,
                 target_end,
+                keep_alive,
             )));
         }
         Ok(Some((
@@ -42969,6 +45918,7 @@ impl Request {
             pos,
             target_start,
             target_end,
+            keep_alive,
         )))
     }
     pub(crate) async fn get_http_headers<R>(
@@ -43107,6 +46057,7 @@ impl Request {
     ) {
         let (mut name, mut values): (String, VecDeque<String>) = pool
             .pop()
+            .or_else(take_header_entry)
             .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
         name.clear();
         if has_upper {
@@ -43444,7 +46395,7 @@ impl Request {
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let values: &VecDeque<String> = self.get_header_ref(COOKIE)?;
+        let values: &VecDeque<String> = self.get_headers().get(COOKIE)?;
         for header_value in values {
             if let Some(found) = Cookie::find_value(header_value, key_ref) {
                 return Some(found);
@@ -43758,6 +46709,17 @@ pub(crate) const HTTP_HEADER_TOKEN_TABLE: [bool; 256] = {
                 | b'~'
         );
         table[idx] = is_alnum || is_punct;
+        idx += 1;
+    }
+    table
+};
+pub(crate) const HTTP_HEADER_TOKEN_LOWER_TABLE: [u8; 256] = {
+    let mut table: [u8; 256] = [0; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        if HTTP_HEADER_TOKEN_TABLE[idx] {
+            table[idx] = (idx as u8).to_ascii_lowercase();
+        }
         idx += 1;
     }
     table
@@ -46014,7 +48976,11 @@ impl HttpUrlComponents {
     where
         U: AsRef<str>,
     {
-        let parsed_url: Url = Url::parse(url.as_ref())?;
+        let raw: &str = url.as_ref();
+        if let Some(fast) = try_parse_fast_http_url(raw) {
+            return Ok(fast);
+        }
+        let parsed_url: Url = Url::parse(raw)?;
         let protocol: String = parsed_url.scheme().to_string();
         let res: Self = Self {
             protocol,
@@ -46038,12 +49004,62 @@ pub enum HttpUrlError {
     Unknown,
 }
 ```
+# Path: hyperlane/type/src/http_url/const.rs
+```rust
+pub(crate) const URL_PREFIX_HTTP: &str = "http://";
+pub(crate) const URL_PREFIX_HTTPS: &str = "https://";
+pub(crate) const URL_DEFAULT_PORT_HTTP: u16 = 80;
+pub(crate) const URL_DEFAULT_PORT_HTTPS: u16 = 443;
+pub(crate) const URL_PUNYCODE_PREFIX: &[u8] = b"xn--";
+pub(crate) const URL_HYPHEN_U8: u8 = b'-';
+pub(crate) const URL_MASK_HOST: u8 = 0x01;
+pub(crate) const URL_MASK_PATH: u8 = 0x02;
+pub(crate) const URL_MASK_QUERY: u8 = 0x04;
+pub(crate) const URL_MASK_FRAGMENT: u8 = 0x08;
+pub(crate) const URL_FAST_CHAR_MASK: [u8; 256] = {
+    let mut table: [u8; 256] = [0; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        let byte: u8 = idx as u8;
+        let mut mask: u8 = 0;
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-' {
+            mask |= URL_MASK_HOST;
+        }
+        if matches!(byte, 0x21..=0x7e) {
+            let bad_common: bool = byte == b'"' || byte == b'<' || byte == b'>';
+            let bad_path_extra: bool = byte == b'#'
+                || byte == b'%'
+                || byte == b'?'
+                || byte == b'\\'
+                || byte == b'^'
+                || byte == b'`'
+                || byte == b'{'
+                || byte == b'}';
+            if !bad_common && !bad_path_extra {
+                mask |= URL_MASK_PATH;
+            }
+            if !bad_common && byte != b'#' {
+                mask |= URL_MASK_QUERY;
+            }
+            if !bad_common && byte != b'`' {
+                mask |= URL_MASK_FRAGMENT;
+            }
+        }
+        table[idx] = mask;
+        idx += 1;
+    }
+    table
+};
+```
 # Path: hyperlane/type/src/http_url/mod.rs
 ```rust
+mod r#const;
 mod r#enum;
+mod r#fn;
 mod r#impl;
 mod r#struct;
 pub use {r#enum::*, r#struct::*};
+pub(crate) use {r#const::*, r#fn::*};
 use super::*;
 ```
 # Path: hyperlane/type/src/http_url/struct.rs
@@ -46062,6 +49078,151 @@ pub struct HttpUrlComponents {
     pub(crate) query: Option<String>,
     #[get(type(clone))]
     pub(crate) fragment: Option<String>,
+}
+```
+# Path: hyperlane/type/src/http_url/fn.rs
+```rust
+use super::*;
+#[inline]
+pub(crate) fn try_parse_fast_http_url(raw: &str) -> Option<HttpUrlComponents> {
+    let (protocol, default_port, rest): (&str, u16, &str) =
+        if let Some(after) = raw.strip_prefix(URL_PREFIX_HTTPS) {
+            (HTTPS_LOWERCASE, URL_DEFAULT_PORT_HTTPS, after)
+        } else {
+            let after: &str = raw.strip_prefix(URL_PREFIX_HTTP)?;
+            (HTTP_LOWERCASE, URL_DEFAULT_PORT_HTTP, after)
+        };
+    let bytes: &[u8] = rest.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    let mut colon_pos: Option<usize> = None;
+    let mut prev: u8 = 0;
+    let mut label_start: usize = 0;
+    while pos < len {
+        let byte: u8 = bytes[pos];
+        if byte == ROOT_PATH_U8 || byte == QUERY_U8 || byte == HASH_U8 {
+            break;
+        }
+        if byte == COLON_U8 {
+            colon_pos = Some(pos);
+            pos += 1;
+            break;
+        }
+        if (URL_FAST_CHAR_MASK[byte as usize] & URL_MASK_HOST) == 0 {
+            return None;
+        }
+        if byte == POINT_U8 {
+            if pos == 0 || prev == POINT_U8 || prev == URL_HYPHEN_U8 {
+                return None;
+            }
+            if bytes[label_start..pos].starts_with(URL_PUNYCODE_PREFIX) {
+                return None;
+            }
+            label_start = pos + 1;
+        } else if byte == URL_HYPHEN_U8 && (pos == 0 || prev == POINT_U8) {
+            return None;
+        }
+        prev = byte;
+        pos += 1;
+    }
+    let host_end: usize = colon_pos.unwrap_or(pos);
+    if host_end == 0 || prev == POINT_U8 || prev == URL_HYPHEN_U8 {
+        return None;
+    }
+    if bytes[label_start].is_ascii_digit()
+        || bytes[label_start..host_end].starts_with(URL_PUNYCODE_PREFIX)
+    {
+        return None;
+    }
+    let port: Option<u16> = if colon_pos.is_some() {
+        let port_start: usize = pos;
+        let mut parsed_port: u32 = 0;
+        while pos < len {
+            let byte: u8 = bytes[pos];
+            if byte == ROOT_PATH_U8 || byte == QUERY_U8 || byte == HASH_U8 {
+                break;
+            }
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            parsed_port = parsed_port * 10 + u32::from(byte - ZERO_STR_U8);
+            if parsed_port > u32::from(u16::MAX) {
+                return None;
+            }
+            pos += 1;
+        }
+        if pos == port_start {
+            return None;
+        }
+        let port_u16: u16 = parsed_port as u16;
+        if port_u16 == default_port {
+            None
+        } else {
+            Some(port_u16)
+        }
+    } else {
+        None
+    };
+    let path_start: usize = pos;
+    let mut prev_path: u8 = 0;
+    while pos < len {
+        let byte: u8 = bytes[pos];
+        if byte == QUERY_U8 || byte == HASH_U8 {
+            break;
+        }
+        if (URL_FAST_CHAR_MASK[byte as usize] & URL_MASK_PATH) == 0 {
+            return None;
+        }
+        if prev_path == ROOT_PATH_U8 && byte == POINT_U8 {
+            return None;
+        }
+        prev_path = byte;
+        pos += 1;
+    }
+    let path_end: usize = pos;
+    let query: Option<&str> = if pos < len && bytes[pos] == QUERY_U8 {
+        pos += 1;
+        let query_start: usize = pos;
+        while pos < len {
+            let byte: u8 = bytes[pos];
+            if byte == HASH_U8 {
+                break;
+            }
+            if (URL_FAST_CHAR_MASK[byte as usize] & URL_MASK_QUERY) == 0 {
+                return None;
+            }
+            pos += 1;
+        }
+        Some(&rest[query_start..pos])
+    } else {
+        None
+    };
+    let fragment: Option<&str> = if pos < len {
+        pos += 1;
+        let frag_start: usize = pos;
+        while pos < len {
+            if (URL_FAST_CHAR_MASK[bytes[pos] as usize] & URL_MASK_FRAGMENT) == 0 {
+                return None;
+            }
+            pos += 1;
+        }
+        Some(&rest[frag_start..pos])
+    } else {
+        None
+    };
+    let path_str: &str = if path_end > path_start {
+        &rest[path_start..path_end]
+    } else {
+        DEFAULT_HTTP_PATH
+    };
+    Some(HttpUrlComponents {
+        protocol: protocol.to_owned(),
+        host: Some(rest[..host_end].to_owned()),
+        port,
+        path: Some(path_str.to_owned()),
+        query: query.map(str::to_owned),
+        fragment: fragment.map(str::to_owned),
+    })
 }
 ```
 # Path: hyperlane/cli/README.md
@@ -48875,6 +52036,9 @@ fn test_timeout_helpers_formatting_deadline_and_attrs() {
     assert_eq!(parse_timeout_header_ms("badms"), None);
     assert_eq!(parse_timeout_header_ms("bads"), None);
     assert_eq!(parse_timeout_header_ms("bad"), None);
+    assert_eq!(parse_timeout_header_ms("1a2"), None);
+    assert_eq!(parse_timeout_header_ms("999999999999999999999"), None);
+    assert_eq!(parse_timeout_header_ms("18446744073709551616"), None);
     let mut buf: [u8; 20] = [0u8; 20];
     assert_eq!(format_u64_decimal_stack(0, &mut buf), "0");
     assert_eq!(format_u64_decimal_stack(7, &mut buf), "7");
@@ -48975,6 +52139,14 @@ fn test_timeout_config_and_response_variants() {
     let mut invalid_hdr_req: Request = Request::default();
     put_req_header(&mut invalid_hdr_req, "x-request-timeout", "not-a-number");
     assert_eq!(default_plugin.resolve_budget_ms(&invalid_hdr_req), 5_000);
+    let mut multi_hdr_req: Request = Request::default();
+    put_req_header(&mut multi_hdr_req, "x-other", "1");
+    put_req_header(&mut multi_hdr_req, "x-request-timeout", "1500");
+    assert_eq!(default_plugin.resolve_budget_ms(&multi_hdr_req), 1_500);
+    let mut cap_hdr_req: Request = Request::default();
+    cap_hdr_req.get_mut_headers().reserve(32);
+    put_req_header(&mut cap_hdr_req, "x-request-timeout", "1200");
+    assert_eq!(default_plugin.resolve_budget_ms(&cap_hdr_req), 1_200);
     let mut ctx_no_expose: Context = Context::default();
     default_plugin.apply_response_hook(&mut ctx_no_expose);
     ctx_no_expose.set_attribute(
@@ -49228,13 +52400,28 @@ impl TimeoutPlugin {
         if base_ms == 0 {
             return 0;
         }
-        if *honor_client_header
-            && !request.get_headers().is_empty()
-            && let Some(values) = request.get_headers().get(client_header_lower.as_str())
-            && let Some(raw) = values.back()
-            && let Some(client_ms) = parse_timeout_header_ms(raw)
-        {
-            return base_ms.min(client_ms);
+        if *honor_client_header {
+            let headers: &RequestHeaders = request.get_headers();
+            if !headers.is_empty() {
+                let raw_opt: Option<&String> = if headers.len() == 1 && headers.capacity() <= 16 {
+                    headers
+                        .iter()
+                        .next()
+                        .filter(|(k, _): &(&String, &VecDeque<String>)| {
+                            k.as_str() == client_header_lower.as_str()
+                        })
+                        .and_then(|(_, vals): (&String, &VecDeque<String>)| vals.back())
+                } else {
+                    headers
+                        .get(client_header_lower.as_str())
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                };
+                if let Some(raw) = raw_opt
+                    && let Some(client_ms) = parse_timeout_header_ms(raw)
+                {
+                    return base_ms.min(client_ms);
+                }
+            }
         }
         base_ms
     }
@@ -49472,6 +52659,21 @@ pub(crate) fn parse_ascii_u64(raw: &[u8]) -> Option<u64> {
 }
 #[inline]
 pub fn parse_timeout_header_ms(raw: &str) -> Option<u64> {
+    let raw_bytes: &[u8] = raw.as_bytes();
+    if !raw_bytes.is_empty()
+        && raw_bytes[0].is_ascii_digit()
+        && raw_bytes[raw_bytes.len() - 1].is_ascii_digit()
+    {
+        let mut acc: u64 = 0;
+        for &b in raw_bytes {
+            let digit: u8 = b.wrapping_sub(b'0');
+            if digit > 9 {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
+        }
+        return if acc == 0 { None } else { Some(acc) };
+    }
     let trimmed: &str = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -49561,7 +52763,7 @@ pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
 pub(crate) use r#static::*;
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     future::Future,
@@ -49571,8 +52773,8 @@ use std::{
 };
 use {
     hyperlane::{
-        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, Response, ServerHook, Status,
-        Stream, tokio::time::timeout,
+        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, RequestHeaders, Response,
+        ServerHook, Status, Stream, tokio::time::timeout,
     },
     lombok_macros::*,
 };
@@ -49591,6 +52793,7 @@ use super::*;
 use std::{
     io,
     net::SocketAddr,
+    str::from_utf8,
     thread::{JoinHandle, spawn},
 };
 use hyperlane::{
@@ -49681,8 +52884,14 @@ fn test_metrics_formatting_auth_atomic_f64_and_started_at_helpers() {
     push_i64_nl(-7, &mut out);
     push_i64_nl(5, &mut out);
     push_f64_nl(0.0, &mut out);
+    push_f64_nl(240.0, &mut out);
+    push_f64_nl(-1.0, &mut out);
     push_f64_nl(1.25, &mut out);
-    assert_eq!(out, "0\n99\n100\n12345\n-7\n5\n0\n1.25\n");
+    push_f64_nl(1e20, &mut out);
+    assert_eq!(
+        out,
+        "0\n99\n100\n12345\n-7\n5\n0\n240\n-1\n1.25\n100000000000000000000\n"
+    );
     assert!(!constant_time_eq(b"a", b"ab"));
     assert!(!constant_time_eq(b"ab", b"ac"));
     assert!(constant_time_eq(b"abc", b"abc"));
@@ -50047,6 +53256,7 @@ impl Default for Counter {
 impl Counter {
     pub fn new() -> Self {
         Self {
+            active_shard_mask: AtomicU32::new(0),
             shards: Box::new(from_fn(|_: usize| PaddedAtomicU64::default())),
         }
     }
@@ -50056,17 +53266,26 @@ impl Counter {
     }
     #[inline(always)]
     pub fn inc_by(&self, delta: u64) {
-        let Self { shards } = self;
-        shards[worker_metrics_shard_index()]
-            .value
-            .fetch_add(delta, Ordering::Relaxed);
+        let Self {
+            active_shard_mask,
+            shards,
+        } = self;
+        let idx: usize = worker_metrics_shard_index();
+        mark_shard_active(active_shard_mask, idx);
+        shards[idx].value.fetch_add(delta, Ordering::Relaxed);
     }
     #[inline]
     pub fn get(&self) -> u64 {
-        let Self { shards } = self;
+        let Self {
+            active_shard_mask,
+            shards,
+        } = self;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let mut total: u64 = 0;
-        for shard in shards.iter() {
-            total = total.wrapping_add(shard.value.load(Ordering::Relaxed));
+        while mask != 0 {
+            let idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            total = total.wrapping_add(shards[idx].value.load(Ordering::Relaxed));
         }
         total
     }
@@ -50123,6 +53342,7 @@ impl Histogram {
         Self {
             bounds: sorted.into_boxed_slice(),
             bound_labels: bound_labels.into_boxed_slice(),
+            active_shard_mask: AtomicU32::new(0),
             shard_stride_blocks,
             shard_blocks: shard_blocks.into_boxed_slice(),
         }
@@ -50130,22 +53350,30 @@ impl Histogram {
     #[inline(always)]
     fn load_bucket_total(&self, bucket_idx: usize) -> u64 {
         let Self {
+            active_shard_mask,
             shard_stride_blocks,
             shard_blocks,
             ..
         } = self;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let stride: usize = *shard_stride_blocks;
         let slot_offset: usize = bucket_idx + 1;
         let mut total: u64 = 0;
         if stride == 1 {
-            for block in shard_blocks.iter() {
-                total = total.wrapping_add(block.slots[slot_offset].load(Ordering::Relaxed));
+            while mask != 0 {
+                let shard_idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                total = total.wrapping_add(
+                    shard_blocks[shard_idx].slots[slot_offset].load(Ordering::Relaxed),
+                );
             }
             return total;
         }
         let block_off: usize = slot_offset >> HISTOGRAM_BLOCK_SHIFT;
         let lane: usize = slot_offset & HISTOGRAM_BLOCK_MASK;
-        for shard_idx in 0..METRICS_SHARD_COUNT {
+        while mask != 0 {
+            let shard_idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             total = total.wrapping_add(
                 shard_blocks[shard_idx * stride + block_off].slots[lane].load(Ordering::Relaxed),
             );
@@ -50159,6 +53387,7 @@ impl Histogram {
         }
         let Self {
             bounds,
+            active_shard_mask,
             shard_stride_blocks,
             shard_blocks,
             ..
@@ -50173,6 +53402,7 @@ impl Histogram {
             bounds.partition_point(|bound: &f64| *bound < sample)
         };
         let shard_idx: usize = worker_metrics_shard_index();
+        mark_shard_active(active_shard_mask, shard_idx);
         let slot_offset: usize = idx + 1;
         let stride: usize = *shard_stride_blocks;
         if stride == 1 {
@@ -50191,23 +53421,29 @@ impl Histogram {
     pub fn count(&self) -> u64 {
         let Self {
             bounds,
+            active_shard_mask,
             shard_stride_blocks,
             shard_blocks,
             ..
         } = self;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let bucket_total_count: usize = bounds.len() + 1;
         let stride: usize = *shard_stride_blocks;
         let mut total: u64 = 0;
         if stride == 1 {
             let end_slot: usize = bucket_total_count + 1;
-            for block in shard_blocks.iter() {
-                for slot in &block.slots[1..end_slot] {
+            while mask != 0 {
+                let shard_idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                for slot in &shard_blocks[shard_idx].slots[1..end_slot] {
                     total = total.wrapping_add(slot.load(Ordering::Relaxed));
                 }
             }
             return total;
         }
-        for shard_idx in 0..METRICS_SHARD_COUNT {
+        while mask != 0 {
+            let shard_idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let base: usize = shard_idx * stride;
             for bucket_idx in 0..bucket_total_count {
                 let slot_offset: usize = bucket_idx + 1;
@@ -50223,26 +53459,28 @@ impl Histogram {
     #[inline]
     pub fn sum(&self) -> f64 {
         let Self {
+            active_shard_mask,
             shard_stride_blocks,
             shard_blocks,
             ..
         } = self;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let stride: usize = *shard_stride_blocks;
         let mut total: f64 = 0.0;
         if stride == 1 {
-            for block in shard_blocks.iter() {
-                let bits: u64 = block.slots[0].load(Ordering::Relaxed);
-                if bits != 0 {
-                    total += f64::from_bits(bits);
-                }
+            while mask != 0 {
+                let shard_idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let bits: u64 = shard_blocks[shard_idx].slots[0].load(Ordering::Relaxed);
+                total += f64::from_bits(bits);
             }
             return total;
         }
-        for shard_idx in 0..METRICS_SHARD_COUNT {
+        while mask != 0 {
+            let shard_idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let bits: u64 = shard_blocks[shard_idx * stride].slots[0].load(Ordering::Relaxed);
-            if bits != 0 {
-                total += f64::from_bits(bits);
-            }
+            total += f64::from_bits(bits);
         }
         total
     }
@@ -50271,7 +53509,7 @@ impl Histogram {
                     num_start = format_u64_nl_into(cumulative, &mut num_buf);
                     formatted_val = cumulative;
                 }
-                out.push_str(from_utf8(&num_buf[num_start..]).unwrap_or_default());
+                out.push_str(unsafe { from_utf8_unchecked(&num_buf[num_start..]) });
             }
         }
         let total: u64 = cumulative.wrapping_add(self.load_bucket_total(bucket_prefixes.len()));
@@ -50287,7 +53525,7 @@ impl Histogram {
             if total != formatted_val {
                 num_start = format_u64_nl_into(total, &mut num_buf);
             }
-            let text: &str = from_utf8(&num_buf[num_start..]).unwrap_or_default();
+            let text: &str = unsafe { from_utf8_unchecked(&num_buf[num_start..]) };
             out.push_str(text);
             out.push_str(sum_prefix);
             push_f64_nl(self.sum(), out);
@@ -50354,65 +53592,69 @@ impl MetricsRegistry {
         N: Into<String>,
     {
         let ns: String = namespace.into();
-        let prom_req_header: String = format!(
-            "# HELP {ns}_http_requests_total Total HTTP requests partitioned by status class.\n# TYPE {ns}_http_requests_total counter\n"
+        let dur_name: String = format!("{ns}_http_request_duration_seconds");
+        let mut prom_template: String = String::with_capacity(1536);
+        let mut prom_offsets: [usize; PROM_BUILTIN_SEGMENT_COUNT + 1] =
+            [0; PROM_BUILTIN_SEGMENT_COUNT + 1];
+        let mut seg_idx: usize = 0;
+        let _: fmt::Result = write!(
+            prom_template,
+            "# HELP {ns}_http_requests_total Total HTTP requests partitioned by status class.\n# TYPE {ns}_http_requests_total counter\n{ns}_http_requests_total{{status_class=\"{}\"}} ",
+            STATUS_CLASS_LABELS[0]
         );
-        let prom_req_lines: [String; 6] = from_fn(|idx: usize| {
-            format!(
-                "{ns}_http_requests_total{{status_class=\"{}\"}} ",
-                STATUS_CLASS_LABELS[idx]
-            )
-        });
-        let prom_in_flight_prefix: String = format!(
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        for label in &STATUS_CLASS_LABELS[1..] {
+            let _: fmt::Result = write!(
+                prom_template,
+                "{ns}_http_requests_total{{status_class=\"{label}\"}} "
+            );
+            seg_idx += 1;
+            prom_offsets[seg_idx] = prom_template.len();
+        }
+        let _: fmt::Result = write!(
+            prom_template,
             "# HELP {ns}_http_requests_in_flight Current number of active in-flight HTTP requests.\n# TYPE {ns}_http_requests_in_flight gauge\n{ns}_http_requests_in_flight "
         );
-        let prom_resp_bytes_prefix: String = format!(
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let _: fmt::Result = write!(
+            prom_template,
             "# HELP {ns}_http_response_bytes_total Cumulative HTTP response body bytes sent.\n# TYPE {ns}_http_response_bytes_total counter\n{ns}_http_response_bytes_total "
         );
-        let dur_name: String = format!("{ns}_http_request_duration_seconds");
-        let prom_dur_header: String =
-            format!("# HELP {dur_name} {HELP_HTTP_DURATION}\n# TYPE {dur_name} histogram\n");
-        let prom_dur_bucket_prefixes: Box<[String]> = DEFAULT_LATENCY_BUCKETS
-            .iter()
-            .map(|bound: &f64| format!("{dur_name}_bucket{{le=\"{bound}\"}} "))
-            .collect::<Vec<String>>()
-            .into_boxed_slice();
-        let prom_dur_inf_prefix: String = format!("{dur_name}_bucket{{le=\"+Inf\"}} ");
-        let prom_dur_sum_prefix: String = format!("{dur_name}_sum ");
-        let prom_dur_count_prefix: String = format!("{dur_name}_count ");
-        let mut builtin_est_bytes: usize = prom_req_header.len()
-            + prom_in_flight_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE
-            + prom_resp_bytes_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE
-            + prom_dur_header.len()
-            + prom_dur_inf_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE
-            + prom_dur_sum_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE
-            + 8
-            + prom_dur_count_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE;
-        for line_prefix in &prom_req_lines {
-            builtin_est_bytes += line_prefix.len() + PROM_EST_DIGITS_PER_LINE;
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let _: fmt::Result = write!(
+            prom_template,
+            "# HELP {dur_name} {HELP_HTTP_DURATION}\n# TYPE {dur_name} histogram\n{dur_name}_bucket{{le=\"{}\"}} ",
+            DEFAULT_LATENCY_BUCKETS[0]
+        );
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        for bound in &DEFAULT_LATENCY_BUCKETS[1..] {
+            let _: fmt::Result = write!(prom_template, "{dur_name}_bucket{{le=\"{bound}\"}} ");
+            seg_idx += 1;
+            prom_offsets[seg_idx] = prom_template.len();
         }
-        for bucket_prefix in prom_dur_bucket_prefixes.iter() {
-            builtin_est_bytes += bucket_prefix.len() + PROM_EST_DIGITS_PER_LINE;
-        }
+        let _: fmt::Result = write!(prom_template, "{dur_name}_bucket{{le=\"+Inf\"}} ");
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let _: fmt::Result = write!(prom_template, "{dur_name}_sum ");
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let _: fmt::Result = write!(prom_template, "{dur_name}_count ");
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let builtin_est_bytes: usize =
+            prom_template.len() + PROM_BUILTIN_SEGMENT_COUNT * PROM_EST_DIGITS_PER_LINE + 8;
         let builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| BuiltinMetricsShard::new()));
         Self {
             inner: Arc::new(MetricsRegistryInner {
                 builtin_est_bytes,
-                prom_req_header,
-                prom_req_lines,
-                prom_in_flight_prefix,
-                prom_resp_bytes_prefix,
-                prom_dur_header,
-                prom_dur_bucket_prefixes,
-                prom_dur_inf_prefix,
-                prom_dur_sum_prefix,
-                prom_dur_count_prefix,
+                prom_template: prom_template.into_boxed_str(),
+                prom_offsets,
+                active_shard_mask: AtomicU32::new(0),
                 builtin_shards,
                 duration_extra_sum_bits: AtomicU64::new(0.0_f64.to_bits()),
                 custom_counter_count: AtomicUsize::new(0),
@@ -50546,7 +53788,9 @@ impl MetricsRegistry {
     #[inline(always)]
     pub fn record_request_start(&self) {
         let Self { inner } = self;
-        inner.builtin_shards[worker_metrics_shard_index()]
+        let idx: usize = worker_metrics_shard_index();
+        mark_shard_active(&inner.active_shard_mask, idx);
+        inner.builtin_shards[idx]
             .in_flight
             .fetch_add(1, Ordering::Relaxed);
     }
@@ -50558,7 +53802,9 @@ impl MetricsRegistry {
         duration_ns: u64,
     ) {
         let Self { inner } = self;
-        let shard: &BuiltinMetricsShard = &inner.builtin_shards[worker_metrics_shard_index()];
+        let idx: usize = worker_metrics_shard_index();
+        mark_shard_active(&inner.active_shard_mask, idx);
+        let shard: &BuiltinMetricsShard = &inner.builtin_shards[idx];
         shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         let class_idx: usize = match status_code / 100 {
             2 => 1,
@@ -50589,7 +53835,9 @@ impl MetricsRegistry {
         duration_secs: f64,
     ) {
         let Self { inner } = self;
-        let shard: &BuiltinMetricsShard = &inner.builtin_shards[worker_metrics_shard_index()];
+        let idx: usize = worker_metrics_shard_index();
+        mark_shard_active(&inner.active_shard_mask, idx);
+        let shard: &BuiltinMetricsShard = &inner.builtin_shards[idx];
         shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         let class_idx: usize = match status_code / 100 {
             2 => 1,
@@ -50620,9 +53868,12 @@ impl MetricsRegistry {
     #[inline]
     pub fn total_http_requests(&self) -> u64 {
         let Self { inner } = self;
+        let mut mask: u32 = inner.active_shard_mask.load(Ordering::Acquire);
         let mut total: u64 = 0;
-        for shard in inner.builtin_shards.iter() {
-            for counter in &shard.status_class_counts {
+        while mask != 0 {
+            let idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            for counter in &inner.builtin_shards[idx].status_class_counts {
                 total = total.wrapping_add(counter.load(Ordering::Relaxed));
             }
         }
@@ -50639,7 +53890,11 @@ impl MetricsRegistry {
         let mut bucket_totals: [u64; 12] = [0; 12];
         let mut dur_overflow_total: u64 = 0;
         let mut dur_nanos_total: u128 = 0;
-        for shard in inner.builtin_shards.iter() {
+        let mut mask: u32 = inner.active_shard_mask.load(Ordering::Acquire);
+        while mask != 0 {
+            let shard_idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let shard: &BuiltinMetricsShard = &inner.builtin_shards[shard_idx];
             for (total, count) in status_totals
                 .iter_mut()
                 .zip(shard.status_class_counts.iter())
@@ -50663,27 +53918,23 @@ impl MetricsRegistry {
         }
         let dur_sum_secs: f64 = ((dur_nanos_total as f64) / NANOS_PER_SEC_F64)
             + f64::from_bits(inner.duration_extra_sum_bits.load(Ordering::Relaxed));
-        out.push_str(&inner.prom_req_header);
-        for (line_prefix, count) in inner.prom_req_lines.iter().zip(status_totals.iter()) {
-            out.push_str(line_prefix);
+        let tpl: &str = &inner.prom_template;
+        let off: &[usize; PROM_BUILTIN_SEGMENT_COUNT + 1] = &inner.prom_offsets;
+        for (idx, count) in status_totals.iter().enumerate() {
+            out.push_str(&tpl[off[idx]..off[idx + 1]]);
             push_u64_nl(*count, &mut out);
         }
-        out.push_str(&inner.prom_in_flight_prefix);
+        out.push_str(&tpl[off[6]..off[7]]);
         push_i64_nl(in_flight_total, &mut out);
-        out.push_str(&inner.prom_resp_bytes_prefix);
+        out.push_str(&tpl[off[7]..off[8]]);
         push_u64_nl(resp_bytes_total, &mut out);
-        out.push_str(&inner.prom_dur_header);
         let mut cumulative: u64 = 0;
         let mut num_buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
         let mut num_start: usize = INT_STACK_BUF_LEN;
         let mut formatted_val: u64 = 0;
-        for (bucket_prefix, bucket_count) in inner
-            .prom_dur_bucket_prefixes
-            .iter()
-            .zip(bucket_totals.iter())
-        {
+        for (idx, bucket_count) in bucket_totals.iter().enumerate() {
             cumulative = cumulative.wrapping_add(*bucket_count);
-            out.push_str(bucket_prefix);
+            out.push_str(&tpl[off[8 + idx]..off[9 + idx]]);
             if cumulative < 100 {
                 out.push_str(PROM_DEC_0_99_NL[cumulative as usize]);
             } else {
@@ -50691,26 +53942,26 @@ impl MetricsRegistry {
                     num_start = format_u64_nl_into(cumulative, &mut num_buf);
                     formatted_val = cumulative;
                 }
-                out.push_str(from_utf8(&num_buf[num_start..]).unwrap_or_default());
+                out.push_str(unsafe { from_utf8_unchecked(&num_buf[num_start..]) });
             }
         }
-        out.push_str(&inner.prom_dur_inf_prefix);
+        out.push_str(&tpl[off[20]..off[21]]);
         if dur_count_total < 100 {
             let total_str: &str = PROM_DEC_0_99_NL[dur_count_total as usize];
             out.push_str(total_str);
-            out.push_str(&inner.prom_dur_sum_prefix);
+            out.push_str(&tpl[off[21]..off[22]]);
             push_f64_nl(dur_sum_secs, &mut out);
-            out.push_str(&inner.prom_dur_count_prefix);
+            out.push_str(&tpl[off[22]..off[23]]);
             out.push_str(total_str);
         } else {
             if dur_count_total != formatted_val {
                 num_start = format_u64_nl_into(dur_count_total, &mut num_buf);
             }
-            let text: &str = from_utf8(&num_buf[num_start..]).unwrap_or_default();
+            let text: &str = unsafe { from_utf8_unchecked(&num_buf[num_start..]) };
             out.push_str(text);
-            out.push_str(&inner.prom_dur_sum_prefix);
+            out.push_str(&tpl[off[21]..off[22]]);
             push_f64_nl(dur_sum_secs, &mut out);
-            out.push_str(&inner.prom_dur_count_prefix);
+            out.push_str(&tpl[off[22]..off[23]]);
             out.push_str(text);
         }
         if inner.custom_counter_count.load(Ordering::Acquire) != 0
@@ -50899,6 +54150,8 @@ pub(crate) const MAX_SHARD_DURATION_SECS: f64 = 1_000_000_000.0;
 pub(crate) const CACHE_CONTROL_NO_STORE: &str = "no-store";
 pub(crate) const PREFIX_BEARER: &str = "bearer ";
 pub(crate) const HELP_HTTP_DURATION: &str = "HTTP request latency distribution in seconds.";
+pub(crate) const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+pub(crate) const PROM_BUILTIN_SEGMENT_COUNT: usize = 23;
 pub(crate) const ASCII_ZERO: u8 = b'0';
 ```
 # Path: hyperlane/plugin/metrics/src/struct.rs
@@ -50916,6 +54169,7 @@ pub(crate) struct HistogramShardBlock {
 }
 #[derive(Debug)]
 pub struct Counter {
+    pub(crate) active_shard_mask: AtomicU32,
     pub(crate) shards: Box<[PaddedAtomicU64; METRICS_SHARD_COUNT]>,
 }
 #[derive(Debug, Default)]
@@ -50926,6 +54180,7 @@ pub struct Gauge {
 pub struct Histogram {
     pub(crate) bounds: Box<[f64]>,
     pub(crate) bound_labels: Box<[String]>,
+    pub(crate) active_shard_mask: AtomicU32,
     pub(crate) shard_stride_blocks: usize,
     pub(crate) shard_blocks: Box<[HistogramShardBlock]>,
 }
@@ -50962,15 +54217,9 @@ pub(crate) struct BuiltinMetricsShard {
 }
 pub(crate) struct MetricsRegistryInner {
     pub(crate) builtin_est_bytes: usize,
-    pub(crate) prom_req_header: String,
-    pub(crate) prom_req_lines: [String; 6],
-    pub(crate) prom_in_flight_prefix: String,
-    pub(crate) prom_resp_bytes_prefix: String,
-    pub(crate) prom_dur_header: String,
-    pub(crate) prom_dur_bucket_prefixes: Box<[String]>,
-    pub(crate) prom_dur_inf_prefix: String,
-    pub(crate) prom_dur_sum_prefix: String,
-    pub(crate) prom_dur_count_prefix: String,
+    pub(crate) prom_template: Box<str>,
+    pub(crate) prom_offsets: [usize; PROM_BUILTIN_SEGMENT_COUNT + 1],
+    pub(crate) active_shard_mask: AtomicU32,
     pub(crate) builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]>,
     pub(crate) duration_extra_sum_bits: AtomicU64,
     pub(crate) custom_counter_count: AtomicUsize,
@@ -51041,6 +54290,13 @@ pub(crate) fn format_u64_nl_into(mut value: u64, buf: &mut [u8; INT_STACK_BUF_LE
     pos
 }
 #[inline(always)]
+pub(crate) fn mark_shard_active(mask: &AtomicU32, shard_idx: usize) {
+    let bit: u32 = 1u32 << shard_idx;
+    if (mask.load(Ordering::Relaxed) & bit) == 0 {
+        let _: u32 = mask.fetch_or(bit, Ordering::Release);
+    }
+}
+#[inline(always)]
 pub(crate) fn push_u64_nl(value: u64, out: &mut String) {
     if value < 100 {
         out.push_str(PROM_DEC_0_99_NL[value as usize]);
@@ -51048,7 +54304,7 @@ pub(crate) fn push_u64_nl(value: u64, out: &mut String) {
     }
     let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
     let pos: usize = format_u64_nl_into(value, &mut buf);
-    out.push_str(from_utf8(&buf[pos..]).unwrap_or_default());
+    out.push_str(unsafe { from_utf8_unchecked(&buf[pos..]) });
 }
 #[inline(always)]
 pub(crate) fn push_i64_nl(value: i64, out: &mut String) {
@@ -51061,6 +54317,10 @@ pub(crate) fn push_i64_nl(value: i64, out: &mut String) {
 pub(crate) fn push_f64_nl(value: f64, out: &mut String) {
     if value == 0.0 {
         out.push_str(PROM_DEC_0_99_NL[0]);
+        return;
+    }
+    if value > 0.0 && value < MAX_EXACT_F64_INT && value.fract() == 0.0 {
+        push_u64_nl(value as u64, out);
         return;
     }
     let _: fmt::Result = writeln!(out, "{value}");
@@ -51157,10 +54417,10 @@ use std::{
     cell::Cell,
     collections::VecDeque,
     fmt::{self, Write},
-    str::from_utf8,
+    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -51187,6 +54447,7 @@ use std::{
     any::Any,
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
+    str::from_utf8,
     sync::MutexGuard,
 };
 use hyperlane::{
@@ -51292,6 +54553,15 @@ fn test_audit_sha256_hw_and_sw_kernels_streaming_and_helpers() {
             let mut hw_via_dispatch: [u32; 8] = SHA256_H0;
             sha256_compress_aarch64_or_sw(&mut hw_via_dispatch, &block, true);
             assert_eq!(hw_via_dispatch, sw_state);
+            let long58: [u8; 122] = [b'x'; 122];
+            assert_eq!(
+                sha256_oneshot_aarch64_or_sw(&long58, true),
+                sha256_oneshot_aarch64_or_sw(&long58, false)
+            );
+            assert_eq!(
+                sha256_oneshot_aarch64_or_sw(b"abc", true),
+                sha256_oneshot_aarch64_or_sw(b"abc", false)
+            );
         }
     }
     let mut byte_hasher: AuditSha256 = AuditSha256::new();
@@ -51610,16 +54880,7 @@ impl AuditSha256 {
             last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
             sha256_compress(&mut state, &last_block);
         }
-        let mut out: [u8; 64] = [0u8; 64];
-        let mut pos: usize = 0;
-        for word in state {
-            for byte in word.to_be_bytes() {
-                out[pos] = HEX_LOWER[(byte >> 4) as usize];
-                out[pos + 1] = HEX_LOWER[(byte & 0x0f) as usize];
-                pos += 2;
-            }
-        }
-        out
+        sha256_state_to_hex(state)
     }
 }
 impl InMemoryAuditSink {
@@ -51939,35 +55200,44 @@ impl AuditPlugin {
             + actor_ref.len()
             + action_ref.len()
             + request_id_ref.len();
-        let mut suffix_stack: [u8; AUDIT_SUFFIX_STACK_CAP] = [0u8; AUDIT_SUFFIX_STACK_CAP];
+        let mut suffix_stack: [MaybeUninit<u8>; AUDIT_SUFFIX_STACK_CAP] =
+            [MaybeUninit::uninit(); AUDIT_SUFFIX_STACK_CAP];
         let mut suffix_heap: Vec<u8> = Vec::new();
         let suffix_slice: &[u8] = if suffix_len <= AUDIT_SUFFIX_STACK_CAP {
+            let ptr: *mut u8 = suffix_stack.as_mut_ptr().cast::<u8>();
             let mut pos: usize = 0;
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + method_ref.len()].copy_from_slice(method_ref.as_bytes());
-            pos += method_ref.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + path_ref.len()].copy_from_slice(path_ref.as_bytes());
-            pos += path_ref.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + status_bytes.len()].copy_from_slice(status_bytes);
-            pos += status_bytes.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + actor_ref.len()].copy_from_slice(actor_ref.as_bytes());
-            pos += actor_ref.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + action_ref.len()].copy_from_slice(action_ref.as_bytes());
-            pos += action_ref.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + request_id_ref.len()]
-                .copy_from_slice(request_id_ref.as_bytes());
-            &suffix_stack[..suffix_len]
+            unsafe {
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(method_ref.as_ptr(), method_ref.len());
+                pos += method_ref.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(path_ref.as_ptr(), path_ref.len());
+                pos += path_ref.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(status_bytes.as_ptr(), status_bytes.len());
+                pos += status_bytes.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(actor_ref.as_ptr(), actor_ref.len());
+                pos += actor_ref.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(action_ref.as_ptr(), action_ref.len());
+                pos += action_ref.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(request_id_ref.as_ptr(), request_id_ref.len());
+                from_raw_parts(ptr, suffix_len)
+            }
         } else {
             suffix_heap.reserve(suffix_len);
             suffix_heap.push(AUDIT_FIELD_SEP);
@@ -52001,8 +55271,8 @@ impl AuditPlugin {
                     compute_record_hash_with_suffix(1, ts_bytes, &prev, suffix_slice);
                 (1, prev, digest)
             };
-        let prev_hash: String = from_utf8(&prev_bytes).unwrap_or_default().to_owned();
-        let entry_hash: String = from_utf8(&digest_bytes).unwrap_or_default().to_owned();
+        let prev_hash: String = unsafe { String::from_utf8_unchecked(prev_bytes.to_vec()) };
+        let entry_hash: String = unsafe { String::from_utf8_unchecked(digest_bytes.to_vec()) };
         AuditRecord {
             sequence,
             timestamp_ms,
@@ -52103,7 +55373,17 @@ pub const AUDIT_GENESIS_HASH: &str =
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 pub const ANONYMOUS_ACTOR: &str = "anonymous";
 pub const DEFAULT_REQUEST_ID_HEADER: &str = "x-request-id";
-pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const HEX_PAIR_LUT: &[u8; 512] = b"\
+000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\
+606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f\
+808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\
+a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
+e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const AUDIT_FAST_MSG_STACK_CAP: usize = 256;
 pub(crate) const ATTR_AUDIT_START_MAP_KEY: &str = "External(\"hyperlane_plugin_audit.start\")";
 pub(crate) const ATTR_AUDIT_ACTOR_MAP_KEY: &str = "External(\"hyperlane_plugin_audit.actor\")";
 pub(crate) const ATTR_AUDIT_ACTION_MAP_KEY: &str = "External(\"hyperlane_plugin_audit.action\")";
@@ -52339,6 +55619,109 @@ pub(crate) unsafe fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 
         vst1q_u32(state.as_mut_ptr(), abcd);
         vst1q_u32(state.as_mut_ptr().add(4), efgh);
     }
+}
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+#[inline]
+pub(crate) unsafe fn sha256_compress_regs_aarch64(
+    abcd: &mut uint32x4_t,
+    efgh: &mut uint32x4_t,
+    block: &[u8; 64],
+) {
+    unsafe {
+        let abcd_save: uint32x4_t = *abcd;
+        let efgh_save: uint32x4_t = *efgh;
+        let ptr: *const u8 = block.as_ptr();
+        let mut m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let mut m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        let mut m2: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
+        let mut m3: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
+        sha256_round4_aarch64(abcd, efgh, m0, 0);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_round4_aarch64(abcd, efgh, m1, 4);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_round4_aarch64(abcd, efgh, m2, 8);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_round4_aarch64(abcd, efgh, m3, 12);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        sha256_round4_aarch64(abcd, efgh, m0, 16);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_round4_aarch64(abcd, efgh, m1, 20);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_round4_aarch64(abcd, efgh, m2, 24);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_round4_aarch64(abcd, efgh, m3, 28);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        sha256_round4_aarch64(abcd, efgh, m0, 32);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_round4_aarch64(abcd, efgh, m1, 36);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_round4_aarch64(abcd, efgh, m2, 40);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_round4_aarch64(abcd, efgh, m3, 44);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        sha256_round4_aarch64(abcd, efgh, m0, 48);
+        sha256_round4_aarch64(abcd, efgh, m1, 52);
+        sha256_round4_aarch64(abcd, efgh, m2, 56);
+        sha256_round4_aarch64(abcd, efgh, m3, 60);
+        *abcd = vaddq_u32(*abcd, abcd_save);
+        *efgh = vaddq_u32(*efgh, efgh_save);
+    }
+}
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+pub(crate) unsafe fn sha256_oneshot_aarch64(data: &[u8]) -> [u32; 8] {
+    unsafe {
+        let mut abcd: uint32x4_t = vld1q_u32(SHA256_H0.as_ptr());
+        let mut efgh: uint32x4_t = vld1q_u32(SHA256_H0.as_ptr().add(4));
+        let (chunks, rem): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
+        for chunk in chunks {
+            sha256_compress_regs_aarch64(&mut abcd, &mut efgh, chunk);
+        }
+        let bit_len: u64 = (data.len() as u64).wrapping_mul(8);
+        let mut tail: [u8; 64] = [0u8; 64];
+        tail[..rem.len()].copy_from_slice(rem);
+        tail[rem.len()] = 0x80;
+        if rem.len() < 56 {
+            tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &tail);
+        } else {
+            sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &tail);
+            let mut last: [u8; 64] = [0u8; 64];
+            last[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &last);
+        }
+        let mut state: [u32; 8] = [0u32; 8];
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+        state
+    }
+}
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) fn sha256_oneshot_aarch64_or_sw(data: &[u8], use_hw: bool) -> [u8; 64] {
+    if use_hw {
+        let state: [u32; 8] = unsafe { sha256_oneshot_aarch64(data) };
+        sha256_state_to_hex(state)
+    } else {
+        let mut hasher: AuditSha256 = AuditSha256::new();
+        hasher.update(data);
+        hasher.finalize_hex()
+    }
+}
+#[inline(always)]
+pub(crate) fn sha256_state_to_hex(state: [u32; 8]) -> [u8; 64] {
+    let mut out: [u8; 64] = [0u8; 64];
+    let mut pos: usize = 0;
+    for word in state {
+        for byte in word.to_be_bytes() {
+            let pair: usize = (byte as usize) * 2;
+            out[pos] = HEX_PAIR_LUT[pair];
+            out[pos + 1] = HEX_PAIR_LUT[pair + 1];
+            pos += 2;
+        }
+    }
+    out
 }
 #[inline(always)]
 pub(crate) fn sha256_step(
@@ -52582,9 +55965,39 @@ pub(crate) fn compute_record_hash_with_suffix(
     prev_hash: &[u8; 64],
     suffix: &[u8],
 ) -> [u8; 64] {
-    let mut hasher: AuditSha256 = AuditSha256::new();
     let mut num_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-    hasher.update(format_u64_bytes(sequence, &mut num_buf));
+    let seq_bytes: &[u8] = format_u64_bytes(sequence, &mut num_buf);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let total_len: usize = seq_bytes.len() + 1 + timestamp_bytes.len() + 1 + 64 + suffix.len();
+        if total_len <= AUDIT_FAST_MSG_STACK_CAP {
+            let mut msg_stack: [MaybeUninit<u8>; AUDIT_FAST_MSG_STACK_CAP] =
+                [MaybeUninit::uninit(); AUDIT_FAST_MSG_STACK_CAP];
+            let ptr: *mut u8 = msg_stack.as_mut_ptr().cast::<u8>();
+            let msg_slice: &[u8] = unsafe {
+                let mut pos: usize = 0;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(seq_bytes.as_ptr(), seq_bytes.len());
+                pos += seq_bytes.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(timestamp_bytes.as_ptr(), timestamp_bytes.len());
+                pos += timestamp_bytes.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(prev_hash.as_ptr(), 64);
+                pos += 64;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(suffix.as_ptr(), suffix.len());
+                from_raw_parts(ptr, total_len)
+            };
+            return sha256_oneshot_aarch64_or_sw(msg_slice, has_aarch64_sha2());
+        }
+    }
+    let mut hasher: AuditSha256 = AuditSha256::new();
+    hasher.update(seq_bytes);
     hasher.update_byte(AUDIT_FIELD_SEP);
     hasher.update(timestamp_bytes);
     hasher.update_byte(AUDIT_FIELD_SEP);
@@ -52638,7 +56051,7 @@ pub fn compute_record_hash(record: &AuditRecord) -> String {
             record.get_request_id(),
         ),
     );
-    from_utf8(&digest).unwrap_or_default().to_owned()
+    unsafe { String::from_utf8_unchecked(digest.to_vec()) }
 }
 pub fn verify_audit_chain(records: &[AuditRecord]) -> bool {
     let mut expected_prev: Option<&str> = None;
@@ -52753,7 +56166,8 @@ use std::arch::{
 };
 use std::{
     collections::VecDeque,
-    str::from_utf8,
+    mem::MaybeUninit,
+    slice::from_raw_parts,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -54357,6 +57771,11 @@ async fn test_session_hooks_uninitialized_and_initialized() {
     );
     drop(stream);
     drop(client);
+    let mac_a: [u8; 32] = hmac_sha256(b"cache-key-1", b"msg");
+    let mac_b: [u8; 32] = hmac_sha256(b"cache-key-1", b"msg");
+    let mac_c: [u8; 32] = hmac_sha256(b"cache-key-2", b"msg");
+    assert_eq!(mac_a, mac_b);
+    assert_ne!(mac_a, mac_c);
 }
 ```
 # Path: hyperlane/plugin/session/src/type.rs
@@ -55274,6 +58693,18 @@ pub(crate) static SESSION_PLUGIN: OnceLock<SessionPlugin> = OnceLock::new();
 pub(crate) static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(crate) static SESSION_SEED: OnceLock<u64> = OnceLock::new();
 pub(crate) static EMPTY_SESSION_VALUES: OnceLock<Arc<HashMap<String, String>>> = OnceLock::new();
+thread_local! {
+    pub(crate) static SESSION_HMAC_KEY_CACHE: RefCell<CachedHmacKey> = const {
+        RefCell::new(CachedHmacKey {
+            key_bytes: [0u8; 64],
+            key_len: u8::MAX,
+            pre: HmacSha256Key {
+                ipad_state: [0u32; 8],
+                opad_state: [0u32; 8],
+            },
+        })
+    };
+}
 ```
 # Path: hyperlane/plugin/session/src/const.rs
 ```rust
@@ -55499,6 +58930,11 @@ pub(crate) struct HmacSha256Key {
     pub(crate) ipad_state: [u32; 8],
     pub(crate) opad_state: [u32; 8],
 }
+pub(crate) struct CachedHmacKey {
+    pub(crate) key_bytes: [u8; 64],
+    pub(crate) key_len: u8,
+    pub(crate) pre: HmacSha256Key,
+}
 #[derive(Debug)]
 pub(crate) struct SessionHandleInner {
     pub(crate) dirty: AtomicBool,
@@ -55665,11 +59101,11 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
     out
 }
 #[inline]
-pub(crate) fn sha256_finalize_from_state(
+pub(crate) fn sha256_finalize_words_from_state(
     mut state: [u32; 8],
     data: &[u8],
     prefix_bytes: u64,
-) -> [u8; 32] {
+) -> [u32; 8] {
     let bit_len: u64 = prefix_bytes.wrapping_add(data.len() as u64).wrapping_mul(8);
     if data.len() < 56 {
         let mut block: [u8; 64] = [0u8; 64];
@@ -55677,7 +59113,7 @@ pub(crate) fn sha256_finalize_from_state(
         block[data.len()] = 0x80;
         block[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &block);
-        return sha256_state_to_bytes(&state);
+        return state;
     }
     let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
     for block in blocks {
@@ -55696,21 +59132,101 @@ pub(crate) fn sha256_finalize_from_state(
         last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &last_block);
     }
-    sha256_state_to_bytes(&state)
+    state
 }
-#[inline(always)]
-pub(crate) fn sha256_finalize_32(
-    mut state: [u32; 8],
-    digest: &[u8; 32],
+#[inline]
+pub(crate) fn sha256_finalize_from_state(
+    state: [u32; 8],
+    data: &[u8],
     prefix_bytes: u64,
 ) -> [u8; 32] {
-    let bit_len: u64 = prefix_bytes.wrapping_add(32).wrapping_mul(8);
-    let mut block: [u8; 64] = [0u8; 64];
-    block[..32].copy_from_slice(digest);
-    block[32] = 0x80;
-    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    sha256_compress(&mut state, &block);
-    sha256_state_to_bytes(&state)
+    let words: [u32; 8] = sha256_finalize_words_from_state(state, data, prefix_bytes);
+    sha256_state_to_bytes(&words)
+}
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn sha256_compress_outer_words_aarch64(state: &mut [u32; 8], inner_words: &[u32; 8]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let m2_arr: [u32; 4] = [0x8000_0000, 0, 0, 0];
+        let m3_arr: [u32; 4] = [0, 0, 0, 768];
+        let mut m0: uint32x4_t = vld1q_u32(inner_words.as_ptr());
+        let mut m1: uint32x4_t = vld1q_u32(inner_words.as_ptr().add(4));
+        let mut m2: uint32x4_t = vld1q_u32(m2_arr.as_ptr());
+        let mut m3: uint32x4_t = vld1q_u32(m3_arr.as_ptr());
+        let k: *const u32 = SHA256_K.as_ptr();
+        let mut r: usize = 0;
+        while r < 48 {
+            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
+            let prev0: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t0);
+            efgh = vsha256h2q_u32(efgh, prev0, t0);
+            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
+            let prev1: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t1);
+            efgh = vsha256h2q_u32(efgh, prev1, t1);
+            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
+            let prev2: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t2);
+            efgh = vsha256h2q_u32(efgh, prev2, t2);
+            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
+            let prev3: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t3);
+            efgh = vsha256h2q_u32(efgh, prev3, t3);
+            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            r += 16;
+        }
+        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+#[inline(always)]
+pub(crate) fn sha256_finalize_outer_words(mut state: [u32; 8], inner_words: &[u32; 8]) -> [u8; 32] {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    {
+        sha256_compress_outer_words_aarch64(&mut state, inner_words);
+        sha256_state_to_bytes(&state)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "sha2",
+        target_endian = "little"
+    )))]
+    {
+        let digest: [u8; 32] = sha256_state_to_bytes(inner_words);
+        let mut block: [u8; 64] = [0u8; 64];
+        block[..32].copy_from_slice(&digest);
+        block[32] = 0x80;
+        block[56..64].copy_from_slice(&768u64.to_be_bytes());
+        sha256_compress(&mut state, &block);
+        sha256_state_to_bytes(&state)
+    }
 }
 #[cfg(target_arch = "aarch64")]
 #[cfg(target_feature = "sha2")]
@@ -55849,11 +59365,25 @@ pub(crate) fn precompute_hmac_sha256_key(key: &[u8]) -> HmacSha256Key {
 }
 #[inline]
 pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32] {
-    let inner_hash: [u8; 32] = sha256_finalize_from_state(pre.ipad_state, data, 64);
-    sha256_finalize_32(pre.opad_state, &inner_hash, 64)
+    let inner_words: [u32; 8] = sha256_finalize_words_from_state(pre.ipad_state, data, 64);
+    sha256_finalize_outer_words(pre.opad_state, &inner_words)
 }
 #[inline]
 pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    if key.len() <= 64 {
+        let pre: HmacSha256Key = SESSION_HMAC_KEY_CACHE.with(|cell: &RefCell<CachedHmacKey>| {
+            let mut cache: RefMut<'_, CachedHmacKey> = cell.borrow_mut();
+            if usize::from(cache.key_len) == key.len() && cache.key_bytes[..key.len()] == *key {
+                return cache.pre;
+            }
+            let computed: HmacSha256Key = precompute_hmac_sha256_key(key);
+            cache.key_bytes[..key.len()].copy_from_slice(key);
+            cache.key_len = key.len() as u8;
+            cache.pre = computed;
+            computed
+        });
+        return hmac_sha256_with_key(&pre, data);
+    }
     let pre: HmacSha256Key = precompute_hmac_sha256_key(key);
     hmac_sha256_with_key(&pre, data)
 }
@@ -56060,6 +59590,7 @@ use std::arch::aarch64::{
 };
 use std::{
     array::from_fn,
+    cell::{RefCell, RefMut},
     collections::{HashMap, VecDeque, hash_map::Entry},
     future::Future,
     hash::{BuildHasher, Hasher},
@@ -56131,7 +59662,45 @@ fn test_tracing_w3c_parse_propagate_and_span_export() {
         ))
     );
     assert!(parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none());
+    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_none());
     assert!(parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none());
+    assert_eq!(
+        parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"),
+        Some((
+            "4bf92f3577b34da6a3ce929d0e0e4736".to_owned(),
+            "00f067aa0ba902b7".to_owned(),
+            true
+        ))
+    );
+    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01").is_none());
+    assert!(
+        parse_traceparent_stack("00x4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736x00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7x01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("gg-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+            .is_none()
+    );
     let spans: Arc<Mutex<Vec<SpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let plugin: TracingPlugin = TracingPlugin {
         config: TracingConfig::default(),
@@ -57171,6 +60740,11 @@ pub(crate) const HEX_DECODE_TABLE: [u8; 256] = {
 };
 pub(crate) const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+pub(crate) const SWAR_ASCII_ZERO: u64 = 0x3030_3030_3030_3030;
+pub(crate) const SWAR_HI_NINE: u64 = 0xB9B9_B9B9_B9B9_B9B9;
+pub(crate) const SWAR_ASCII_LOWER_A: u64 = 0x6161_6161_6161_6161;
+pub(crate) const SWAR_HI_LOWER_F: u64 = 0xE6E6_E6E6_E6E6_E6E6;
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;
 ```
 # Path: hyperlane/plugin/tracing/src/struct.rs
@@ -57249,10 +60823,71 @@ pub fn generate_span_id() -> String {
     let buf: [u8; 16] = generate_span_id_bytes();
     from_utf8(&buf).unwrap_or_default().to_owned()
 }
+#[inline(always)]
+pub(crate) fn is_swar_lower_hex_u64(word: u64) -> bool {
+    let low_bits: u64 = word & !SWAR_HI_BITS;
+    let with_hi: u64 = word | SWAR_HI_BITS;
+    let is_digit: u64 = (with_hi - SWAR_ASCII_ZERO) & (SWAR_HI_NINE - low_bits);
+    let is_hex_alpha: u64 = (with_hi - SWAR_ASCII_LOWER_A) & (SWAR_HI_LOWER_F - low_bits);
+    ((!word & (is_digit | is_hex_alpha)) & SWAR_HI_BITS) == SWAR_HI_BITS
+}
 #[inline]
 pub fn parse_traceparent(header: &str) -> Option<(String, String, bool)> {
+    let trimmed: &str = header.trim();
+    let bytes: &[u8; TRACEPARENT_LEN] = trimmed.as_bytes().try_into().ok()?;
+    if bytes[2] != BYTE_DASH || bytes[35] != BYTE_DASH || bytes[52] != BYTE_DASH {
+        return None;
+    }
+    let ver_hi: u8 = HEX_DECODE_TABLE[bytes[0] as usize];
+    let ver_lo: u8 = HEX_DECODE_TABLE[bytes[1] as usize];
+    let flags_hi: u8 = HEX_DECODE_TABLE[bytes[53] as usize];
+    let flags_lo: u8 = HEX_DECODE_TABLE[bytes[54] as usize];
+    let meta_invalid: u8 = (ver_hi | ver_lo) | (flags_hi | flags_lo);
+    let version: u8 = ((ver_hi & 0x0F) << 4) | (ver_lo & 0x0F);
+    if (meta_invalid & 0x80) != 0 || version == TRACEPARENT_INVALID_VERSION {
+        return None;
+    }
+    let t0: u64 = u64::from_ne_bytes([
+        bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
+    ]);
+    let t1: u64 = u64::from_ne_bytes([
+        bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18],
+    ]);
+    let t2: u64 = u64::from_ne_bytes([
+        bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26],
+    ]);
+    let t3: u64 = u64::from_ne_bytes([
+        bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34],
+    ]);
+    let p0: u64 = u64::from_ne_bytes([
+        bytes[36], bytes[37], bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43],
+    ]);
+    let p1: u64 = u64::from_ne_bytes([
+        bytes[44], bytes[45], bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51],
+    ]);
+    let all_lower_hex: bool = is_swar_lower_hex_u64(t0)
+        & is_swar_lower_hex_u64(t1)
+        & is_swar_lower_hex_u64(t2)
+        & is_swar_lower_hex_u64(t3)
+        & is_swar_lower_hex_u64(p0)
+        & is_swar_lower_hex_u64(p1);
+    if all_lower_hex {
+        let trace_diff: u64 = (t0 ^ SWAR_ASCII_ZERO)
+            | (t1 ^ SWAR_ASCII_ZERO)
+            | (t2 ^ SWAR_ASCII_ZERO)
+            | (t3 ^ SWAR_ASCII_ZERO);
+        let parent_diff: u64 = (p0 ^ SWAR_ASCII_ZERO) | (p1 ^ SWAR_ASCII_ZERO);
+        if trace_diff == 0 || parent_diff == 0 {
+            return None;
+        }
+        return Some((
+            trimmed[3..35].to_owned(),
+            trimmed[36..52].to_owned(),
+            (flags_lo & 0x01) != 0,
+        ));
+    }
     let (trace_bytes, parent_bytes, sampled): ([u8; 32], [u8; 16], bool) =
-        parse_traceparent_stack(header)?;
+        parse_traceparent_stack(trimmed)?;
     let trace_id: String = from_utf8(&trace_bytes).unwrap_or_default().to_owned();
     let parent_id: String = from_utf8(&parent_bytes).unwrap_or_default().to_owned();
     Some((trace_id, parent_id, sampled))
@@ -58429,6 +62064,10 @@ fn test_background_writer_helpers_and_batch_drain() {
     drop(tx_none);
     let _: io::Result<()> = remove_file(&path);
 }
+#[test]
+fn test_logger_sanitize_exact_swar_tail() {
+    assert_eq!(LoggerPlugin::sanitize_log_text("\rabcdefgh"), "\\rabcdefgh");
+}
 ```
 # Path: hyperlane/plugin/logger/src/impl.rs
 ```rust
@@ -59068,7 +62707,11 @@ pub(crate) fn find_first_plain_unsafe(bytes: &[u8]) -> Option<usize> {
         let mask: u64 = (non_ascii | below_space) | is_del;
         if mask != 0 {
             let base: usize = idx * 8;
-            for (j, &b) in chunk.iter().enumerate() {
+            #[cfg(target_endian = "little")]
+            let start_j: usize = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(not(target_endian = "little"))]
+            let start_j: usize = 0;
+            for (j, &b) in chunk.iter().enumerate().skip(start_j) {
                 if (b < 0x20 && b != b'\t') || b == 0x7f {
                     return Some(base + j);
                 }
@@ -59098,7 +62741,11 @@ pub(crate) fn find_first_json_unsafe(bytes: &[u8]) -> Option<usize> {
         let mask: u64 = ((non_ascii | below_space) | is_del) | (is_quote | is_bs);
         if mask != 0 {
             let base: usize = idx * 8;
-            for (j, &b) in chunk.iter().enumerate() {
+            #[cfg(target_endian = "little")]
+            let start_j: usize = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(not(target_endian = "little"))]
+            let start_j: usize = 0;
+            for (j, &b) in chunk.iter().enumerate().skip(start_j) {
                 if b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH || b == 0x7f {
                     return Some(base + j);
                 }
@@ -59121,6 +62768,28 @@ pub(crate) fn push_sanitized_plain_from(input: &str, start: usize, out: &mut Str
     let mut safe_start: usize = start;
     let mut idx: usize = start;
     while idx < len {
+        while idx + 8 <= len {
+            let word: u64 = u64::from_ne_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
+            let non_ascii: u64 = word & SWAR_HIGH_BITS;
+            let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & SWAR_HIGH_BITS;
+            let is_del: u64 = word.wrapping_add(SWAR_ONES_BROADCAST) & SWAR_HIGH_BITS;
+            if ((non_ascii | below_space) | is_del) != 0 {
+                break;
+            }
+            idx += 8;
+        }
+        if idx >= len {
+            break;
+        }
         let b: u8 = bytes[idx];
         if b < 0x80 {
             if (b < 0x20 && b != b'\t') || b == 0x7f {
@@ -61047,6 +64716,97 @@ async fn test_compression_hooks_uninitialized_and_initialized() {
     drop(client);
     drop(listener);
 }
+#[test]
+fn test_compression_single_and_multi_header_fast_paths() {
+    let plugin: CompressionPlugin =
+        CompressionPlugin::new(CompressionConfig::default().with_min_body_bytes(4));
+    let mut ctx_single_ce: Context = Context::default();
+    put_req_header(ctx_single_ce.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_single_ce
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_ENCODING, "gzip")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_single_ce));
+    let mut ctx_single_cc: Context = Context::default();
+    put_req_header(ctx_single_cc.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_single_cc
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_CONTROL, "no-transform")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_single_cc));
+    let mut ctx_single_cc_ok: Context = Context::default();
+    put_req_header(ctx_single_cc_ok.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_single_cc_ok
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_CONTROL, "public")
+        .set_body(b"hello world");
+    assert!(plugin.apply_response_compression(&mut ctx_single_cc_ok));
+    let mut ctx_single_vary: Context = Context::default();
+    put_req_header(ctx_single_vary.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_single_vary
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(VARY, "Origin")
+        .set_body(b"hello world");
+    assert!(plugin.apply_response_compression(&mut ctx_single_vary));
+    let mut ctx_multi_ce: Context = Context::default();
+    put_req_header(ctx_multi_ce.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    put_req_header(ctx_multi_ce.get_mut_request(), "x-extra", "1");
+    ctx_multi_ce
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_ENCODING, "gzip")
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_multi_ce));
+    let mut ctx_multi_cc: Context = Context::default();
+    put_req_header(ctx_multi_cc.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    put_req_header(ctx_multi_cc.get_mut_request(), "x-extra", "1");
+    ctx_multi_cc
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_CONTROL, "no-transform")
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_multi_cc));
+    let mut ctx_multi_ct_skip: Context = Context::default();
+    put_req_header(ctx_multi_ct_skip.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    put_req_header(ctx_multi_ct_skip.get_mut_request(), "x-extra", "1");
+    ctx_multi_ct_skip
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "image/png")
+        .set_header("x-extra", "1")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_multi_ct_skip));
+    let mut ctx_multi_ok: Context = Context::default();
+    put_req_header(ctx_multi_ok.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    put_req_header(ctx_multi_ok.get_mut_request(), "x-extra", "1");
+    ctx_multi_ok
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "application/xzip")
+        .set_header("x-extra", "1")
+        .set_body(b"hello world");
+    assert!(plugin.apply_response_compression(&mut ctx_multi_ok));
+    let mut ctx_no_skip: Context = Context::default();
+    put_req_header(ctx_no_skip.get_mut_request(), "x-only", "1");
+    ctx_no_skip
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "image/png")
+        .set_body(b"hello world");
+    let mut no_skip_cfg: CompressionConfig = CompressionConfig::default().with_min_body_bytes(4);
+    no_skip_cfg.set_skip_mime_prefixes(Vec::new());
+    let no_skip_plugin: CompressionPlugin = CompressionPlugin::new(no_skip_cfg);
+    assert!(!no_skip_plugin.apply_response_compression(&mut ctx_no_skip));
+    put_req_header(ctx_no_skip.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_no_skip.get_mut_response().set_header("x-other", "1");
+    assert!(no_skip_plugin.apply_response_compression(&mut ctx_no_skip));
+}
 ```
 # Path: hyperlane/plugin/compression/src/impl.rs
 ```rust
@@ -61231,7 +64991,24 @@ impl CompressionPlugin {
             return false;
         }
         let resp_headers: &ResponseHeaders = response.get_headers();
-        if !resp_headers.is_empty() {
+        let resp_header_count: usize = resp_headers.len();
+        let mut has_vary: bool = false;
+        if resp_header_count == 1 {
+            for (key, vals) in resp_headers {
+                if key == CONTENT_ENCODING
+                    || (key == CACHE_CONTROL
+                        && vals.back().is_some_and(|cc: &String| has_no_transform(cc)))
+                    || (key == CONTENT_TYPE
+                        && !skip_mime_lower.is_empty()
+                        && vals
+                            .back()
+                            .is_some_and(|ct: &String| is_mime_excluded(ct, skip_mime_lower)))
+                {
+                    return false;
+                }
+                has_vary = key == VARY;
+            }
+        } else if resp_header_count > 1 {
             if resp_headers.contains_key(CONTENT_ENCODING) {
                 return false;
             }
@@ -61250,6 +65027,7 @@ impl CompressionPlugin {
             {
                 return false;
             }
+            has_vary = resp_headers.contains_key(VARY);
         }
         let Some(coding) = negotiate_response_coding(
             ctx.get_request(),
@@ -61260,7 +65038,7 @@ impl CompressionPlugin {
             return false;
         };
         let response_mut: &mut Response = ctx.get_mut_response();
-        if !response_mut.get_headers().contains_key(VARY) {
+        if !has_vary {
             response_mut.set_headers_batch(&[
                 (CONTENT_ENCODING, coding.as_str()),
                 (VARY, VARY_ACCEPT_ENCODING),
@@ -61510,9 +65288,14 @@ pub(crate) fn is_mime_excluded(content_type: &str, excluded_prefixes: &[String])
         Some((head, _)) => head.trim_ascii(),
         None => content_type.trim_ascii(),
     };
+    let media_bytes: &[u8] = media.as_bytes();
+    let media_len: usize = media_bytes.len();
     for prefix in excluded_prefixes {
-        if media.len() >= prefix.len()
-            && media.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        let p_bytes: &[u8] = prefix.as_bytes();
+        let p_len: usize = p_bytes.len();
+        if media_len >= p_len
+            && media_bytes[p_len - 1].to_ascii_lowercase() == p_bytes[p_len - 1]
+            && media_bytes[..p_len].eq_ignore_ascii_case(p_bytes)
         {
             return true;
         }
@@ -61543,10 +65326,22 @@ pub(crate) fn negotiate_response_coding(
     enable_gzip: bool,
     enable_deflate: bool,
 ) -> Option<Compress> {
-    if request.get_headers().is_empty() {
+    let req_headers: &RequestHeaders = request.get_headers();
+    let req_len: usize = req_headers.len();
+    if req_len == 0 {
         return None;
     }
-    let values: &VecDeque<String> = request.get_headers().get(ACCEPT_ENCODING)?;
+    let mut values_opt: Option<&VecDeque<String>> = None;
+    if req_len == 1 {
+        for (key, vals) in req_headers {
+            if key == ACCEPT_ENCODING {
+                values_opt = Some(vals);
+            }
+        }
+    } else {
+        values_opt = req_headers.get(ACCEPT_ENCODING);
+    }
+    let values: &VecDeque<String> = values_opt?;
     let raw: &str = values.back()?.trim_ascii();
     match raw {
         AE_GZIP => return enable_gzip.then_some(Compress::Gzip),
@@ -61640,8 +65435,8 @@ use {
     http_compress::Compress,
     hyperlane::{
         ACCEPT_ENCODING, ArcAnySendSync, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
-        CONTENT_TYPE, Context, HttpStatus, Request, Response, ResponseError, ResponseHeaders,
-        ServerHook, Status, Stream, VARY, VARY_ACCEPT_ENCODING,
+        CONTENT_TYPE, Context, HttpStatus, Request, RequestHeaders, Response, ResponseError,
+        ResponseHeaders, ServerHook, Status, Stream, VARY, VARY_ACCEPT_ENCODING,
     },
     lombok_macros::*,
 };
@@ -61659,7 +65454,7 @@ mod openapi;
 use super::*;
 use std::{collections::VecDeque, io, net::SocketAddr};
 use hyperlane::{
-    Lifetime, OpenApiParamMeta, RequestConfig, inventory, render_openapi_json,
+    OpenApiParamMeta, OpenApiResponseMeta, RequestConfig, inventory, render_openapi_json,
     tokio::{
         self,
         io::AsyncReadExt,
@@ -61771,6 +65566,17 @@ fn test_openapi_macro_inventory_discovery_and_core_render() {
                 OpenApiParamMeta::new("filter", "query", false, None),
                 OpenApiParamMeta::new("filter", "query", true, Some("Merged filter")),
             ])
+            .with_request_body_content_type(Some("application/json"))
+            .with_request_body_schema(Some("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}"))
+            .with_responses(&[
+                OpenApiResponseMeta::new(200, "OK", Some("application/json"))
+                    .with_schema(Some("{\"type\":\"string\"}")),
+                OpenApiResponseMeta::new(202, "Accepted", Some("application/json"))
+                    .with_schema(Some("not-valid-json")),
+            ])
+    }
+    inventory::submit! {
+        OpenApiEndpointMeta::new("/inventory-empty", &["GET"], "Empty responses")
             .with_responses(&[])
     }
     let spec: OpenApiSpec = OpenApiSpec::from_inventory("Macro API", "1.2.3");
@@ -61869,6 +65675,7 @@ fn test_openapi_spec_serialization_html_escape_and_etag_matching() {
             "GET",
             OpenApiOperation::new("Fetch order by ID")
                 .with_tag("orders")
+                .with_request_body("application/json")
                 .with_parameter("id", "path", true)
                 .with_response(200, "Order found")
                 .with_response(404, "Order not found"),
@@ -62170,7 +65977,10 @@ impl OpenApiOperation {
         let media_type: String = content_type.into();
         let mut content: Map<String, Value> = Map::new();
         let _: Option<Value> = content.insert(media_type, default_object_schema());
-        self.set_request_body(Some(json!({ "required": true, "content": content })));
+        let mut body: Map<String, Value> = Map::new();
+        let _: Option<Value> = body.insert(OPENAPI_KEY_REQUIRED.to_owned(), Value::Bool(true));
+        let _: Option<Value> = body.insert(OPENAPI_KEY_CONTENT.to_owned(), Value::Object(content));
+        self.set_request_body(Some(Value::Object(body)));
         self
     }
     pub fn with_tag<S>(mut self, tag: S) -> Self
@@ -62309,7 +66119,17 @@ impl OpenApiSpec {
                 }
             }
             if let Some(body_ct) = meta.try_get_request_body_content_type() {
-                op = op.with_request_body(body_ct);
+                let mut content: Map<String, Value> = Map::new();
+                let _: Option<Value> = content.insert(
+                    body_ct.to_owned(),
+                    media_type_schema(meta.try_get_request_body_schema()),
+                );
+                let mut body: Map<String, Value> = Map::new();
+                let _: Option<Value> =
+                    body.insert(OPENAPI_KEY_REQUIRED.to_owned(), Value::Bool(true));
+                let _: Option<Value> =
+                    body.insert(OPENAPI_KEY_CONTENT.to_owned(), Value::Object(content));
+                op.set_request_body(Some(Value::Object(body)));
             }
             if meta.get_responses().is_empty() {
                 op = op.with_response(200, OPENAPI_DEFAULT_RESPONSE_DESC);
@@ -62318,7 +66138,7 @@ impl OpenApiSpec {
                     let mut content: BTreeMap<String, Value> = BTreeMap::new();
                     if let Some(ct) = resp.try_get_content_type() {
                         let _: Option<Value> =
-                            content.insert(ct.to_owned(), default_object_schema());
+                            content.insert(ct.to_owned(), media_type_schema(resp.try_get_schema()));
                     }
                     let _: Option<OpenApiResponse> = op.get_mut_responses().insert(
                         resp.get_status().to_string(),
@@ -62536,6 +66356,8 @@ pub(crate) const OPENAPI_DEFAULT_RESPONSE_DESC: &str = "OK";
 pub(crate) const OPENAPI_SCHEMA_OBJECT: &str = "object";
 pub(crate) const OPENAPI_KEY_SCHEMA: &str = "schema";
 pub(crate) const OPENAPI_KEY_TYPE: &str = "type";
+pub(crate) const OPENAPI_KEY_REQUIRED: &str = "required";
+pub(crate) const OPENAPI_KEY_CONTENT: &str = "content";
 pub(crate) const ATTR_OPENAPI_WIRE_MAP_KEY: &str = "External(\"hyperlane_plugin_openapi_wire\")";
 pub(crate) const OPENAPI_WIRE_SPEC_200: u8 = 0;
 pub(crate) const OPENAPI_WIRE_SPEC_304: u8 = 1;
@@ -62638,6 +66460,16 @@ pub(crate) fn default_object_schema() -> Value {
     let mut outer: Map<String, Value> = Map::new();
     let _: Option<Value> = outer.insert(OPENAPI_KEY_SCHEMA.to_owned(), Value::Object(inner));
     Value::Object(outer)
+}
+pub(crate) fn media_type_schema(raw_schema: Option<&str>) -> Value {
+    if let Some(schema_json) = raw_schema
+        && let Ok(parsed) = from_str::<Value>(schema_json)
+    {
+        let mut outer: Map<String, Value> = Map::new();
+        let _: Option<Value> = outer.insert(OPENAPI_KEY_SCHEMA.to_owned(), parsed);
+        return Value::Object(outer);
+    }
+    default_object_schema()
 }
 pub(crate) fn compute_strong_etag(bytes: &[u8]) -> String {
     let mut hasher: XxHash3_64 = XxHash3_64::default();
@@ -62751,7 +66583,7 @@ use {
     },
     lombok_macros::*,
     serde::{Deserialize, Serialize},
-    serde_json::{Map, Value, json, to_vec},
+    serde_json::{Map, Value, from_str, to_vec},
 };
 ```
 # Path: hyperlane/plugin/sse/README.md
@@ -63081,6 +66913,18 @@ fn test_sse_helpers_formatting_encoding_and_pool() {
     let cr_end_ev: SseEvent = SseEvent::new("a\rb\r\nc\r").with_id("1");
     let cr_wire: Vec<u8> = cr_end_ev.encode();
     assert!(!cr_wire.is_empty());
+    let short_dirty_ev: SseEvent = SseEvent::new("ok")
+        .with_id("a\rb\nc\0d")
+        .with_event("long-clean-event");
+    assert_eq!(
+        short_dirty_ev.encode(),
+        b"id: abcd\nevent: long-clean-event\ndata: ok\n\n"
+    );
+    let long_dirty_ev: SseEvent = SseEvent::new("ok").with_event("long\rdirty\nevent\0val");
+    assert_eq!(
+        long_dirty_ev.encode(),
+        b"event: longdirtyeventval\ndata: ok\n\n"
+    );
     let mut stack: [u8; SSE_EVENT_STACK_CAP] = [0u8; SSE_EVENT_STACK_CAP];
     let full_ev: SseEvent = SseEvent {
         id: Some("1".to_owned()),
@@ -64064,56 +67908,75 @@ impl SseEvent {
         } = self;
         out.clear();
         out.reserve(self.estimated_encoded_len());
-        if let Some(comment_text) = comment.as_deref() {
-            out.extend_from_slice(SSE_COMMENT_PREFIX.as_bytes());
-            write_sanitized_sse_bytes(comment_text, out);
-            out.push(BYTE_LF);
-        }
-        if let Some(id_text) = id.as_deref() {
-            out.extend_from_slice(SSE_FIELD_ID.as_bytes());
-            write_sanitized_sse_bytes(id_text, out);
-            out.push(BYTE_LF);
-        }
-        if let Some(event_text) = event.as_deref() {
-            out.extend_from_slice(SSE_FIELD_EVENT.as_bytes());
-            write_sanitized_sse_bytes(event_text, out);
-            out.push(BYTE_LF);
-        }
-        if let Some(retry_ms) = *retry {
-            out.extend_from_slice(SSE_FIELD_RETRY.as_bytes());
-            write_u64_decimal(retry_ms, out);
-            out.push(BYTE_LF);
-        }
-        let has_data: bool = !data.is_empty() || comment.is_none();
-        if has_data {
-            let mut rest: &[u8] = data.as_bytes();
-            let data_prefix: &[u8] = SSE_FIELD_DATA.as_bytes();
-            loop {
-                match find_line_break(rest) {
-                    None => {
+        let base: *mut u8 = out.as_mut_ptr();
+        let mut dst: *mut u8 = base;
+        unsafe {
+            if let Some(comment_text) = comment.as_deref() {
+                dst = write_sse_field_raw(dst, SSE_COMMENT_PREFIX.as_bytes(), comment_text);
+            }
+            if let Some(id_text) = id.as_deref() {
+                dst = write_sse_field_raw(dst, SSE_FIELD_ID.as_bytes(), id_text);
+            }
+            if let Some(event_text) = event.as_deref() {
+                dst = write_sse_field_raw(dst, SSE_FIELD_EVENT.as_bytes(), event_text);
+            }
+            if let Some(retry_ms) = *retry {
+                let pfx: &[u8] = SSE_FIELD_RETRY.as_bytes();
+                ptr::copy_nonoverlapping(pfx.as_ptr(), dst, pfx.len());
+                dst = dst.add(pfx.len());
+                let mut digits: [u8; U64_DECIMAL_BUF_LEN] = [0u8; U64_DECIMAL_BUF_LEN];
+                let dpos: usize = format_u64_digits(retry_ms, &mut digits);
+                let dlen: usize = U64_DECIMAL_BUF_LEN - dpos;
+                ptr::copy_nonoverlapping(digits.as_ptr().add(dpos), dst, dlen);
+                dst = dst.add(dlen);
+                *dst = BYTE_LF;
+                dst = dst.add(1);
+            }
+            let has_data: bool = !data.is_empty() || comment.is_none();
+            if has_data {
+                let data_bytes: &[u8] = data.as_bytes();
+                let data_prefix: &[u8] = SSE_FIELD_DATA.as_bytes();
+                if let Some(first_lb) = find_line_break(data_bytes) {
+                    out.set_len(dst.offset_from_unsigned(base));
+                    let mut rest: &[u8] = data_bytes;
+                    let mut lb: usize = first_lb;
+                    loop {
                         out.extend_from_slice(data_prefix);
-                        out.extend_from_slice(rest);
-                        out.extend_from_slice(SSE_DOUBLE_LF);
-                        return;
-                    }
-                    Some(pos) => {
-                        out.extend_from_slice(data_prefix);
-                        out.extend_from_slice(&rest[..pos]);
+                        out.extend_from_slice(&rest[..lb]);
                         out.push(BYTE_LF);
-                        let advance: usize = if rest[pos] == BYTE_CR
-                            && pos + 1 < rest.len()
-                            && rest[pos + 1] == BYTE_LF
+                        let advance: usize = if rest[lb] == BYTE_CR
+                            && lb + 1 < rest.len()
+                            && rest[lb + 1] == BYTE_LF
                         {
-                            pos + 2
+                            lb + 2
                         } else {
-                            pos + 1
+                            lb + 1
                         };
                         rest = &rest[advance..];
+                        match find_line_break(rest) {
+                            Some(next_lb) => lb = next_lb,
+                            None => {
+                                out.extend_from_slice(data_prefix);
+                                out.extend_from_slice(rest);
+                                out.extend_from_slice(SSE_DOUBLE_LF);
+                                return;
+                            }
+                        }
                     }
                 }
+                ptr::copy_nonoverlapping(data_prefix.as_ptr(), dst, data_prefix.len());
+                dst = dst.add(data_prefix.len());
+                ptr::copy_nonoverlapping(data_bytes.as_ptr(), dst, data_bytes.len());
+                dst = dst.add(data_bytes.len());
+                ptr::copy_nonoverlapping(SSE_DOUBLE_LF.as_ptr(), dst, SSE_DOUBLE_LF.len());
+                dst = dst.add(SSE_DOUBLE_LF.len());
+                out.set_len(dst.offset_from_unsigned(base));
+                return;
             }
+            *dst = BYTE_LF;
+            dst = dst.add(1);
+            out.set_len(dst.offset_from_unsigned(base));
         }
-        out.push(BYTE_LF);
     }
     #[inline]
     pub(crate) fn encode_into_stack(&self, buf: &mut [u8; SSE_EVENT_STACK_CAP]) -> Option<usize> {
@@ -65336,6 +69199,34 @@ pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
     }
     None
 }
+#[inline(always)]
+pub(crate) unsafe fn write_sse_field_raw(mut dst: *mut u8, prefix: &[u8], raw: &str) -> *mut u8 {
+    unsafe {
+        ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+        dst = dst.add(prefix.len());
+        let bytes: &[u8] = raw.as_bytes();
+        if bytes.len() < 8 {
+            for &b in bytes {
+                if b != BYTE_CR && b != BYTE_LF && b != 0 {
+                    *dst = b;
+                    dst = dst.add(1);
+                }
+            }
+        } else if !has_forbidden_sse_byte(bytes) {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            dst = dst.add(bytes.len());
+        } else {
+            for &b in bytes {
+                if b != BYTE_CR && b != BYTE_LF && b != 0 {
+                    *dst = b;
+                    dst = dst.add(1);
+                }
+            }
+        }
+        *dst = BYTE_LF;
+        dst.add(1)
+    }
+}
 #[inline]
 pub(crate) fn write_sanitized_sse_bytes(raw: &str, out: &mut Vec<u8>) {
     let bytes: &[u8] = raw.as_bytes();
@@ -65583,6 +69474,7 @@ use std::{
     hash::{BuildHasherDefault, Hasher},
     mem::take,
     pin::{Pin, pin},
+    ptr,
     str::from_utf8,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -65734,13 +69626,15 @@ fn test_env_parser_errors_escaping_interpolation_and_config_branches() {
         parse_double_quoted("a\\n\\r\\t\\\"\\\\\\q\"", 1).unwrap(),
         "a\n\r\t\"\\\\q"
     );
-    let parsed_map: BTreeMap<String, String> =
-        parse_dotenv("\n# comment\nexport A=1 # inline\nB='single'\nC=\"${A}\\t2\"\nD=${A}\n")
-            .unwrap();
+    let parsed_map: BTreeMap<String, String> = parse_dotenv(
+        "\n# comment\nexport A=1 # inline\nB='single'\nC=\"${A}\\t2\"\nD=${A}\nE=a#b\n",
+    )
+    .unwrap();
     assert_eq!(parsed_map.get("A").map(String::as_str), Some("1"));
     assert_eq!(parsed_map.get("B").map(String::as_str), Some("single"));
     assert_eq!(parsed_map.get("C").map(String::as_str), Some("1\t2"));
     assert_eq!(parsed_map.get("D").map(String::as_str), Some("1"));
+    assert_eq!(parsed_map.get("E").map(String::as_str), Some("a#b"));
     assert!(parse_dotenv("NO_EQUALS").is_err());
     assert!(parse_dotenv("1INVALID=1").is_err());
     assert!(parse_dotenv("SQ='unclosed").is_err());
@@ -66185,6 +70079,30 @@ pub(crate) const BOOL_YES: &str = "yes";
 pub(crate) const BOOL_ON: &str = "on";
 pub(crate) const BOOL_NO: &str = "no";
 pub(crate) const BOOL_OFF: &str = "off";
+pub(crate) const KEY_START_LUT: [bool; 256] = {
+    let mut lut: [bool; 256] = [false; 256];
+    let mut i: usize = b'A' as usize;
+    while i <= b'Z' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    i = b'a' as usize;
+    while i <= b'z' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    lut[b'_' as usize] = true;
+    lut
+};
+pub(crate) const KEY_CONT_LUT: [bool; 256] = {
+    let mut lut: [bool; 256] = KEY_START_LUT;
+    let mut i: usize = b'0' as usize;
+    while i <= b'9' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    lut
+};
 ```
 # Path: hyperlane/plugin/env/src/struct.rs
 ```rust
@@ -66222,12 +70140,22 @@ pub(crate) fn parse_u64_ascii(raw: &str) -> Option<u64> {
 #[inline(always)]
 pub(crate) fn is_valid_key(key: &str) -> bool {
     let bytes: &[u8] = key.as_bytes();
-    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+    if bytes.is_empty() || !KEY_START_LUT[bytes[0] as usize] {
         return false;
     }
-    bytes
-        .iter()
-        .all(|b: &u8| b.is_ascii_alphanumeric() || *b == b'_')
+    bytes[1..].iter().all(|b: &u8| KEY_CONT_LUT[*b as usize])
+}
+#[inline(always)]
+pub(crate) fn strip_inline_comment(val: &str) -> &str {
+    let bytes: &[u8] = val.as_bytes();
+    let mut i: usize = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && bytes[i - 1] == b' ' {
+            return val[..i - 1].trim_ascii_end();
+        }
+        i += 1;
+    }
+    val
 }
 #[inline]
 pub(crate) fn interpolate_with<'a, F>(raw: &str, lookup: F) -> String
@@ -66265,96 +70193,131 @@ where
     out.push_str(rest);
     out
 }
+#[inline(always)]
+pub(crate) fn interpolate_cow<'a, 'b, F>(raw: Cow<'b, str>, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    if !raw.as_bytes().contains(&ASCII_DOLLAR) {
+        return raw.into_owned();
+    }
+    interpolate_with(raw.as_ref(), lookup)
+}
 #[inline]
-pub(crate) fn parse_double_quoted(raw: &str, line: usize) -> Result<String, EnvError> {
-    if !raw.as_bytes().contains(&ASCII_BACKSLASH) {
-        let Some(end) = raw.find('"') else {
+pub(crate) fn parse_double_quoted(raw: &str, line: usize) -> Result<Cow<'_, str>, EnvError> {
+    let bytes: &[u8] = raw.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b: u8 = bytes[i];
+        if b == b'"' {
+            return Ok(Cow::Borrowed(&raw[..i]));
+        }
+        if b == ASCII_BACKSLASH {
+            let mut out: String = String::with_capacity(raw.len());
+            out.push_str(&raw[..i]);
+            let mut chars: Chars<'_> = raw[i..].chars();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    return Ok(Cow::Owned(out));
+                }
+                if ch == '\\' {
+                    let Some(esc) = chars.next() else {
+                        return Err(EnvError::Syntax {
+                            line,
+                            reason: ERR_UNCLOSED_QUOTE.to_owned(),
+                        });
+                    };
+                    match esc {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
             return Err(EnvError::Syntax {
                 line,
                 reason: ERR_UNCLOSED_QUOTE.to_owned(),
             });
-        };
-        return Ok(raw[..end].to_owned());
-    }
-    let mut out: String = String::with_capacity(raw.len());
-    let mut chars: Chars<'_> = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            return Ok(out);
         }
-        if ch == '\\' {
-            let Some(esc) = chars.next() else {
-                return Err(EnvError::Syntax {
-                    line,
-                    reason: ERR_UNCLOSED_QUOTE.to_owned(),
-                });
-            };
-            match esc {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => {
-                    out.push('\\');
-                    out.push(other);
-                }
-            }
-        } else {
-            out.push(ch);
-        }
+        i += 1;
     }
     Err(EnvError::Syntax {
         line,
         reason: ERR_UNCLOSED_QUOTE.to_owned(),
     })
 }
-pub(crate) fn parse_dotenv_into_map(
-    content: &str,
-    out: &mut HashMapXxHash3_64<String, String>,
-) -> Result<(), EnvError> {
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no: usize = idx + 1;
-        let trimmed: &str = raw_line.trim_ascii();
-        if trimmed.is_empty() || trimmed.as_bytes()[0] == b'#' {
-            continue;
-        }
-        let body: &str = trimmed
-            .strip_prefix(EXPORT_PREFIX)
-            .unwrap_or(trimmed)
-            .trim_ascii_start();
-        let Some((key_raw, val_raw)) = body.split_once('=') else {
-            return Err(EnvError::Syntax {
-                line: line_no,
-                reason: ERR_MISSING_EQ.to_owned(),
-            });
-        };
-        let key: &str = key_raw.trim_ascii();
-        if !is_valid_key(key) {
-            return Err(EnvError::Syntax {
-                line: line_no,
-                reason: ERR_INVALID_KEY.to_owned(),
-            });
-        }
-        let val_trim: &str = val_raw.trim_ascii();
-        let value: String = if let Some(after_sq) = val_trim.strip_prefix('\'') {
-            let Some(end) = after_sq.find('\'') else {
+#[inline(always)]
+pub(crate) fn split_env_key_value(trimmed: &str, line_no: usize) -> Result<(&str, &str), EnvError> {
+    let body: &str = trimmed
+        .strip_prefix(EXPORT_PREFIX)
+        .unwrap_or(trimmed)
+        .trim_ascii_start();
+    let Some((key_raw, val_raw)) = body.split_once('=') else {
+        return Err(EnvError::Syntax {
+            line: line_no,
+            reason: ERR_MISSING_EQ.to_owned(),
+        });
+    };
+    let key: &str = key_raw.trim_ascii();
+    if !is_valid_key(key) {
+        return Err(EnvError::Syntax {
+            line: line_no,
+            reason: ERR_INVALID_KEY.to_owned(),
+        });
+    }
+    Ok((key, val_raw.trim_ascii()))
+}
+#[inline(always)]
+pub(crate) fn parse_env_value<'a, F>(
+    val_trim: &str,
+    line_no: usize,
+    lookup: F,
+) -> Result<String, EnvError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    match val_trim.as_bytes().first().copied() {
+        Some(b'\'') => {
+            let after_sq: &str = &val_trim[1..];
+            let Some(end) = after_sq.as_bytes().iter().position(|b: &u8| *b == b'\'') else {
                 return Err(EnvError::Syntax {
                     line: line_no,
                     reason: ERR_UNCLOSED_QUOTE.to_owned(),
                 });
             };
-            after_sq[..end].to_owned()
-        } else if let Some(after_dq) = val_trim.strip_prefix('"') {
-            let unescaped: String = parse_double_quoted(after_dq, line_no)?;
-            interpolate_with(&unescaped, |k: &str| out.get(k).map(String::as_str))
-        } else {
-            let no_comment: &str = match val_trim.find(" #") {
-                Some(pos) => val_trim[..pos].trim_ascii_end(),
-                None => val_trim,
-            };
-            interpolate_with(no_comment, |k: &str| out.get(k).map(String::as_str))
-        };
+            Ok(after_sq[..end].to_owned())
+        }
+        Some(b'"') => {
+            let unescaped: Cow<'_, str> = parse_double_quoted(&val_trim[1..], line_no)?;
+            Ok(interpolate_cow(unescaped, lookup))
+        }
+        _ => {
+            let no_comment: &str = strip_inline_comment(val_trim);
+            Ok(interpolate_cow(Cow::Borrowed(no_comment), lookup))
+        }
+    }
+}
+pub(crate) fn parse_dotenv_into_map(
+    content: &str,
+    out: &mut HashMapXxHash3_64<String, String>,
+) -> Result<(), EnvError> {
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed: &str = raw_line.trim_ascii();
+        if trimmed.is_empty() || trimmed.as_bytes()[0] == b'#' {
+            continue;
+        }
+        let line_no: usize = idx + 1;
+        let (key, val_trim): (&str, &str) = split_env_key_value(trimmed, line_no)?;
+        let value: String =
+            parse_env_value(val_trim, line_no, |k: &str| out.get(k).map(String::as_str))?;
         let _: Option<String> = out.insert(key.to_owned(), value);
     }
     Ok(())
@@ -66362,47 +70325,14 @@ pub(crate) fn parse_dotenv_into_map(
 pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, EnvError> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for (idx, raw_line) in content.lines().enumerate() {
-        let line_no: usize = idx + 1;
         let trimmed: &str = raw_line.trim_ascii();
         if trimmed.is_empty() || trimmed.as_bytes()[0] == b'#' {
             continue;
         }
-        let body: &str = trimmed
-            .strip_prefix(EXPORT_PREFIX)
-            .unwrap_or(trimmed)
-            .trim_ascii_start();
-        let Some((key_raw, val_raw)) = body.split_once('=') else {
-            return Err(EnvError::Syntax {
-                line: line_no,
-                reason: ERR_MISSING_EQ.to_owned(),
-            });
-        };
-        let key: &str = key_raw.trim_ascii();
-        if !is_valid_key(key) {
-            return Err(EnvError::Syntax {
-                line: line_no,
-                reason: ERR_INVALID_KEY.to_owned(),
-            });
-        }
-        let val_trim: &str = val_raw.trim_ascii();
-        let value: String = if let Some(after_sq) = val_trim.strip_prefix('\'') {
-            let Some(end) = after_sq.find('\'') else {
-                return Err(EnvError::Syntax {
-                    line: line_no,
-                    reason: ERR_UNCLOSED_QUOTE.to_owned(),
-                });
-            };
-            after_sq[..end].to_owned()
-        } else if let Some(after_dq) = val_trim.strip_prefix('"') {
-            let unescaped: String = parse_double_quoted(after_dq, line_no)?;
-            interpolate_with(&unescaped, |k: &str| out.get(k).map(String::as_str))
-        } else {
-            let no_comment: &str = match val_trim.find(" #") {
-                Some(pos) => val_trim[..pos].trim_ascii_end(),
-                None => val_trim,
-            };
-            interpolate_with(no_comment, |k: &str| out.get(k).map(String::as_str))
-        };
+        let line_no: usize = idx + 1;
+        let (key, val_trim): (&str, &str) = split_env_key_value(trimmed, line_no)?;
+        let value: String =
+            parse_env_value(val_trim, line_no, |k: &str| out.get(k).map(String::as_str))?;
         let _: Option<String> = out.insert(key.to_owned(), value);
     }
     Ok(out)
@@ -66422,6 +70352,7 @@ mod tests;
 pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
 pub(crate) use r#static::*;
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env,
     error::Error,
@@ -66738,6 +70669,103 @@ async fn test_canary_hooks_uninitialized_and_initialized() {
     drop(client);
     drop(listener);
 }
+#[test]
+fn test_canary_single_and_multi_header_subject_resolution() {
+    let mut req_empty_vals: Request = Request::default();
+    req_empty_vals.set_path("/p".to_owned());
+    req_empty_vals
+        .get_mut_headers()
+        .insert("x-canary-key".to_owned(), VecDeque::new());
+    assert_eq!(
+        resolve_canary_subject(
+            &req_empty_vals,
+            "/p",
+            Some("x-ov"),
+            "x-canary-key",
+            Some("cid")
+        ),
+        ("/p", false)
+    );
+    let mut req_blank_ov: Request = Request::default();
+    req_blank_ov.set_path("/p".to_owned());
+    req_blank_ov
+        .get_mut_headers()
+        .insert("x-ov".to_owned(), VecDeque::from(["   ".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(&req_blank_ov, "/p", Some("x-ov"), "", None),
+        ("/p", false)
+    );
+    let mut req_multi_ov: Request = Request::default();
+    req_multi_ov.set_path("/p".to_owned());
+    req_multi_ov
+        .get_mut_headers()
+        .insert("x-ov".to_owned(), VecDeque::from(["beta".to_owned()]));
+    req_multi_ov
+        .get_mut_headers()
+        .insert("x-extra".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(
+            &req_multi_ov,
+            "/p",
+            Some("x-ov"),
+            "x-canary-key",
+            Some("cid")
+        ),
+        ("beta", true)
+    );
+    let mut req_multi_blank_ov: Request = Request::default();
+    req_multi_blank_ov.set_path("/p".to_owned());
+    req_multi_blank_ov
+        .get_mut_headers()
+        .insert("x-ov".to_owned(), VecDeque::from(["  ".to_owned()]));
+    req_multi_blank_ov
+        .get_mut_headers()
+        .insert("x-canary-key".to_owned(), VecDeque::from(["u1".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(
+            &req_multi_blank_ov,
+            "/p",
+            Some("x-ov"),
+            "x-canary-key",
+            Some("cid")
+        ),
+        ("u1", false)
+    );
+    let mut req_multi_cookie: Request = Request::default();
+    req_multi_cookie.set_path("/p".to_owned());
+    req_multi_cookie
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["cid=c42".to_owned()]));
+    req_multi_cookie
+        .get_mut_headers()
+        .insert("x-extra".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(&req_multi_cookie, "/p", None, "", Some("cid")),
+        ("c42", false)
+    );
+    let mut req_multi_none: Request = Request::default();
+    req_multi_none.set_path("/p".to_owned());
+    req_multi_none
+        .get_mut_headers()
+        .insert("x-a".to_owned(), VecDeque::from(["1".to_owned()]));
+    req_multi_none
+        .get_mut_headers()
+        .insert("x-b".to_owned(), VecDeque::from(["2".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(
+            &req_multi_none,
+            "/p",
+            Some("x-ov"),
+            "x-canary-key",
+            Some("cid")
+        ),
+        ("/p", false)
+    );
+    assert_eq!(
+        resolve_canary_subject(&req_multi_none, "/p", None, "", None),
+        ("/p", false)
+    );
+}
 ```
 # Path: hyperlane/plugin/canary/src/impl.rs
 ```rust
@@ -66921,44 +70949,21 @@ impl CanaryPlugin {
         let path: &str = request.get_path();
         let rule_idx: usize = self.match_rule_idx(path)?;
         let rule: &CompiledExperiment = &rules[rule_idx];
-        let headers_empty: bool = request.get_headers().is_empty();
-        if !headers_empty
-            && let Some(ov_header) = override_header_lower
-            && let Some(ov_val) = request
-                .get_headers()
-                .get(ov_header.as_str())
-                .and_then(|vals: &VecDeque<String>| vals.back())
-        {
-            let trimmed: &str = ov_val.trim_ascii();
-            if !trimmed.is_empty() {
-                return Some(CanaryDecision {
-                    experiment: rule.name.clone(),
-                    variant: trimmed.to_owned(),
-                    bucket: 0,
-                    overridden: true,
-                });
-            }
+        let (subject, is_override): (&str, bool) = resolve_canary_subject(
+            request,
+            path,
+            override_header_lower.as_deref(),
+            sticky_header_lower.as_str(),
+            sticky_cookie_name.as_deref(),
+        );
+        if is_override {
+            return Some(CanaryDecision {
+                experiment: rule.name.clone(),
+                variant: subject.to_owned(),
+                bucket: 0,
+                overridden: true,
+            });
         }
-        let subject: &str = if headers_empty {
-            path
-        } else if !sticky_header_lower.is_empty()
-            && let Some(val) = request
-                .get_headers()
-                .get(sticky_header_lower.as_str())
-                .and_then(|vals: &VecDeque<String>| vals.back())
-        {
-            val.trim_ascii()
-        } else if let Some(cookie_name) = sticky_cookie_name
-            && let Some(raw_cookie) = request
-                .get_headers()
-                .get(COOKIE)
-                .and_then(|vals: &VecDeque<String>| vals.back())
-            && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
-        {
-            found
-        } else {
-            path
-        };
         let bucket: u16 = bucket_basis_points_prefixed(&rule.hash_prefix, subject);
         for (upper, variant_name) in rule.cumulative.iter() {
             if bucket < *upper {
@@ -66994,52 +70999,22 @@ impl CanaryPlugin {
             let path: &str = request.get_path();
             if let Some(rule_idx) = self.match_rule_idx(path) {
                 let rule: &CompiledExperiment = &rules[rule_idx];
-                let headers_empty: bool = request.get_headers().is_empty();
-                let override_trimmed: Option<&str> = if !headers_empty
-                    && let Some(ov_header) = override_header_lower
-                    && let Some(ov_val) = request
-                        .get_headers()
-                        .get(ov_header.as_str())
-                        .and_then(|vals: &VecDeque<String>| vals.back())
-                {
-                    let trimmed: &str = ov_val.trim_ascii();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed)
-                    }
-                } else {
-                    None
-                };
-                if let Some(ov_str) = override_trimmed {
+                let (subject, is_override): (&str, bool) = resolve_canary_subject(
+                    request,
+                    path,
+                    override_header_lower.as_deref(),
+                    sticky_header_lower.as_str(),
+                    sticky_cookie_name.as_deref(),
+                );
+                if is_override {
                     Some(CanaryRuleMatch {
                         rule_idx,
                         arm_idx: None,
-                        override_variant: Some(ov_str.to_owned()),
+                        override_variant: Some(subject.to_owned()),
                         bucket: 0,
                         overridden: true,
                     })
                 } else {
-                    let subject: &str = if headers_empty {
-                        path
-                    } else if !sticky_header_lower.is_empty()
-                        && let Some(val) = request
-                            .get_headers()
-                            .get(sticky_header_lower.as_str())
-                            .and_then(|vals: &VecDeque<String>| vals.back())
-                    {
-                        val.trim_ascii()
-                    } else if let Some(cookie_name) = sticky_cookie_name
-                        && let Some(raw_cookie) = request
-                            .get_headers()
-                            .get(COOKIE)
-                            .and_then(|vals: &VecDeque<String>| vals.back())
-                        && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
-                    {
-                        found
-                    } else {
-                        path
-                    };
                     let bucket: u16 = bucket_basis_points_prefixed(&rule.hash_prefix, subject);
                     let mut arm_idx: Option<usize> = None;
                     for (idx, (upper, _)) in rule.cumulative.iter().enumerate() {
@@ -67324,6 +71299,69 @@ pub(crate) fn find_cookie_slice<'a>(raw_cookie: &'a str, cookie_name: &str) -> O
     }
     None
 }
+#[inline(always)]
+pub(crate) fn resolve_canary_subject<'a>(
+    request: &'a Request,
+    path: &'a str,
+    override_header_lower: Option<&str>,
+    sticky_header_lower: &str,
+    sticky_cookie_name: Option<&str>,
+) -> (&'a str, bool) {
+    let headers: &RequestHeaders = request.get_headers();
+    let len: usize = headers.len();
+    if len == 0 {
+        return (path, false);
+    }
+    if len == 1 {
+        for (key, vals) in headers {
+            let Some(val) = vals.back() else {
+                return (path, false);
+            };
+            if override_header_lower == Some(key.as_str()) {
+                let trimmed: &'a str = val.trim_ascii();
+                if !trimmed.is_empty() {
+                    return (trimmed, true);
+                }
+            }
+            if !sticky_header_lower.is_empty() && key == sticky_header_lower {
+                return (val.trim_ascii(), false);
+            }
+            if let Some(cookie_name) = sticky_cookie_name
+                && key == COOKIE
+                && let Some(found) = find_cookie_slice(val, cookie_name)
+            {
+                return (found, false);
+            }
+        }
+        return (path, false);
+    }
+    if let Some(ov_header) = override_header_lower
+        && let Some(ov_val) = headers
+            .get(ov_header)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+    {
+        let trimmed: &'a str = ov_val.trim_ascii();
+        if !trimmed.is_empty() {
+            return (trimmed, true);
+        }
+    }
+    if !sticky_header_lower.is_empty()
+        && let Some(val) = headers
+            .get(sticky_header_lower)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+    {
+        return (val.trim_ascii(), false);
+    }
+    if let Some(cookie_name) = sticky_cookie_name
+        && let Some(raw_cookie) = headers
+            .get(COOKIE)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+        && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
+    {
+        return (found, false);
+    }
+    (path, false)
+}
 pub(crate) fn normalize_prefix(raw: &str) -> String {
     let trimmed: &str = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -67394,8 +71432,8 @@ use std::{
 };
 use {
     hyperlane::{
-        ArcAnySendSync, COOKIE, Context, Request, Response, ServerHook, Status, Stream, VARY,
-        XxHash3_64,
+        ArcAnySendSync, COOKIE, Context, Request, RequestHeaders, Response, ServerHook, Status,
+        Stream, VARY, XxHash3_64,
     },
     lombok_macros::*,
 };
@@ -72254,6 +76292,14 @@ fn test_webhook_scalar_sha256_streaming_and_helpers() {
     hasher.write(&[1u8, 2u8, 3u8]);
     assert_eq!(hasher.finish(), 0x010203u64);
     let key: HmacSha256Key = HmacSha256Key::new(b"secret");
+    assert_eq!(
+        hmac_sha256(b"cache-k1", b"m"),
+        hmac_sha256(b"cache-k1", b"m")
+    );
+    assert_ne!(
+        hmac_sha256(b"cache-k1", b"m"),
+        hmac_sha256(b"cache-k2", b"m")
+    );
     assert!(format!("{key:?}").contains(DEBUG_REDACTED));
     let sec: WebhookSecret = WebhookSecret::new("k1", b"secret".to_vec());
     assert!(format!("{sec:?}").contains(DEBUG_REDACTED));
@@ -72806,8 +76852,8 @@ impl HmacSha256Key {
             ipad_state,
             opad_state,
         } = self;
-        let inner_digest: [u8; 32] = sha256_finish_from(*ipad_state, 64, data);
-        hmac_finish_outer(*opad_state, &inner_digest)
+        let inner_words: [u32; 8] = sha256_finish_words_from(*ipad_state, 64, data);
+        hmac_finish_outer_words(*opad_state, &inner_words)
     }
     #[inline]
     pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; 32] {
@@ -73519,6 +77565,18 @@ pub(crate) static WEBHOOK_PLUGIN: OnceLock<WebhookPlugin> = OnceLock::new();
 pub(crate) static WEBHOOK_REJECT_UNAUTH: OnceLock<ArcAnySendSync> = OnceLock::new();
 pub(crate) static WEBHOOK_REJECT_REPLAY: OnceLock<ArcAnySendSync> = OnceLock::new();
 pub(crate) static WEBHOOK_REJECT_TOO_LARGE: OnceLock<ArcAnySendSync> = OnceLock::new();
+thread_local! {
+    pub(crate) static THREAD_HMAC_KEY_CACHE: RefCell<CachedHmacKey> = const {
+        RefCell::new(CachedHmacKey {
+            key_bytes: [0u8; 64],
+            key_len: u8::MAX,
+            pre: HmacSha256Key {
+                ipad_state: [0u32; 8],
+                opad_state: [0u32; 8],
+            },
+        })
+    };
+}
 ```
 # Path: hyperlane/plugin/webhook/src/const.rs
 ```rust
@@ -73705,10 +77763,15 @@ pub struct Sha256State {
     pub(crate) buf_len: usize,
     pub(crate) total_bytes: u64,
 }
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct HmacSha256Key {
     pub(crate) ipad_state: [u32; 8],
     pub(crate) opad_state: [u32; 8],
+}
+pub(crate) struct CachedHmacKey {
+    pub(crate) key_bytes: [u8; 64],
+    pub(crate) key_len: u8,
+    pub(crate) pre: HmacSha256Key,
 }
 #[derive(Clone, Data, Eq, PartialEq)]
 pub struct WebhookSecret {
@@ -73822,6 +77885,20 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 #[inline]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    if key.len() <= 64 {
+        let pre: HmacSha256Key = THREAD_HMAC_KEY_CACHE.with(|cell: &RefCell<CachedHmacKey>| {
+            let mut cache: RefMut<'_, CachedHmacKey> = cell.borrow_mut();
+            if usize::from(cache.key_len) == key.len() && cache.key_bytes[..key.len()] == *key {
+                return cache.pre;
+            }
+            let computed: HmacSha256Key = HmacSha256Key::new(key);
+            cache.key_bytes[..key.len()].copy_from_slice(key);
+            cache.key_len = key.len() as u8;
+            cache.pre = computed;
+            computed
+        });
+        return pre.sign(data);
+    }
     HmacSha256Key::new(key).sign(data)
 }
 #[inline]
@@ -74156,8 +78233,54 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
     out[28..32].copy_from_slice(&state[7].to_be_bytes());
     out
 }
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn sha256_compress_outer_words_aarch64(state: &mut [u32; 8], inner_words: &[u32; 8]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let m2_arr: [u32; 4] = [0x8000_0000, 0, 0, 0];
+        let m3_arr: [u32; 4] = [0, 0, 0, 768];
+        let mut msg: [uint32x4_t; 4] = [
+            vld1q_u32(inner_words.as_ptr()),
+            vld1q_u32(inner_words.as_ptr().add(4)),
+            vld1q_u32(m2_arr.as_ptr()),
+            vld1q_u32(m3_arr.as_ptr()),
+        ];
+        let k: *const u32 = SHA256_K.as_ptr();
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
 #[inline]
-pub(crate) fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_finish_words_from(
+    mut state: [u32; 8],
+    prefix_bytes: u64,
+    data: &[u8],
+) -> [u32; 8] {
     let total_bytes: u64 = prefix_bytes.wrapping_add(data.len() as u64);
     let bit_len: u64 = total_bytes.wrapping_mul(8);
     if data.len() < 56 {
@@ -74166,7 +78289,7 @@ pub(crate) fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, data: &
         tail0[data.len()] = 0x80;
         tail0[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &tail0);
-        return sha256_state_to_bytes(&state);
+        return state;
     }
     let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
     for block in blocks {
@@ -74185,7 +78308,32 @@ pub(crate) fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, data: &
         tail1[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &tail1);
     }
-    sha256_state_to_bytes(&state)
+    state
+}
+#[inline]
+pub(crate) fn sha256_finish_from(state: [u32; 8], prefix_bytes: u64, data: &[u8]) -> [u8; 32] {
+    let final_words: [u32; 8] = sha256_finish_words_from(state, prefix_bytes, data);
+    sha256_state_to_bytes(&final_words)
+}
+#[inline(always)]
+pub(crate) fn hmac_finish_outer_words(opad_state: [u32; 8], inner_words: &[u32; 8]) -> [u8; 32] {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    {
+        let mut state: [u32; 8] = opad_state;
+        sha256_compress_outer_words_aarch64(&mut state, inner_words);
+        sha256_state_to_bytes(&state)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "sha2",
+        target_endian = "little"
+    )))]
+    {
+        let inner_digest: [u8; 32] = sha256_state_to_bytes(inner_words);
+        hmac_finish_outer(opad_state, &inner_digest)
+    }
 }
 #[inline(always)]
 pub(crate) fn hmac_finish_outer(mut opad_state: [u32; 8], inner_digest: &[u8; 32]) -> [u8; 32] {
@@ -74340,6 +78488,7 @@ use std::arch::aarch64::{
 };
 use std::{
     array::from_fn,
+    cell::{RefCell, RefMut},
     cmp::Reverse,
     collections::{HashMap, VecDeque, hash_map::Entry},
     fmt::{self, Debug, Formatter},
@@ -75121,11 +79270,17 @@ impl GrpcFrame {
         if matches!(encoding, Compress::Unknown) {
             let len_u32: u32 = checked_frame_len(payload.len())?;
             let len_bytes: [u8; 4] = len_u32.to_be_bytes();
-            let header: [u8; GRPC_FRAME_HEADER_LEN] =
-                [0u8, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
-            out.reserve(GRPC_FRAME_HEADER_LEN + payload.len());
-            out.extend_from_slice(&header);
-            out.extend_from_slice(payload);
+            let old_len: usize = out.len();
+            let total_add: usize = GRPC_FRAME_HEADER_LEN + payload.len();
+            out.reserve(total_add);
+            unsafe {
+                let dst: *mut u8 = out.as_mut_ptr().add(old_len);
+                dst.write(0u8);
+                dst.add(1).copy_from_nonoverlapping(len_bytes.as_ptr(), 4);
+                dst.add(GRPC_FRAME_HEADER_LEN)
+                    .copy_from_nonoverlapping(payload.as_ptr(), payload.len());
+                out.set_len(old_len + total_add);
+            }
             return Ok(());
         }
         let header_pos: usize = out.len();
@@ -76881,17 +81036,127 @@ async fn test_rpc_plugin_and_hook_fast_and_slow_wire_lifecycle() {
         assert!(from_utf8(&b_slow).unwrap().contains(expect));
     }
 }
+#[tokio::test]
+async fn test_rpc_fast_parser_and_inline_future_branches() {
+    assert_eq!(skip_json_ws(b" \t\r\n{", 0), 4);
+    assert_eq!(skip_json_ws(b"  ", 0), 2);
+    let mut s_idx: usize = 0;
+    assert_eq!(parse_simple_json_str(b"", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"abc", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"\"unterminated", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"\"\x01\"", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"\"a\\nb\"", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"\"\x80\"", &mut s_idx), None);
+    let mut ok_idx: usize = 0;
+    assert_eq!(parse_simple_json_str(b"\"ok\"", &mut ok_idx), Some("ok"));
+    assert_eq!(ok_idx, 4);
+    for bad_int in [
+        b"" as &[u8],
+        b"-",
+        b"-a",
+        b"abc",
+        b"01",
+        b"1.5",
+        b"1e2",
+        b"1E2",
+        b"9223372036854775808",
+        b"-9223372036854775809",
+        b"99999999999999999999999",
+    ] {
+        let mut idx: usize = 0;
+        assert_eq!(parse_simple_json_i64(bad_int, &mut idx), None);
+    }
+    let mut n0: usize = 0;
+    assert_eq!(parse_simple_json_i64(b"0", &mut n0), Some(0));
+    let mut n0c: usize = 0;
+    assert_eq!(parse_simple_json_i64(b"0,", &mut n0c), Some(0));
+    let mut n1: usize = 0;
+    assert_eq!(parse_simple_json_i64(b"123", &mut n1), Some(123));
+    let mut n2: usize = 0;
+    assert_eq!(parse_simple_json_i64(b"-42", &mut n2), Some(-42));
+    let mut nmin: usize = 0;
+    assert_eq!(
+        parse_simple_json_i64(b"-9223372036854775808", &mut nmin),
+        Some(i64::MIN)
+    );
+    let mut p_null: usize = 0;
+    assert_eq!(parse_simple_rpc_params(b"null", &mut p_null), Some(None));
+    let mut p_empty: usize = 0;
+    assert_eq!(
+        parse_simple_rpc_params(b"[]", &mut p_empty),
+        Some(Some(json!([])))
+    );
+    let mut p_mix: usize = 0;
+    assert_eq!(
+        parse_simple_rpc_params(b"[\"s\",1,-2,true,false,null]", &mut p_mix),
+        Some(Some(json!(["s", 1, -2, true, false, null])))
+    );
+    for bad_params in [
+        b"" as &[u8],
+        b"{}",
+        b"[",
+        b"[1",
+        b"[1 2]",
+        b"[\"\\n\"]",
+        b"[1.5]",
+        b"[t]",
+        b"[truX]",
+        b"[f]",
+        b"[falsX]",
+        b"[n]",
+        b"[nulX]",
+        b"[{}]",
+    ] {
+        let mut idx: usize = 0;
+        assert_eq!(parse_simple_rpc_params(bad_params, &mut idx), None);
+    }
+    for bad_obj in [
+        b"" as &[u8],
+        b"[]",
+        b"{\"k\"",
+        b"{\"k\" 1}",
+        b"{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\"}",
+        b"{\"method\":\"a\",\"method\":\"b\"}",
+        b"{\"params\":null,\"params\":null}",
+        b"{\"id\":1,\"id\":2}",
+        b"{\"id\":\"\\n\"}",
+        b"{\"id\":true}",
+        b"{\"id\":",
+        b"{\"id\":nulX}",
+        b"{\"extra\":1}",
+        b"{\"method\":\"a\"",
+        b"{\"method\":\"a\" \"id\":1}",
+        b"{\"method\":\"a\"} trailing",
+    ] {
+        assert!(try_parse_single_rpc_fast(bad_obj).is_none());
+    }
+    let parsed_str_id: BorrowedRpcRequest<'_> =
+        try_parse_single_rpc_fast(br#"{"jsonrpc":"2.0","method":"ok","id":"req-1"}"#).unwrap();
+    assert_eq!(parsed_str_id.id, Some(RpcId::Text("req-1".to_owned())));
+    let parsed_null_id: BorrowedRpcRequest<'_> =
+        try_parse_single_rpc_fast(br#"{"jsonrpc":"2.0","method":"ok","id":null}"#).unwrap();
+    assert_eq!(parsed_null_id.id, None);
+    let big_payload: [u8; 256] = [7u8; 256];
+    let heap_big_res: Result<Value, RpcError> =
+        InlineRpcFuture::new(async move { Ok(json!(big_payload[0])) }).await;
+    assert_eq!(heap_big_res.unwrap(), json!(7));
+    let aligned_val: u128 = 99;
+    let heap_aligned_res: Result<Value, RpcError> =
+        InlineRpcFuture::new(async move { Ok(json!(aligned_val as u64)) }).await;
+    assert_eq!(heap_aligned_res.unwrap(), json!(99));
+}
 ```
 # Path: hyperlane/plugin/rpc/src/type.rs
 ```rust
 use super::*;
 pub type RpcFuture = Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send>>;
 pub type RpcHandler = Arc<dyn Fn(Option<Value>) -> RpcFuture + Send + Sync>;
-pub(crate) type RpcMethodMap = HashMap<String, RpcHandler, BuildHasherDefault<FxHasher>>;
+pub(crate) type RpcMethodHandler = Arc<dyn Fn(Option<Value>) -> InlineRpcFuture + Send + Sync>;
+pub(crate) type RpcMethodMap = HashMap<String, RpcMethodHandler, BuildHasherDefault<FxHasher>>;
 pub(crate) type PreparedRpcCall =
-    Result<(RpcHandler, Option<Value>, Option<RpcId>), Option<Box<RpcResponse>>>;
+    Result<(RpcMethodHandler, Option<Value>, Option<RpcId>), Option<Box<RpcResponse>>>;
 pub(crate) type PreparedBorrowedCall<'a> =
-    Result<(&'a RpcHandler, Option<Value>, Option<RpcId>), Option<CompactRpcResponse>>;
+    Result<(&'a RpcMethodHandler, Option<Value>, Option<RpcId>), Option<CompactRpcResponse>>;
 ```
 # Path: hyperlane/plugin/rpc/src/impl.rs
 ```rust
@@ -77441,6 +81706,61 @@ impl CompactRpcResponse {
         }
     }
 }
+unsafe impl Send for InlineRpcFuture {}
+impl InlineRpcFuture {
+    #[inline(always)]
+    pub(crate) fn new<Fut>(fut: Fut) -> Self
+    where
+        Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
+    {
+        if size_of::<Fut>() <= INLINE_FUT_WORDS * size_of::<u64>()
+            && align_of::<Fut>() <= align_of::<u64>()
+        {
+            let mut buf: [MaybeUninit<u64>; INLINE_FUT_WORDS] =
+                [const { MaybeUninit::uninit() }; INLINE_FUT_WORDS];
+            unsafe {
+                ptr::write(buf.as_mut_ptr().cast::<Fut>(), fut);
+            }
+            return Self {
+                storage: InlineRpcFutureStorage::Inline {
+                    buf,
+                    poll_fn: poll_inline_future::<Fut>,
+                    drop_fn: drop_inline_future::<Fut>,
+                },
+                _pinned: PhantomPinned,
+            };
+        }
+        Self {
+            storage: InlineRpcFutureStorage::Heap(Box::pin(fut)),
+            _pinned: PhantomPinned,
+        }
+    }
+}
+impl Future for InlineRpcFuture {
+    type Output = Result<Value, RpcError>;
+    #[inline(always)]
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        let this: &mut Self = unsafe { self.get_unchecked_mut() };
+        let Self { storage, .. } = this;
+        match storage {
+            InlineRpcFutureStorage::Inline { buf, poll_fn, .. } => unsafe {
+                poll_fn(buf.as_mut_ptr().cast::<u8>(), cx)
+            },
+            InlineRpcFutureStorage::Heap(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+impl Drop for InlineRpcFuture {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { storage, .. } = self;
+        if let InlineRpcFutureStorage::Inline { buf, drop_fn, .. } = storage {
+            unsafe {
+                drop_fn(buf.as_mut_ptr().cast::<u8>());
+            }
+        }
+    }
+}
 impl RpcRouter {
     pub fn new() -> Self {
         Self::default()
@@ -77457,8 +81777,9 @@ impl RpcRouter {
         Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
     {
         let Self { methods, .. } = self;
-        let boxed: RpcHandler = Arc::new(move |params: Option<Value>| Box::pin(handler(params)));
-        methods.insert(name.into(), boxed);
+        let wrapped: RpcMethodHandler =
+            Arc::new(move |params: Option<Value>| InlineRpcFuture::new(handler(params)));
+        methods.insert(name.into(), wrapped);
         self
     }
     pub fn has_method(&self, name: &str) -> bool {
@@ -77553,12 +81874,18 @@ impl RpcRouter {
         &self,
         raw: &[u8],
     ) -> Result<Option<CompactRpcResponse>, StaticRpcErrorKind> {
-        let item: BorrowedBatchItem<'_> = match from_slice(raw) {
-            Ok(parsed) => parsed,
-            Err(_) => return Err(StaticRpcErrorKind::ParseError),
-        };
-        let BorrowedBatchItem::Request(req) = item else {
-            return Err(StaticRpcErrorKind::InvalidRequest);
+        let req: BorrowedRpcRequest<'_> = match try_parse_single_rpc_fast(raw) {
+            Some(fast_req) => fast_req,
+            None => {
+                let item: BorrowedBatchItem<'_> = match from_slice(raw) {
+                    Ok(parsed) => parsed,
+                    Err(_) => return Err(StaticRpcErrorKind::ParseError),
+                };
+                let BorrowedBatchItem::Request(parsed_req) = item else {
+                    return Err(StaticRpcErrorKind::InvalidRequest);
+                };
+                parsed_req
+            }
         };
         match self.prepare_borrowed_call(req) {
             Ok((handler, params, id_opt)) => {
@@ -77597,7 +81924,7 @@ impl RpcRouter {
                     Ok((handler, params, id)) => {
                         active.push(slots.len());
                         slots.push(Some(BatchDispatchSlot::Pending {
-                            future: handler(params),
+                            future: Box::pin(handler(params)),
                             id,
                         }));
                     }
@@ -77850,6 +82177,14 @@ pub(crate) enum CompactRpcBody {
     Error(RpcError),
     StaticError(&'static [u8]),
 }
+pub(crate) enum InlineRpcFutureStorage {
+    Inline {
+        buf: [MaybeUninit<u64>; INLINE_FUT_WORDS],
+        poll_fn: unsafe fn(*mut u8, &mut task::Context<'_>) -> Poll<Result<Value, RpcError>>,
+        drop_fn: unsafe fn(*mut u8),
+    },
+    Heap(RpcFuture),
+}
 pub(crate) enum BatchDispatchSlot {
     Ready(CompactRpcResponse),
     Pending {
@@ -77963,6 +82298,8 @@ pub(crate) const BYTE_SPACE: u8 = b' ';
 pub(crate) const BYTE_TAB: u8 = b'\t';
 pub(crate) const BYTE_CR: u8 = b'\r';
 pub(crate) const BYTE_LF: u8 = b'\n';
+pub(crate) const BYTE_COLON: u8 = b':';
+pub(crate) const INLINE_FUT_WORDS: usize = 16;
 ```
 # Path: hyperlane/plugin/rpc/src/struct.rs
 ```rust
@@ -78040,6 +82377,10 @@ pub(crate) struct BorrowedRpcRequest<'a> {
     pub(crate) method: Option<Cow<'a, str>>,
     pub(crate) params: Option<Value>,
     pub(crate) id: Option<RpcId>,
+}
+pub(crate) struct InlineRpcFuture {
+    pub(crate) storage: InlineRpcFutureStorage,
+    pub(crate) _pinned: PhantomPinned,
 }
 pub(crate) struct CompactRpcResponse {
     pub(crate) body: CompactRpcBody,
@@ -78461,6 +82802,250 @@ pub(crate) fn first_non_ws_byte(raw: &[u8]) -> Option<u8> {
         .copied()
         .find(|b: &u8| *b != BYTE_SPACE && *b != BYTE_TAB && *b != BYTE_CR && *b != BYTE_LF)
 }
+#[inline(always)]
+pub(crate) fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
+    let len: usize = bytes.len();
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_CR || b == BYTE_LF {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+#[inline(always)]
+pub(crate) fn parse_simple_json_str<'a>(bytes: &'a [u8], idx: &mut usize) -> Option<&'a str> {
+    let len: usize = bytes.len();
+    let pos: usize = *idx;
+    if pos >= len || bytes[pos] != BYTE_QUOTE {
+        return None;
+    }
+    let start: usize = pos + 1;
+    let mut cur: usize = start;
+    while cur < len {
+        let b: u8 = bytes[cur];
+        if b == BYTE_QUOTE {
+            *idx = cur + 1;
+            return Some(unsafe { from_utf8_unchecked(&bytes[start..cur]) });
+        }
+        if b < 0x20 || b == BYTE_BACKSLASH || b >= 0x80 {
+            return None;
+        }
+        cur += 1;
+    }
+    None
+}
+#[inline(always)]
+pub(crate) fn parse_simple_json_i64(bytes: &[u8], idx: &mut usize) -> Option<i64> {
+    let len: usize = bytes.len();
+    let mut cur: usize = *idx;
+    if cur >= len {
+        return None;
+    }
+    let neg: bool = bytes[cur] == BYTE_DASH;
+    if neg {
+        cur += 1;
+        if cur >= len {
+            return None;
+        }
+    }
+    let first: u8 = bytes[cur].wrapping_sub(BYTE_ZERO);
+    if first >= 10 {
+        return None;
+    }
+    let mut acc: u64 = u64::from(first);
+    cur += 1;
+    if first == 0 {
+        if cur < len && bytes[cur].wrapping_sub(BYTE_ZERO) < 10 {
+            return None;
+        }
+    } else {
+        while cur < len {
+            let d: u8 = bytes[cur].wrapping_sub(BYTE_ZERO);
+            if d < 10 {
+                acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
+                cur += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if cur < len && (bytes[cur] == b'.' || bytes[cur] == b'e' || bytes[cur] == b'E') {
+        return None;
+    }
+    let signed: i64 = if neg {
+        if acc == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else {
+            i64::try_from(acc).ok()?.wrapping_neg()
+        }
+    } else {
+        i64::try_from(acc).ok()?
+    };
+    *idx = cur;
+    Some(signed)
+}
+#[inline]
+pub(crate) fn parse_simple_rpc_params(bytes: &[u8], idx: &mut usize) -> Option<Option<Value>> {
+    let len: usize = bytes.len();
+    let mut cur: usize = *idx;
+    if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_NULL {
+        *idx = cur + 4;
+        return Some(None);
+    }
+    if cur >= len || bytes[cur] != BYTE_LBRACKET {
+        return None;
+    }
+    cur = skip_json_ws(bytes, cur + 1);
+    let mut items: Vec<Value> = Vec::with_capacity(4);
+    if cur < len && bytes[cur] == BYTE_RBRACKET {
+        *idx = cur + 1;
+        return Some(Some(Value::Array(items)));
+    }
+    loop {
+        if cur >= len {
+            return None;
+        }
+        let b: u8 = bytes[cur];
+        let val: Value = if b == BYTE_QUOTE {
+            let s: &str = parse_simple_json_str(bytes, &mut cur)?;
+            Value::String(s.to_owned())
+        } else if b == BYTE_DASH || b.wrapping_sub(BYTE_ZERO) < 10 {
+            let n: i64 = parse_simple_json_i64(bytes, &mut cur)?;
+            Value::Number(n.into())
+        } else if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_TRUE {
+            cur += 4;
+            Value::Bool(true)
+        } else if cur + 5 <= len && bytes[cur..cur + 5] == *JSON_FALSE {
+            cur += 5;
+            Value::Bool(false)
+        } else if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_NULL {
+            cur += 4;
+            Value::Null
+        } else {
+            return None;
+        };
+        items.push(val);
+        cur = skip_json_ws(bytes, cur);
+        if cur >= len {
+            return None;
+        }
+        if bytes[cur] == BYTE_COMMA {
+            cur = skip_json_ws(bytes, cur + 1);
+            continue;
+        }
+        if bytes[cur] == BYTE_RBRACKET {
+            *idx = cur + 1;
+            return Some(Some(Value::Array(items)));
+        }
+        return None;
+    }
+}
+#[inline]
+pub(crate) fn try_parse_single_rpc_fast<'a>(raw: &'a [u8]) -> Option<BorrowedRpcRequest<'a>> {
+    let len: usize = raw.len();
+    let mut cur: usize = skip_json_ws(raw, 0);
+    if cur >= len || raw[cur] != BYTE_LBRACE {
+        return None;
+    }
+    cur = skip_json_ws(raw, cur + 1);
+    let mut jsonrpc: Option<Cow<'a, str>> = None;
+    let mut method: Option<Cow<'a, str>> = None;
+    let mut params: Option<Value> = None;
+    let mut id: Option<RpcId> = None;
+    let mut seen: u8 = 0;
+    loop {
+        let key: &'a str = parse_simple_json_str(raw, &mut cur)?;
+        cur = skip_json_ws(raw, cur);
+        if cur >= len || raw[cur] != BYTE_COLON {
+            return None;
+        }
+        cur = skip_json_ws(raw, cur + 1);
+        match key {
+            FIELD_JSONRPC => {
+                if (seen & 0x01) != 0 {
+                    return None;
+                }
+                seen |= 0x01;
+                let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
+                jsonrpc = Some(Cow::Borrowed(s));
+            }
+            FIELD_METHOD => {
+                if (seen & 0x02) != 0 {
+                    return None;
+                }
+                seen |= 0x02;
+                let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
+                method = Some(Cow::Borrowed(s));
+            }
+            FIELD_PARAMS => {
+                if (seen & 0x04) != 0 {
+                    return None;
+                }
+                seen |= 0x04;
+                params = parse_simple_rpc_params(raw, &mut cur)?;
+            }
+            FIELD_ID => {
+                if (seen & 0x08) != 0 {
+                    return None;
+                }
+                seen |= 0x08;
+                if cur < len && raw[cur] == BYTE_QUOTE {
+                    let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
+                    id = Some(RpcId::Text(s.to_owned()));
+                } else if cur + 4 <= len && raw[cur..cur + 4] == *JSON_NULL {
+                    cur += 4;
+                    id = None;
+                } else {
+                    let n: i64 = parse_simple_json_i64(raw, &mut cur)?;
+                    id = Some(RpcId::Number(n));
+                }
+            }
+            _ => return None,
+        }
+        cur = skip_json_ws(raw, cur);
+        if cur >= len {
+            return None;
+        }
+        if raw[cur] == BYTE_COMMA {
+            cur = skip_json_ws(raw, cur + 1);
+            continue;
+        }
+        if raw[cur] == BYTE_RBRACE {
+            cur = skip_json_ws(raw, cur + 1);
+            if cur != len {
+                return None;
+            }
+            return Some(BorrowedRpcRequest {
+                jsonrpc,
+                method,
+                params,
+                id,
+            });
+        }
+        return None;
+    }
+}
+#[inline]
+pub(crate) unsafe fn poll_inline_future<Fut>(
+    ptr: *mut u8,
+    cx: &mut task::Context<'_>,
+) -> Poll<Result<Value, RpcError>>
+where
+    Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
+{
+    let pinned: Pin<&mut Fut> = unsafe { Pin::new_unchecked(&mut *ptr.cast::<Fut>()) };
+    pinned.poll(cx)
+}
+#[inline]
+pub(crate) unsafe fn drop_inline_future<Fut>(ptr: *mut u8)
+where
+    Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
+{
+    unsafe { ptr::drop_in_place(ptr.cast::<Fut>()) };
+}
 ```
 # Path: hyperlane/plugin/rpc/src/trait.rs
 ```rust
@@ -78486,7 +83071,7 @@ pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
 pub(crate) use {
     r#fn::*,
     r#static::*,
-    r#type::{PreparedBorrowedCall, PreparedRpcCall, RpcMethodMap},
+    r#type::{PreparedBorrowedCall, PreparedRpcCall, RpcMethodHandler, RpcMethodMap},
 };
 use std::{
     borrow::Cow,
@@ -78496,7 +83081,11 @@ use std::{
     fmt::{self, Display, Formatter},
     future::{Future, poll_fn},
     hash::{BuildHasherDefault, Hasher},
+    marker::PhantomPinned,
+    mem::{MaybeUninit, align_of, size_of},
     pin::Pin,
+    ptr,
+    str::from_utf8_unchecked,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -81601,6 +86190,9 @@ pub(crate) fn rate_limit_shard_index(key: &str) -> usize {
 pub(crate) fn ceil_nanos_to_secs(nanos: u64) -> u64 {
     if nanos == 0 {
         return 0;
+    }
+    if nanos <= NANOS_PER_SEC {
+        return 1;
     }
     nanos.div_ceil(NANOS_PER_SEC)
 }
@@ -85468,7 +90060,6 @@ impl InMemoryBroker {
                 config,
                 start_instant: Instant::now(),
                 next_msg_id: AtomicU64::new(1),
-                next_receipt_seq: AtomicU64::new(1),
                 next_topic_id: AtomicU32::new(0),
                 primary_topic: OnceLock::new(),
                 topic_shards,
@@ -85540,7 +90131,6 @@ impl InMemoryBroker {
                 let broker: Arc<TopicBroker> = Arc::new(TopicBroker {
                     topic: topic.to_owned(),
                     topic_id,
-                    published_total: AtomicU64::new(0),
                     state: Mutex::new(TopicBrokerState {
                         group_index: FnvHashMap::with_hasher(BuildHasherDefault::default()),
                         groups: Vec::new(),
@@ -85550,6 +90140,8 @@ impl InMemoryBroker {
                         in_flight: FnvHashMap::with_hasher(BuildHasherDefault::default()),
                         deadlines: VecDeque::new(),
                         dlq: VecDeque::new(),
+                        published_total: 0,
+                        next_receipt_seq: 1,
                     }),
                 });
                 let slot: usize = topic_id as usize;
@@ -85650,7 +90242,7 @@ impl InMemoryBroker {
     }
     #[inline(always)]
     fn lookup_group_slot(state: &TopicBrokerState, group: &str) -> Option<usize> {
-        if group == DEFAULT_MQ_GROUP && state.default_group_idx != MQ_GROUP_UNSET {
+        if state.default_group_idx != MQ_GROUP_UNSET && group == DEFAULT_MQ_GROUP {
             return Some(state.default_group_idx);
         }
         if state.groups.len() <= 8 {
@@ -85722,8 +90314,7 @@ impl InMemoryBroker {
                     .push_back(QueuedMessage::Shared(shared));
             }
         }
-        drop(state);
-        topic_broker.published_total.fetch_add(1, Ordering::Relaxed);
+        state.published_total = state.published_total.wrapping_add(1);
         Ok(())
     }
     #[inline]
@@ -85823,7 +90414,8 @@ impl InMemoryBroker {
             }
         };
         let now_mono: u64 = *mono_cache.get_or_insert_with(|| self.monotonic_now_ms());
-        let seq: u64 = inner.next_receipt_seq.fetch_add(1, Ordering::Relaxed);
+        let seq: u64 = state.next_receipt_seq;
+        state.next_receipt_seq = seq.wrapping_add(1);
         let receipt_id: u64 = encode_receipt_id(topic_broker.topic_id, seq);
         let visible_after_ms: u64 =
             now_mono.saturating_add(inner.config.get_visibility_timeout_ms());
@@ -85978,8 +90570,8 @@ impl InMemoryBroker {
                 None => (0, 0, 0),
             };
         let dead_lettered: usize = state.dlq.len();
+        let published_total: u64 = state.published_total;
         drop(state);
-        let published_total: u64 = topic_broker.published_total.load(Ordering::Relaxed);
         Ok(MqStats {
             queued,
             in_flight,
@@ -86141,6 +90733,7 @@ pub(crate) enum InFlightMessage {
 ```rust
 use super::*;
 pub(crate) static MQ_PLUGIN: OnceLock<MqPlugin> = OnceLock::new();
+pub(crate) static MQ_TIME_ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
 ```
 # Path: hyperlane/plugin/mq/src/const.rs
 ```rust
@@ -86241,18 +90834,18 @@ pub(crate) struct TopicBrokerState {
     pub(crate) in_flight: FnvHashMap<u64, InFlightEntry>,
     pub(crate) deadlines: VecDeque<(u64, u64)>,
     pub(crate) dlq: VecDeque<MqMessage>,
+    pub(crate) published_total: u64,
+    pub(crate) next_receipt_seq: u64,
 }
 pub(crate) struct TopicBroker {
     pub(crate) topic: String,
     pub(crate) topic_id: u32,
-    pub(crate) published_total: AtomicU64,
     pub(crate) state: Mutex<TopicBrokerState>,
 }
 pub(crate) struct InMemoryBrokerInner {
     pub(crate) config: MqConfig,
     pub(crate) start_instant: Instant,
     pub(crate) next_msg_id: AtomicU64,
-    pub(crate) next_receipt_seq: AtomicU64,
     pub(crate) next_topic_id: AtomicU32,
     pub(crate) primary_topic: OnceLock<Arc<TopicBroker>>,
     pub(crate) topic_shards: Box<[TopicShard; MQ_SHARD_COUNT]>,
@@ -86282,16 +90875,26 @@ pub struct MqPlugin {
 # Path: hyperlane/plugin/mq/src/fn.rs
 ```rust
 use super::*;
-#[inline]
+#[inline(always)]
 pub(crate) fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| {
-            dur.as_secs()
-                .saturating_mul(1_000)
-                .saturating_add(u64::from(dur.subsec_millis()))
-        })
-        .unwrap_or(0)
+    let &(base_ms, base_instant): &(u64, Instant) = MQ_TIME_ANCHOR.get_or_init(|| {
+        let epoch_ms: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| {
+                dur.as_secs()
+                    .saturating_mul(1_000)
+                    .saturating_add(u64::from(dur.subsec_millis()))
+            })
+            .unwrap_or(0);
+        (epoch_ms, Instant::now())
+    });
+    let elapsed: Duration = base_instant.elapsed();
+    base_ms.saturating_add(
+        elapsed
+            .as_secs()
+            .saturating_mul(1_000)
+            .saturating_add(u64::from(elapsed.subsec_millis())),
+    )
 }
 #[inline(always)]
 pub(crate) fn mq_topic_shard_index(topic: &str) -> usize {
@@ -88271,14 +92874,14 @@ impl EtagPlugin {
                 match config.get_strength() {
                     EtagStrength::Strong => {
                         let buf: [u8; 18] = format_strong_etag_stack(digest);
-                        let tag: &str = from_utf8(&buf).unwrap_or_default();
+                        let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
                         ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
                     }
                     EtagStrength::Weak => {
                         let buf: [u8; 20] = format_weak_etag_stack(digest);
-                        let tag: &str = from_utf8(&buf).unwrap_or_default();
+                        let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
                         ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
@@ -88376,7 +92979,15 @@ pub const DEFAULT_MIN_ETAG_BYTES: usize = 0;
 pub const DEFAULT_PRECONDITION_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 pub const DEFAULT_PRECONDITION_BODY: &[u8] =
     br#"{"error":"precondition_failed","message":"entity tag precondition failed"}"#;
-pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const HEX_PAIR_LUT: &[u8; 512] = b"\
+000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
+404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\
+606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f\
+808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\
+a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
+e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
 pub(crate) const WEAK_PREFIX: &str = "W/";
 pub(crate) const ROOT_SLASH: &str = "/";
 pub(crate) const ATTR_ETAG_IF_MATCH_REJECT: &str = "hyperlane_plugin_etag_if_match_reject";
@@ -88422,8 +93033,9 @@ pub(crate) fn format_strong_etag_stack(digest: u64) -> [u8; 18] {
     let mut out: [u8; 18] = [b'"'; 18];
     let bytes: [u8; 8] = digest.to_be_bytes();
     for i in 0..8usize {
-        out[1 + i * 2] = HEX_LOWER[(bytes[i] >> 4) as usize];
-        out[2 + i * 2] = HEX_LOWER[(bytes[i] & 0x0f) as usize];
+        let pair: usize = (bytes[i] as usize) * 2;
+        out[1 + i * 2] = HEX_PAIR_LUT[pair];
+        out[2 + i * 2] = HEX_PAIR_LUT[pair + 1];
     }
     out
 }
@@ -88434,8 +93046,9 @@ pub(crate) fn format_weak_etag_stack(digest: u64) -> [u8; 20] {
     out[1] = b'/';
     let bytes: [u8; 8] = digest.to_be_bytes();
     for i in 0..8usize {
-        out[3 + i * 2] = HEX_LOWER[(bytes[i] >> 4) as usize];
-        out[4 + i * 2] = HEX_LOWER[(bytes[i] & 0x0f) as usize];
+        let pair: usize = (bytes[i] as usize) * 2;
+        out[3 + i * 2] = HEX_PAIR_LUT[pair];
+        out[4 + i * 2] = HEX_PAIR_LUT[pair + 1];
     }
     out
 }
@@ -88444,11 +93057,11 @@ pub fn compute_etag(body: &[u8], strength: EtagStrength) -> String {
     match strength {
         EtagStrength::Strong => {
             let buf: [u8; 18] = format_strong_etag_stack(digest);
-            from_utf8(&buf).unwrap_or_default().to_owned()
+            unsafe { String::from_utf8_unchecked(buf.to_vec()) }
         }
         EtagStrength::Weak => {
             let buf: [u8; 20] = format_weak_etag_stack(digest);
-            from_utf8(&buf).unwrap_or_default().to_owned()
+            unsafe { String::from_utf8_unchecked(buf.to_vec()) }
         }
     }
 }
@@ -88522,7 +93135,7 @@ pub(crate) use r#static::*;
 use std::{
     collections::VecDeque,
     hash::Hasher,
-    str::from_utf8,
+    str::from_utf8_unchecked,
     sync::{Arc, OnceLock},
 };
 use {
@@ -88650,6 +93263,69 @@ fn test_tenant_helpers_and_context_lookup() {
     assert_eq!(extract_path_tenant("/t/acme", "/t"), Some("acme"));
     assert_eq!(extract_path_tenant("/t/acme/orders", "/t"), Some("acme"));
     assert_eq!(extract_path_tenant("/t/bad!id/orders", "/t"), None);
+    let mut cap_hdr_req: Request = Request::default();
+    cap_hdr_req.get_mut_headers().reserve(32);
+    put_req_header(&mut cap_hdr_req, "x-tenant-id", "acme");
+    assert_eq!(
+        find_request_header_back(cap_hdr_req.get_headers(), "x-tenant-id"),
+        Some("acme")
+    );
+    let mut empty_reg_plugin: TenantPlugin = TenantPlugin::new(TenantConfig::default(), None);
+    let mut open_req: Request = Request::default();
+    put_req_header(&mut open_req, "x-tenant-id", "open-tenant");
+    assert_eq!(
+        empty_reg_plugin.resolve(&open_req),
+        TenantResolution::Resolved(TenantContext {
+            tenant_id: "open-tenant".to_owned(),
+            plan: String::new(),
+            source: TenantSource::Header,
+        })
+    );
+    let mut dyn_reuse_ctx: Context = Context::default();
+    put_req_header(dyn_reuse_ctx.get_mut_request(), "x-tenant-id", "t1");
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    put_req_header(dyn_reuse_ctx.get_mut_request(), "x-tenant-id", "t2");
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    let pinned_dyn: ArcAnySendSync = Arc::clone(
+        dyn_reuse_ctx
+            .get_attributes()
+            .get(ATTR_TENANT_CONTEXT_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    drop(pinned_dyn);
+    let _: Option<ArcAnySendSync> = dyn_reuse_ctx
+        .get_mut_attributes()
+        .insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), Arc::new(7u32));
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    dyn_reuse_ctx.set_attribute("a", 1u32);
+    dyn_reuse_ctx.set_attribute("b", 2u32);
+    dyn_reuse_ctx.set_attribute("c", 3u32);
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    let mut cap_dyn_ctx: Context = Context::default();
+    cap_dyn_ctx.get_mut_attributes().reserve(32);
+    cap_dyn_ctx.set_attribute("k", 1u32);
+    put_req_header(cap_dyn_ctx.get_mut_request(), "x-tenant-id", "t3");
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut cap_dyn_ctx),
+        Some(Status::Continue)
+    );
+    let _: &TenantPlugin = &mut empty_reg_plugin;
     let mut empty_ctx: Context = Context::default();
     assert!(TenantContext::from_context(&empty_ctx).is_none());
     assert!(take_tenant_reject(&mut empty_ctx).is_none());
@@ -89177,15 +93853,43 @@ impl TenantPlugin {
         TENANT_PLUGIN.get()
     }
     #[inline(always)]
+    fn find_tenant_slot_mut(
+        attrs: &mut HashMap<String, ArcAnySendSync>,
+    ) -> Option<&mut ArcAnySendSync> {
+        if attrs.is_empty() {
+            return None;
+        }
+        if attrs.len() <= 2 && attrs.capacity() <= 16 {
+            return attrs
+                .iter_mut()
+                .find(|(k, _): &(&String, &mut ArcAnySendSync)| *k == ATTR_TENANT_CONTEXT_MAP_KEY)
+                .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+        }
+        attrs.get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
+    }
+    #[inline(always)]
     fn put_tenant_arc(ctx: &mut Context, arc: ArcAnySendSync) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-        if !attrs.is_empty()
-            && let Some(slot) = attrs.get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
-        {
+        if let Some(slot) = Self::find_tenant_slot_mut(attrs) {
             *slot = arc;
             return;
         }
         attrs.insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), arc);
+    }
+    #[inline(always)]
+    fn put_tenant_dynamic(ctx: &mut Context, dynamic_ctx: TenantContext) {
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = Self::find_tenant_slot_mut(attrs) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<TenantContext>()
+            {
+                *existing = dynamic_ctx;
+                return;
+            }
+            *slot = Arc::new(dynamic_ctx);
+            return;
+        }
+        ctx.set_attribute(ATTR_TENANT_CONTEXT, dynamic_ctx);
     }
     #[inline(always)]
     fn extract_tenant<'a>(&'a self, request: &'a Request) -> Option<(&'a str, TenantSource)> {
@@ -89199,9 +93903,7 @@ impl TenantPlugin {
         let headers: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_headers();
         if !headers.is_empty() {
             if !header_lower.is_empty()
-                && let Some(val) = headers
-                    .get(header_lower.as_str())
-                    .and_then(|vals: &VecDeque<String>| vals.back())
+                && let Some(val) = find_request_header_back(headers, header_lower.as_str())
             {
                 let trimmed: &str = val.trim();
                 if is_valid_tenant_id(trimmed) {
@@ -89209,9 +93911,7 @@ impl TenantPlugin {
                 }
             }
             if let Some(dot_base) = dot_base_domain
-                && let Some(host_val) = headers
-                    .get(HOST)
-                    .and_then(|vals: &VecDeque<String>| vals.back())
+                && let Some(host_val) = find_request_header_back(headers, HOST)
                 && let Some(sub) = extract_subdomain(host_val, dot_base)
             {
                 return Some((sub, TenantSource::Subdomain));
@@ -89247,7 +93947,9 @@ impl TenantPlugin {
             {
                 SyncTenantOutcome::Exempt
             } else if let Some((tenant_id, source)) = self.extract_tenant(request) {
-                if let Some(arcs) = prebuilt_contexts.get(tenant_id) {
+                if !prebuilt_contexts.is_empty()
+                    && let Some(arcs) = prebuilt_contexts.get(tenant_id)
+                {
                     let source_idx: usize = match source {
                         TenantSource::Header => 0,
                         TenantSource::Subdomain => 1,
@@ -89255,7 +93957,7 @@ impl TenantPlugin {
                         TenantSource::Default => 3,
                     };
                     SyncTenantOutcome::Prebuilt(Arc::clone(&arcs[source_idx]))
-                } else if registry.contains_key(tenant_id) {
+                } else if !registry.is_empty() && registry.contains_key(tenant_id) {
                     SyncTenantOutcome::Reject(TenantRejectKind::Suspended)
                 } else if let Some(custom) = resolver
                     && let Some(rec) = custom.resolve(tenant_id)
@@ -89291,7 +93993,7 @@ impl TenantPlugin {
                 Some(Status::Continue)
             }
             SyncTenantOutcome::Dynamic(dynamic_ctx) => {
-                ctx.set_attribute(ATTR_TENANT_CONTEXT, dynamic_ctx);
+                Self::put_tenant_dynamic(ctx, dynamic_ctx);
                 Some(Status::Continue)
             }
             SyncTenantOutcome::Reject(kind) => {
@@ -89320,7 +94022,9 @@ impl TenantPlugin {
         let Some((tenant_id, source)) = self.extract_tenant(request) else {
             return TenantResolution::Missing;
         };
-        if let Some(rec) = registry.get(tenant_id) {
+        if !registry.is_empty()
+            && let Some(rec) = registry.get(tenant_id)
+        {
             return match rec.get_status() {
                 TenantStatus::Active => TenantResolution::Resolved(TenantContext {
                     tenant_id: rec.get_id().clone(),
@@ -89542,6 +94246,23 @@ pub struct TenantHook;
 # Path: hyperlane/plugin/tenant/src/fn.rs
 ```rust
 use super::*;
+#[inline(always)]
+pub(crate) fn find_request_header_back<'a>(
+    headers: &'a HashMapXxHash3_64<String, VecDeque<String>>,
+    name: &str,
+) -> Option<&'a str> {
+    if headers.len() == 1 && headers.capacity() <= 16 {
+        let (key, vals): (&String, &VecDeque<String>) = headers.iter().next()?;
+        if key.as_str() == name {
+            return vals.back().map(String::as_str);
+        }
+        return None;
+    }
+    headers
+        .get(name)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
+}
 #[inline(always)]
 pub fn is_valid_tenant_id(id: &str) -> bool {
     let bytes: &[u8] = id.as_bytes();
@@ -90116,11 +94837,18 @@ impl ProblemDetails {
             return;
         }
         let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
-        let mut stack_path: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let mut stack_path: [MaybeUninit<u8>; STACK_COPY_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_COPY_CAP];
         let heap_path: Vec<u8>;
         let path_slice: &[u8] = if path_bytes.len() <= STACK_COPY_CAP {
-            stack_path[..path_bytes.len()].copy_from_slice(path_bytes);
-            &stack_path[..path_bytes.len()]
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    path_bytes.as_ptr(),
+                    stack_path.as_mut_ptr().cast::<u8>(),
+                    path_bytes.len(),
+                );
+                slice::from_raw_parts(stack_path.as_ptr().cast::<u8>(), path_bytes.len())
+            }
         } else {
             heap_path = path_bytes.to_vec();
             &heap_path
@@ -90210,7 +94938,8 @@ impl ProblemDetailsPlugin {
                 return false;
             }
         }
-        let mut detail_stack: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let mut detail_stack: [MaybeUninit<u8>; STACK_COPY_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_COPY_CAP];
         let detail_heap: Vec<u8>;
         let detail_bytes: Option<&[u8]> = if status >= 500 && config.get_mask_server_error_details()
         {
@@ -90226,8 +94955,17 @@ impl ProblemDetailsPlugin {
                 } else {
                     let tb: &[u8] = trimmed.as_bytes();
                     if tb.len() <= STACK_COPY_CAP {
-                        detail_stack[..tb.len()].copy_from_slice(tb);
-                        Some(&detail_stack[..tb.len()])
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                tb.as_ptr(),
+                                detail_stack.as_mut_ptr().cast::<u8>(),
+                                tb.len(),
+                            );
+                            Some(slice::from_raw_parts(
+                                detail_stack.as_ptr().cast::<u8>(),
+                                tb.len(),
+                            ))
+                        }
                     } else {
                         detail_heap = tb.to_vec();
                         Some(&detail_heap)
@@ -90237,13 +94975,23 @@ impl ProblemDetailsPlugin {
                 None
             }
         };
-        let mut instance_stack: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let mut instance_stack: [MaybeUninit<u8>; STACK_COPY_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_COPY_CAP];
         let instance_heap: Vec<u8>;
         let instance_bytes: Option<&[u8]> = if config.get_include_instance() {
             let pb: &[u8] = ctx.get_request().get_path().as_bytes();
             if pb.len() <= STACK_COPY_CAP {
-                instance_stack[..pb.len()].copy_from_slice(pb);
-                Some(&instance_stack[..pb.len()])
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        pb.as_ptr(),
+                        instance_stack.as_mut_ptr().cast::<u8>(),
+                        pb.len(),
+                    );
+                    Some(slice::from_raw_parts(
+                        instance_stack.as_ptr().cast::<u8>(),
+                        pb.len(),
+                    ))
+                }
             } else {
                 instance_heap = pb.to_vec();
                 Some(&instance_heap)
@@ -90529,12 +95277,19 @@ pub(crate) fn write_problem_json_into(parts: &ProblemJsonParts<'_>, out: &mut Ve
     if type_base.is_none()
         && problem_type == ABOUT_BLANK_TYPE
         && detail.is_none()
-        && instance.is_none()
         && !has_extensions
         && title == default_title_for_status(status)
         && let Some(template) = default_template_for_status(status)
     {
-        out.extend_from_slice(template);
+        if let Some(instance_bytes) = instance {
+            out.reserve(template.len() + JSON_INSTANCE_KEY.len() + instance_bytes.len() + 3);
+            out.extend_from_slice(&template[..template.len() - 1]);
+            out.extend_from_slice(JSON_INSTANCE_KEY);
+            write_json_quoted(instance_bytes, out);
+            out.push(BYTE_RBRACE);
+        } else {
+            out.extend_from_slice(template);
+        }
         return;
     }
     let type_est: usize = match type_base {
@@ -90599,6 +95354,8 @@ pub use {r#const::*, r#fn::*, r#struct::*};
 pub(crate) use r#static::*;
 use std::{
     collections::{BTreeMap, VecDeque},
+    mem::MaybeUninit,
+    ptr, slice,
     str::from_utf8,
     sync::OnceLock,
 };
@@ -91325,6 +96082,59 @@ fn test_cors_helpers_allow_origin_variants_and_all_preflight_branches() {
         .set_header("x-pre", "1");
     assert!(min_wild.apply_request(&mut pre_nonempty_no_req_hdrs));
 }
+#[test]
+fn test_cors_single_header_and_origin_trim_fast_paths() {
+    let compiled: CompiledCors = CompiledCors::compile(CorsConfig::permissive());
+    let mut ctx_empty: Context = Context::default();
+    ctx_empty
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([String::new()]));
+    assert!(!compiled.apply_request(&mut ctx_empty));
+    assert!(
+        !ctx_empty
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let mut ctx_space: Context = Context::default();
+    ctx_space.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([" https://ok.io".to_owned()]),
+    );
+    assert!(!compiled.apply_request(&mut ctx_space));
+    assert!(
+        ctx_space
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let mut ctx_one_other: Context = Context::default();
+    ctx_one_other.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://ok.io".to_owned()]),
+    );
+    ctx_one_other.get_mut_response().set_header("x-other", "1");
+    compiled.ensure_response_headers(&mut ctx_one_other);
+    assert!(
+        ctx_one_other
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let mut ctx_two_other: Context = Context::default();
+    ctx_two_other.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://ok.io".to_owned()]),
+    );
+    ctx_two_other
+        .get_mut_response()
+        .set_header("x-one", "1")
+        .set_header("x-two", "2");
+    compiled.ensure_response_headers(&mut ctx_two_other);
+    assert!(
+        ctx_two_other
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
 ```
 # Path: hyperlane/plugin/cors/src/type.rs
 ```rust
@@ -91646,7 +96456,10 @@ impl CompiledCors {
             return;
         };
         if *is_any_wildcard {
-            if origin.trim_ascii().is_empty() {
+            let origin_bytes: &[u8] = origin.as_bytes();
+            if origin_bytes.is_empty()
+                || (origin_bytes[0] <= b' ' && origin.trim_ascii().is_empty())
+            {
                 return;
             }
             let response: &mut Response = ctx.get_mut_response();
@@ -91842,7 +96655,14 @@ impl CompiledCors {
     }
     #[inline(always)]
     pub fn ensure_response_headers(&self, ctx: &mut Context) {
-        if ctx.get_response().has_header(ACCESS_CONTROL_ALLOW_ORIGIN) {
+        let headers: &ResponseHeaders = ctx.get_response().get_headers();
+        if headers.len() == 1 {
+            for key in headers.keys() {
+                if key == ACCESS_CONTROL_ALLOW_ORIGIN {
+                    return;
+                }
+            }
+        } else if !headers.is_empty() && headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN) {
             return;
         }
         self.apply_non_preflight(ctx);
@@ -92125,10 +96945,20 @@ pub struct CorsResponseHook;
 use super::*;
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    if req.get_headers().is_empty() {
+    let headers: &RequestHeaders = req.get_headers();
+    let len: usize = headers.len();
+    if len == 0 {
         return None;
     }
-    req.get_headers()
+    if len == 1 {
+        for (key, values) in headers {
+            if key == lower_key {
+                return values.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
@@ -92214,8 +97044,8 @@ use {
         ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
         ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
         ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
-        Context, HashSetXxHash3_64, HttpStatus, ORIGIN, Request, Response, ResponseError,
-        ServerHook, Status, Stream, VARY, hash_set_xx_hash3_64,
+        Context, HashSetXxHash3_64, HttpStatus, ORIGIN, Request, RequestHeaders, Response,
+        ResponseError, ResponseHeaders, ServerHook, Status, Stream, VARY, hash_set_xx_hash3_64,
     },
     lombok_macros::*,
 };
@@ -92235,9 +97065,10 @@ use std::{
     any::Any,
     collections::VecDeque,
     env::temp_dir,
+    ffi::OsStr,
     fs::{create_dir_all, remove_dir_all, write},
     net::SocketAddr,
-    os::unix::fs::symlink,
+    os::unix::{ffi::OsStrExt, fs::symlink},
     panic::{AssertUnwindSafe, catch_unwind},
     process,
     sync::{MutexGuard, RwLockWriteGuard},
@@ -92448,6 +97279,27 @@ fn test_resolve_safe_path_and_join_validated_safe_path() {
 #[test]
 fn test_mime_for_path_and_fast_web_mime() {
     assert_eq!(mime_for_path(Path::new("README")), APPLICATION_OCTET_STREAM);
+    assert_eq!(mime_for_path(Path::new("///")), APPLICATION_OCTET_STREAM);
+    assert_eq!(
+        mime_for_path(Path::new("dir/file")),
+        APPLICATION_OCTET_STREAM
+    );
+    assert_eq!(
+        mime_for_path(Path::new("dir/a.js/")),
+        APPLICATION_JAVASCRIPT
+    );
+    assert_eq!(
+        mime_for_path(Path::new(".gitignore")),
+        APPLICATION_OCTET_STREAM
+    );
+    assert_eq!(
+        mime_for_path(Path::new("dir/.env")),
+        APPLICATION_OCTET_STREAM
+    );
+    assert_eq!(
+        mime_for_path(Path::new(OsStr::from_bytes(b"a.\xff"))),
+        APPLICATION_OCTET_STREAM
+    );
     assert_eq!(
         mime_for_path(Path::new("trailing.")),
         APPLICATION_OCTET_STREAM
@@ -92482,8 +97334,12 @@ fn test_mime_for_path_and_fast_web_mime() {
     }
     assert_eq!(mime_for_path(Path::new("a.woff2")), FONT_WOFF2);
     assert_eq!(fast_web_mime(b"rs"), None);
+    assert_eq!(fast_web_mime(b"jx"), None);
     assert_eq!(fast_web_mime(b"bmp"), None);
+    assert_eq!(fast_web_mime(b"mp\x14"), None);
+    assert_eq!(fast_web_mime(b"mp\x13"), None);
     assert_eq!(fast_web_mime(b"atom"), None);
+    assert_eq!(fast_web_mime(b"woff9"), None);
     assert_eq!(fast_web_mime(b"hello"), None);
     assert_eq!(fast_web_mime(b"c"), None);
     assert_eq!(fast_web_mime(b"custom"), None);
@@ -92517,10 +97373,24 @@ fn test_if_none_match_range_and_formatting_helpers() {
     assert_eq!(parse_byte_range("bytes=2-99", 10), Some((2, 9)));
     assert_eq!(parse_byte_range("bytes=2-abc", 10), None);
     assert_eq!(parse_byte_range("bytes=7-3", 10), None);
-    assert_eq!(parse_ascii_usize(b""), None);
-    assert_eq!(parse_ascii_usize(b"1a"), None);
-    assert_eq!(parse_ascii_usize(b"999999999999999999999999999"), None);
-    assert_eq!(parse_ascii_usize(b"42"), Some(42));
+    assert_eq!(
+        parse_byte_range("bytes=999999999999999999999999999-1", 10),
+        None
+    );
+    assert_eq!(
+        parse_byte_range("bytes=0-999999999999999999999999999", 10),
+        None
+    );
+    assert_eq!(
+        parse_byte_range("bytes=-999999999999999999999999999", 10),
+        None
+    );
+    assert_eq!(parse_byte_range("bytes=-", 10), None);
+    assert_eq!(parse_byte_range("bytes=  0 - 4 ", 10), Some((0, 4)));
+    assert_eq!(parse_byte_range("bytes=\t-4\t", 10), Some((6, 9)));
+    assert_eq!(parse_byte_range(" \tbytes=0-4\t ", 10), Some((0, 4)));
+    assert_eq!(parse_byte_range("   ", 10), None);
+    assert_eq!(parse_byte_range("bytes=", 10), None);
     let mut hex_buf: [u8; 32] = [0u8; 32];
     let pos0: usize = write_hex_u64_compact(0, &mut hex_buf, 0);
     assert_eq!(&hex_buf[..pos0], b"0");
@@ -94150,7 +99020,6 @@ pub const DEFAULT_STATIC_MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_STATIC_MAX_FILE_CACHE_BYTES: usize = 1024 * 1024;
 pub(crate) const STATIC_CACHE_SHARDS: usize = 64;
 pub(crate) const ACCEPT_RANGES_BYTES: &str = "bytes";
-pub(crate) const RANGE_BYTES_PREFIX: &str = "bytes=";
 pub(crate) const ENCODING_BR: &str = "br";
 pub(crate) const ENCODING_GZIP: &str = "gzip";
 pub(crate) const SIDECAR_BR_EXT: &str = ".br";
@@ -94202,7 +99071,6 @@ pub(crate) const BYTE_PERCENT: u8 = b'%';
 pub(crate) const BYTE_DOT: u8 = b'.';
 pub(crate) const BYTE_QUOTE: u8 = b'"';
 pub(crate) const BYTE_DASH: u8 = b'-';
-pub(crate) const BYTE_COMMA: u8 = b',';
 pub(crate) const BYTE_SEMICOLON: u8 = b';';
 pub(crate) const BYTE_ZERO: u8 = b'0';
 pub(crate) const EXT_JS: [u8; 2] = *b"js";
@@ -94220,13 +99088,6 @@ pub(crate) const EXT_TTF: [u8; 3] = *b"ttf";
 pub(crate) const EXT_OTF: [u8; 3] = *b"otf";
 pub(crate) const EXT_MP4: [u8; 3] = *b"mp4";
 pub(crate) const EXT_MP3: [u8; 3] = *b"mp3";
-pub(crate) const EXT_HTML: [u8; 4] = *b"html";
-pub(crate) const EXT_JSON: [u8; 4] = *b"json";
-pub(crate) const EXT_WASM: [u8; 4] = *b"wasm";
-pub(crate) const EXT_WEBP: [u8; 4] = *b"webp";
-pub(crate) const EXT_JPEG: [u8; 4] = *b"jpeg";
-pub(crate) const EXT_WOFF: [u8; 4] = *b"woff";
-pub(crate) const EXT_WEBM: [u8; 4] = *b"webm";
 pub(crate) const EXT_WOFF2: [u8; 5] = *b"woff2";
 pub(crate) const QUALITY_PREFIX_LOWER: &str = "q=";
 pub(crate) const QUALITY_PREFIX_UPPER: &str = "Q=";
@@ -94236,6 +99097,16 @@ pub(crate) const STATIC_WIRE_CRLF: &[u8] = b"\r\n";
 pub(crate) const STATIC_WIRE_COLON_SPACE: &[u8] = b": ";
 pub(crate) const STATIC_WIRE_STATUS_200: &[u8] = b"HTTP/1.1 200 OK\r\n";
 pub(crate) const STATIC_WIRE_STATUS_304: &[u8] = b"HTTP/1.1 304 Not Modified\r\n";
+pub(crate) const RANGE_BYTES_PREFIX_BYTES: &[u8; 6] = b"bytes=";
+pub(crate) const BYTE_SPACE: u8 = b' ';
+pub(crate) const BYTE_TAB: u8 = b'\t';
+pub(crate) const EXT_HTML_U32: u32 = u32::from_ne_bytes(*b"html");
+pub(crate) const EXT_JSON_U32: u32 = u32::from_ne_bytes(*b"json");
+pub(crate) const EXT_WASM_U32: u32 = u32::from_ne_bytes(*b"wasm");
+pub(crate) const EXT_WEBP_U32: u32 = u32::from_ne_bytes(*b"webp");
+pub(crate) const EXT_JPEG_U32: u32 = u32::from_ne_bytes(*b"jpeg");
+pub(crate) const EXT_WOFF_U32: u32 = u32::from_ne_bytes(*b"woff");
+pub(crate) const EXT_WEBM_U32: u32 = u32::from_ne_bytes(*b"webm");
 pub(crate) const CONTENT_LENGTH_LOWER: &str = "content-length";
 ```
 # Path: hyperlane/plugin/static_files/src/struct.rs
@@ -94324,16 +99195,37 @@ pub fn resolve_safe_path(
 }
 #[inline]
 pub fn mime_for_path(path: &Path) -> &'static str {
-    let Some(ext_str) = path.extension().and_then(OsStr::to_str) else {
+    let raw: &[u8] = path.as_os_str().as_encoded_bytes();
+    let mut end: usize = raw.len();
+    while end > 0 && raw[end - 1] == BYTE_SLASH {
+        end -= 1;
+    }
+    let mut i: usize = end;
+    let mut dot_pos: usize = end;
+    while i > 0 {
+        i -= 1;
+        let b: u8 = raw[i];
+        if b == BYTE_DOT {
+            dot_pos = i;
+            break;
+        }
+        if b == BYTE_SLASH {
+            return APPLICATION_OCTET_STREAM;
+        }
+    }
+    if dot_pos == end || dot_pos == 0 || raw[dot_pos - 1] == BYTE_SLASH {
         return APPLICATION_OCTET_STREAM;
-    };
-    let bytes: &[u8] = ext_str.as_bytes();
+    }
+    let bytes: &[u8] = &raw[dot_pos + 1..end];
     if bytes.is_empty() {
         return APPLICATION_OCTET_STREAM;
     }
     if let Some(fast_mime) = fast_web_mime(bytes) {
         return fast_mime;
     }
+    let Ok(ext_str) = from_utf8(bytes) else {
+        return APPLICATION_OCTET_STREAM;
+    };
     let parsed: FileExtension = if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
         FileExtension::parse(ext_str)
     } else if bytes.len() <= MIME_EXT_STACK_CAP {
@@ -94366,35 +99258,83 @@ pub fn if_none_match_matches(header: &str, etag: &str) -> bool {
         normalized == etag
     })
 }
+#[inline(always)]
+pub(crate) fn is_range_ows(byte: u8) -> bool {
+    byte == BYTE_SPACE || byte == BYTE_TAB
+}
 #[inline]
 pub fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)> {
     if total_len == 0 {
         return None;
     }
-    let trimmed: &str = header.trim();
-    let spec: &str = trimmed.strip_prefix(RANGE_BYTES_PREFIX)?;
-    if spec.as_bytes().contains(&BYTE_COMMA) {
+    let raw: &[u8] = header.as_bytes();
+    let mut pos: usize = 0;
+    let mut end_pos: usize = raw.len();
+    while pos < end_pos && is_range_ows(raw[pos]) {
+        pos += 1;
+    }
+    while end_pos > pos && is_range_ows(raw[end_pos - 1]) {
+        end_pos -= 1;
+    }
+    let bytes: &[u8] = &raw[pos..end_pos];
+    if bytes.len() <= RANGE_BYTES_PREFIX_BYTES.len()
+        || bytes[..RANGE_BYTES_PREFIX_BYTES.len()] != *RANGE_BYTES_PREFIX_BYTES
+    {
         return None;
     }
-    let (start_str, end_str): (&str, &str) = spec.split_once('-')?;
-    let start_bytes: &[u8] = start_str.trim().as_bytes();
-    let end_bytes: &[u8] = end_str.trim().as_bytes();
-    if start_bytes.is_empty() {
-        let suffix: usize = parse_ascii_usize(end_bytes)?;
-        if suffix == 0 {
+    let mut i: usize = RANGE_BYTES_PREFIX_BYTES.len();
+    let len: usize = bytes.len();
+    while is_range_ows(bytes[i]) {
+        i += 1;
+    }
+    let start_begin: usize = i;
+    let mut start: usize = 0;
+    while i < len {
+        let d: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
+        if d < 10 {
+            start = start.checked_mul(10)?.checked_add(usize::from(d))?;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let has_start: bool = i > start_begin;
+    while i < len && is_range_ows(bytes[i]) {
+        i += 1;
+    }
+    if i >= len || bytes[i] != BYTE_DASH {
+        return None;
+    }
+    i += 1;
+    while i < len && is_range_ows(bytes[i]) {
+        i += 1;
+    }
+    let end_begin: usize = i;
+    let mut end_val: usize = 0;
+    while i < len {
+        let d: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
+        if d < 10 {
+            end_val = end_val.checked_mul(10)?.checked_add(usize::from(d))?;
+            i += 1;
+        } else {
             return None;
         }
-        let start: usize = total_len.saturating_sub(suffix);
-        return Some((start, total_len - 1));
     }
-    let start: usize = parse_ascii_usize(start_bytes)?;
+    let has_end: bool = i > end_begin;
+    if !has_start {
+        if !has_end || end_val == 0 {
+            return None;
+        }
+        let s: usize = total_len.saturating_sub(end_val);
+        return Some((s, total_len - 1));
+    }
     if start >= total_len {
         return None;
     }
-    let end: usize = if end_bytes.is_empty() {
-        total_len - 1
+    let end: usize = if has_end {
+        end_val.min(total_len - 1)
     } else {
-        parse_ascii_usize(end_bytes)?.min(total_len - 1)
+        total_len - 1
     };
     if start > end {
         return None;
@@ -94405,18 +99345,16 @@ pub fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)
 pub(crate) fn fast_web_mime(bytes: &[u8]) -> Option<&'static str> {
     match bytes.len() {
         2 => {
-            let lower: [u8; 2] = [bytes[0].to_ascii_lowercase(), bytes[1].to_ascii_lowercase()];
-            if lower == EXT_JS {
+            if (bytes[0] | 0x20) == EXT_JS[0] && (bytes[1] | 0x20) == EXT_JS[1] {
                 return Some(APPLICATION_JAVASCRIPT);
             }
             None
         }
         3 => {
-            let lower: [u8; 3] = [
-                bytes[0].to_ascii_lowercase(),
-                bytes[1].to_ascii_lowercase(),
-                bytes[2].to_ascii_lowercase(),
-            ];
+            let b0: u8 = bytes[0] | 0x20;
+            let b1: u8 = bytes[1] | 0x20;
+            let b2: u8 = bytes[2] | 0x20;
+            let lower: [u8; 3] = [b0, b1, b2];
             match lower {
                 EXT_CSS => Some(TEXT_CSS),
                 EXT_PNG => Some(IMAGE_PNG),
@@ -94430,38 +99368,29 @@ pub(crate) fn fast_web_mime(bytes: &[u8]) -> Option<&'static str> {
                 EXT_PDF => Some(APPLICATION_PDF),
                 EXT_TTF => Some(FONT_TTF),
                 EXT_OTF => Some(FONT_OTF),
-                EXT_MP4 => Some(VIDEO_MP4),
-                EXT_MP3 => Some(AUDIO_MPEG),
+                EXT_MP4 if bytes[2] == EXT_MP4[2] => Some(VIDEO_MP4),
+                EXT_MP3 if bytes[2] == EXT_MP3[2] => Some(AUDIO_MPEG),
                 _ => None,
             }
         }
         4 => {
-            let lower: [u8; 4] = [
-                bytes[0].to_ascii_lowercase(),
-                bytes[1].to_ascii_lowercase(),
-                bytes[2].to_ascii_lowercase(),
-                bytes[3].to_ascii_lowercase(),
-            ];
-            match lower {
-                EXT_HTML => Some(TEXT_HTML),
-                EXT_JSON => Some(APPLICATION_JSON),
-                EXT_WASM => Some(APPLICATION_WASM),
-                EXT_WEBP => Some(IMAGE_WEBP),
-                EXT_JPEG => Some(IMAGE_JPEG),
-                EXT_WOFF => Some(FONT_WOFF),
-                EXT_WEBM => Some(VIDEO_WEBM),
+            let word: u32 =
+                u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 0x2020_2020;
+            match word {
+                EXT_HTML_U32 => Some(TEXT_HTML),
+                EXT_JSON_U32 => Some(APPLICATION_JSON),
+                EXT_WASM_U32 => Some(APPLICATION_WASM),
+                EXT_WEBP_U32 => Some(IMAGE_WEBP),
+                EXT_JPEG_U32 => Some(IMAGE_JPEG),
+                EXT_WOFF_U32 => Some(FONT_WOFF),
+                EXT_WEBM_U32 => Some(VIDEO_WEBM),
                 _ => None,
             }
         }
         5 => {
-            let lower: [u8; 5] = [
-                bytes[0].to_ascii_lowercase(),
-                bytes[1].to_ascii_lowercase(),
-                bytes[2].to_ascii_lowercase(),
-                bytes[3].to_ascii_lowercase(),
-                bytes[4].to_ascii_lowercase(),
-            ];
-            if lower == EXT_WOFF2 {
+            let word: u32 =
+                u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 0x2020_2020;
+            if word == EXT_WOFF_U32 && bytes[4] == EXT_WOFF2[4] {
                 return Some(FONT_WOFF2);
             }
             None
@@ -94629,20 +99558,6 @@ pub(crate) fn metadata_modified_ms(meta: &Metadata) -> u64 {
         .and_then(|ts: SystemTime| ts.duration_since(UNIX_EPOCH).ok())
         .map(|dur: Duration| dur.as_millis() as u64)
         .unwrap_or(0)
-}
-#[inline]
-pub(crate) fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut acc: usize = 0;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add((b - BYTE_ZERO) as usize)?;
-    }
-    Some(acc)
 }
 #[inline]
 pub(crate) fn write_usize_decimal(mut value: usize, buf: &mut [u8], pos: usize) -> usize {
@@ -94968,7 +99883,7 @@ use std::{
     array::from_fn,
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs::{File, Metadata, canonicalize, metadata},
     hash::{BuildHasherDefault, Hasher},
     io::{self, Read},
@@ -96115,6 +101030,24 @@ async fn test_cache_plugin_and_hooks_full_matrix() {
     drop(client);
     drop(listener);
 }
+#[test]
+fn test_cache_single_entry_shard_miss() {
+    let cache: ShardedMemoryCache = ShardedMemoryCache::new(CacheConfig::default());
+    let base_key: &str = "single-shard-k0";
+    let target_shard: usize = cache_shard_index(base_key);
+    cache.put_sync(
+        base_key.to_owned(),
+        CachedValue::new(200, Vec::new(), b"v".to_vec()),
+        60_000,
+    );
+    let mut probe: usize = 1;
+    let mut sibling_key: String = format!("single-shard-k{probe}");
+    while cache_shard_index(&sibling_key) != target_shard {
+        probe += 1;
+        sibling_key = format!("single-shard-k{probe}");
+    }
+    assert!(cache.get_sync(&sibling_key).is_none());
+}
 ```
 # Path: hyperlane/plugin/cache/src/type.rs
 ```rust
@@ -96237,7 +101170,7 @@ impl ShardedMemoryCache {
         let entry: Arc<CacheEntry> = {
             let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
                 inner.shards[idx].map.read().ok()?;
-            Arc::clone(guard.get(key)?)
+            Arc::clone(shard_map_get(&guard, key)?)
         };
         let now_ms: u64 = cache_now_ms();
         if now_ms < entry.expires_at_ms {
@@ -96256,7 +101189,7 @@ impl ShardedMemoryCache {
         let expired_now_ms: u64 = {
             let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
                 inner.shards[idx].map.read().ok()?;
-            let entry: &Arc<CacheEntry> = guard.get(key)?;
+            let entry: &Arc<CacheEntry> = shard_map_get(&guard, key)?;
             let now_ms: u64 = cache_now_ms();
             if now_ms < entry.expires_at_ms {
                 return Some(entry.value.clone());
@@ -97107,6 +102040,21 @@ pub(crate) fn cache_shard_index(key: &str) -> usize {
     }
     ((hash ^ (hash >> 32)) as usize) & (CACHE_SHARD_COUNT - 1)
 }
+#[inline(always)]
+pub(crate) fn shard_map_get<'a>(
+    map: &'a HashMapXxHash3_64<String, Arc<CacheEntry>>,
+    key: &str,
+) -> Option<&'a Arc<CacheEntry>> {
+    if map.len() == 1 {
+        for (k, v) in map {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    map.get(key)
+}
 pub(crate) fn build_cached_http11_wire(value: &CachedValue) -> Option<Box<CachedHttp11Wire>> {
     let status: usize = value.get_status_code();
     if (100..=199).contains(&status) || status == 204 || status == 205 || status == 304 {
@@ -97638,6 +102586,17 @@ fn test_auth_crypto_dispatch_base64_json_fast_parser_and_serde() {
         decode_base64_into(b"!!!", &BASE64URL_DECODE_TABLE, &mut out16),
         None
     );
+    let bad_sig_43: String = "!".repeat(HMAC_SIG_B64_LEN);
+    assert_eq!(decode_base64url_32(&bad_sig_43), None);
+    let wrong_hdr_same_len: String = format!(
+        "{}.eyJzdWIiOiJ1In0.{}",
+        "A".repeat(DEFAULT_HS256_HEADER_B64.len()),
+        "A".repeat(HMAC_SIG_B64_LEN)
+    );
+    assert_eq!(
+        JwtCodec::new(b"secret").decode(&wrong_hdr_same_len),
+        Err(AuthError::InvalidCredentials)
+    );
     assert_eq!(base64url_decode("A"), None);
     assert_eq!(base64url_decode("YQ").unwrap(), b"a");
     assert_eq!(base64url_decode("YWI").unwrap(), b"ab");
@@ -97783,7 +102742,7 @@ impl HmacSha256Key {
             outer_state,
         } = *self;
         if use_hw {
-            unsafe { hmac_sha256_mac_aarch64(inner_state, outer_state, data) }
+            unsafe { hmac_sha256_mac_aarch64(&inner_state, &outer_state, data) }
         } else {
             self.mac_sw(data)
         }
@@ -98678,6 +103637,7 @@ use super::*;
 pub(crate) static AUTH_PLUGIN: OnceLock<AuthPlugin> = OnceLock::new();
 pub(crate) static AUTH_REJECT_401_TOKEN: OnceLock<ArcAnySendSync> = OnceLock::new();
 pub(crate) static AUTH_REJECT_403_TOKEN: OnceLock<ArcAnySendSync> = OnceLock::new();
+pub(crate) static AUTH_CLOCK_ANCHOR: OnceLock<AuthClockAnchor> = OnceLock::new();
 ```
 # Path: hyperlane/plugin/auth/src/const.rs
 ```rust
@@ -98813,16 +103773,29 @@ pub struct AuthPlugin {
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-90)]
 pub struct AuthHook;
+pub(crate) struct AuthClockAnchor {
+    pub(crate) instant: Instant,
+    pub(crate) unix_secs: u64,
+}
 ```
 # Path: hyperlane/plugin/auth/src/fn.rs
 ```rust
 use super::*;
-#[inline]
+#[inline(always)]
 pub fn auth_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| dur.as_secs())
-        .unwrap_or(0)
+    let anchor: &AuthClockAnchor = AUTH_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_secs: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| dur.as_secs())
+            .unwrap_or(0);
+        AuthClockAnchor {
+            instant: Instant::now(),
+            unix_secs,
+        }
+    });
+    anchor
+        .unix_secs
+        .wrapping_add(anchor.instant.elapsed().as_secs())
 }
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
@@ -98994,8 +103967,8 @@ pub(crate) unsafe fn sha256_finish_from_aarch64(
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "sha2")]
 pub(crate) unsafe fn hmac_sha256_mac_aarch64(
-    inner_state: [u32; 8],
-    outer_state: [u32; 8],
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
     data: &[u8],
 ) -> [u8; 32] {
     unsafe {
@@ -99378,6 +104351,18 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
+#[inline(always)]
+pub(crate) fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let d0: u64 = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        ^ u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let d1: u64 = u64::from_ne_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+        ^ u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let d2: u64 = u64::from_ne_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]])
+        ^ u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    let d3: u64 = u64::from_ne_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]])
+        ^ u64::from_ne_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+    ((d0 | d1) | (d2 | d3)) == 0
+}
 #[inline]
 pub(crate) fn base64url_encode_into(input: &[u8], out: &mut Vec<u8>) {
     let encoded_len: usize = (input.len() * 4).div_ceil(3);
@@ -99413,7 +104398,11 @@ pub fn base64url_encode(input: &[u8]) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 #[inline]
-pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]) -> Option<usize> {
+pub(crate) fn decode_base64_into_uninit(
+    bytes: &[u8],
+    table: &[u8; 256],
+    out: &mut [MaybeUninit<u8>],
+) -> Option<usize> {
     if bytes.len() % 4 == 1 {
         return None;
     }
@@ -99424,7 +104413,8 @@ pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]
     let (quads, rem): (&[[u8; 4]], &[u8]) = bytes.as_chunks::<4>();
     let mut pos: usize = quads.len() * 3;
     let mut invalid: u8 = 0;
-    let (dst_triples, _): (&mut [[u8; 3]], &mut [u8]) = out[..pos].as_chunks_mut::<3>();
+    let (dst_triples, _): (&mut [[MaybeUninit<u8>; 3]], &mut [MaybeUninit<u8>]) =
+        out[..pos].as_chunks_mut::<3>();
     for (chunk, dst) in quads.iter().zip(dst_triples.iter_mut()) {
         let a: u8 = table[chunk[0] as usize];
         let b: u8 = table[chunk[1] as usize];
@@ -99432,9 +104422,9 @@ pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]
         let d: u8 = table[chunk[3] as usize];
         invalid |= (a | b) | (c | d);
         let quad: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
-        dst[0] = ((quad >> 16) & 0xFF) as u8;
-        dst[1] = ((quad >> 8) & 0xFF) as u8;
-        dst[2] = (quad & 0xFF) as u8;
+        dst[0].write(((quad >> 16) & 0xFF) as u8);
+        dst[1].write(((quad >> 8) & 0xFF) as u8);
+        dst[2].write((quad & 0xFF) as u8);
     }
     if (invalid & 0x80) != 0 {
         return None;
@@ -99446,7 +104436,7 @@ pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]
             return None;
         }
         let val: u32 = ((a as u32) << 18) | ((b as u32) << 12);
-        out[pos] = ((val >> 16) & 0xFF) as u8;
+        out[pos].write(((val >> 16) & 0xFF) as u8);
         pos += 1;
     } else if rem.len() == 3 {
         let a: u8 = table[rem[0] as usize];
@@ -99457,11 +104447,17 @@ pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]
             return None;
         }
         let val: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
-        out[pos] = ((val >> 16) & 0xFF) as u8;
-        out[pos + 1] = ((val >> 8) & 0xFF) as u8;
+        out[pos].write(((val >> 16) & 0xFF) as u8);
+        out[pos + 1].write(((val >> 8) & 0xFF) as u8);
         pos += 2;
     }
     Some(pos)
+}
+#[inline]
+pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]) -> Option<usize> {
+    let uninit_out: &mut [MaybeUninit<u8>] =
+        unsafe { from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u8>>(), out.len()) };
+    decode_base64_into_uninit(bytes, table, uninit_out)
 }
 #[inline]
 pub(crate) fn decode_base64url_32(input: &str) -> Option<[u8; 32]> {
@@ -99470,7 +104466,32 @@ pub(crate) fn decode_base64url_32(input: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out: [u8; 32] = [0u8; 32];
-    let _: usize = decode_base64_into(trimmed, &BASE64URL_DECODE_TABLE, &mut out)?;
+    let mut invalid: u8 = 0;
+    let mut i: usize = 0;
+    let mut dst: usize = 0;
+    while i < 40 {
+        let a: u8 = BASE64URL_DECODE_TABLE[trimmed[i] as usize];
+        let b: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 1] as usize];
+        let c: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 2] as usize];
+        let d: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 3] as usize];
+        invalid |= (a | b) | (c | d);
+        let quad: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out[dst] = ((quad >> 16) & 0xFF) as u8;
+        out[dst + 1] = ((quad >> 8) & 0xFF) as u8;
+        out[dst + 2] = (quad & 0xFF) as u8;
+        i += 4;
+        dst += 3;
+    }
+    let a: u8 = BASE64URL_DECODE_TABLE[trimmed[40] as usize];
+    let b: u8 = BASE64URL_DECODE_TABLE[trimmed[41] as usize];
+    let c: u8 = BASE64URL_DECODE_TABLE[trimmed[42] as usize];
+    invalid |= (a | b) | c;
+    if (invalid & 0x80) != 0 {
+        return None;
+    }
+    let tail: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
+    out[30] = ((tail >> 16) & 0xFF) as u8;
+    out[31] = ((tail >> 8) & 0xFF) as u8;
     Some(out)
 }
 #[inline]
@@ -99585,8 +104606,7 @@ pub(crate) fn parse_json_ascii_roles(bytes: &[u8], pos: usize) -> Option<(Vec<St
     }
     loop {
         let (role_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, cur)?;
-        let role_str: &str = from_utf8(role_bytes).ok()?;
-        roles.push(role_str.to_owned());
+        roles.push(unsafe { String::from_utf8_unchecked(role_bytes.to_vec()) });
         cur = skip_json_ws(bytes, next);
         let delim: u8 = *bytes.get(cur)?;
         if delim == ASCII_COMMA {
@@ -99631,7 +104651,7 @@ pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
                 }
                 seen |= CLAIM_BIT_SUB;
                 let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
-                sub = Some(from_utf8(val_bytes).ok()?.to_owned());
+                sub = Some(unsafe { String::from_utf8_unchecked(val_bytes.to_vec()) });
                 pos = next;
             }
             CLAIM_BYTES_ISS => {
@@ -99640,7 +104660,7 @@ pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
                 }
                 seen |= CLAIM_BIT_ISS;
                 let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
-                iss = Some(from_utf8(val_bytes).ok()?.to_owned());
+                iss = Some(unsafe { String::from_utf8_unchecked(val_bytes.to_vec()) });
                 pos = next;
             }
             CLAIM_BYTES_AUD => {
@@ -99649,7 +104669,7 @@ pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
                 }
                 seen |= CLAIM_BIT_AUD;
                 let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
-                aud = Some(from_utf8(val_bytes).ok()?.to_owned());
+                aud = Some(unsafe { String::from_utf8_unchecked(val_bytes.to_vec()) });
                 pos = next;
             }
             CLAIM_BYTES_JTI => {
@@ -99658,7 +104678,7 @@ pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
                 }
                 seen |= CLAIM_BIT_JTI;
                 let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
-                jti = Some(from_utf8(val_bytes).ok()?.to_owned());
+                jti = Some(unsafe { String::from_utf8_unchecked(val_bytes.to_vec()) });
                 pos = next;
             }
             CLAIM_BYTES_EXP => {
@@ -99900,10 +104920,12 @@ use std::{
     fmt::{self, Display, Formatter},
     future::Future,
     io::{self, Write},
+    mem::MaybeUninit,
     pin::Pin,
+    slice::{from_raw_parts, from_raw_parts_mut},
     str::from_utf8,
     sync::{Arc, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use {
     hyperlane::{
@@ -102651,7 +107673,16 @@ fn test_with_key_slow_custom_keys_and_fixed_bytes_overflows() {
         format!("ptg--{}", "s".repeat(70))
     );
     assert_eq!(
+        BroadcastType::PointToGroup("s".repeat(70)).with_key(|k: &str| k.to_owned()),
+        format!("ptg--{}", "s".repeat(70))
+    );
+    assert_eq!(
         BroadcastType::get_key(BroadcastType::PointToPoint("a".repeat(40), "b".repeat(40))),
+        format!("ptp--{}-{}", "a".repeat(40), "b".repeat(40))
+    );
+    assert_eq!(
+        BroadcastType::PointToPoint("a".repeat(40), "b".repeat(40))
+            .with_key(|k: &str| k.to_owned()),
         format!("ptp--{}-{}", "a".repeat(40), "b".repeat(40))
     );
     let bad_utf8: FixedBytesBroadcastKey = FixedBytesBroadcastKey {
@@ -105212,7 +110243,33 @@ where
     }
     #[inline(always)]
     pub fn get_key(broadcast_type: BroadcastType<B>) -> String {
-        broadcast_type.with_key(str::to_owned)
+        match broadcast_type {
+            BroadcastType::PointToGroup(ref group_key) => {
+                if let Some(group_str) = group_key.as_broadcast_str() {
+                    let mut out: String =
+                        String::with_capacity(POINT_TO_GROUP_PREFIX.len() + group_str.len());
+                    out.push_str(POINT_TO_GROUP_PREFIX);
+                    out.push_str(group_str);
+                    return out;
+                }
+                broadcast_type.with_key(str::to_owned)
+            }
+            BroadcastType::PointToPoint(ref key1, ref key2) => {
+                if let (Some(a), Some(b)) = (key1.as_broadcast_str(), key2.as_broadcast_str()) {
+                    let (first, second): (&str, &str) = if key1 <= key2 { (a, b) } else { (b, a) };
+                    let mut out: String = String::with_capacity(
+                        POINT_TO_POINT_PREFIX.len() + first.len() + 1 + second.len(),
+                    );
+                    out.push_str(POINT_TO_POINT_PREFIX);
+                    out.push_str(first);
+                    out.push('-');
+                    out.push_str(second);
+                    return out;
+                }
+                broadcast_type.with_key(str::to_owned)
+            }
+            BroadcastType::Unknown => String::new(),
+        }
     }
 }
 impl<'a, B> WebSocketConfig<'a, B>
@@ -106803,16 +111860,23 @@ fn test_graphql_parser_values_trivia_errors_and_materialize() {
             .unwrap();
     assert_eq!(static_only.get_selections()[0].response_key(), "a");
     let mut pos: usize = 0;
-    let (num_eof, is_dyn): (CachedArgValue, bool) = parse_cached_value(b"42", &mut pos, 4).unwrap();
-    assert!(!is_dyn);
+    let num_eof: CachedArgValue =
+        parse_value_with(&CachedGraphqlBuilder, b"42", &mut pos, 4).unwrap();
     assert!(matches!(num_eof, CachedArgValue::Static(_)));
     let mut bad_utf8_pos: usize = 0;
-    let _: (CachedArgValue, bool) = parse_cached_value(b"\"\xff\"", &mut bad_utf8_pos, 4).unwrap();
+    let _: CachedArgValue =
+        parse_value_with(&CachedGraphqlBuilder, b"\"\xff\"", &mut bad_utf8_pos, 4).unwrap();
     let mut bad_utf8_esc_pos: usize = 0;
-    let _: (CachedArgValue, bool) =
-        parse_cached_value(b"\"\xff\\n\"", &mut bad_utf8_esc_pos, 4).unwrap();
+    let _: CachedArgValue = parse_value_with(
+        &CachedGraphqlBuilder,
+        b"\"\xff\\n\"",
+        &mut bad_utf8_esc_pos,
+        4,
+    )
+    .unwrap();
     let mut dbl_esc_pos: usize = 0;
-    let _: (CachedArgValue, bool) = parse_cached_value(b"\"\\\\n\"", &mut dbl_esc_pos, 4).unwrap();
+    let _: CachedArgValue =
+        parse_value_with(&CachedGraphqlBuilder, b"\"\\\\n\"", &mut dbl_esc_pos, 4).unwrap();
     let mut ident_eof: usize = 0;
     assert_eq!(parse_ident(b"abc", &mut ident_eof).as_deref(), Some("abc"));
     assert!(parse_ident(b"   ", &mut ident_eof).is_none());
@@ -106875,7 +111939,7 @@ fn test_graphql_execution_projection_http_and_ast_cache_edges() {
     let mut vars: Map<String, Value> = Map::new();
     let _: Option<Value> = vars.insert("v".to_owned(), json!(99));
     let req: GraphqlRequest = GraphqlRequest {
-        query: "query { items(a: 1, arr: [1, $v], obj: { a: 1, b: $v }, c: 2) { id } scalar { id } fail unknownField }".to_owned(),
+        query: "query { items(a: 1, sarr: [1, 2], sobj: { x: 1 }, arr: [1, $v, 2], obj: { a: 1, b: $v, c: 2 }, c: 2) { id } scalar { id } fail unknownField }".to_owned(),
         operation_name: None,
         variables: vars,
     };
@@ -107334,6 +112398,232 @@ impl ServerHook for GraphqlHook {
         Status::Reject
     }
 }
+impl GraphqlAstBuilder for DirectGraphqlBuilder<'_> {
+    type ArgVal = Value;
+    type ArrayAcc = Vec<Value>;
+    type ObjectAcc = Map<String, Value>;
+    type ArgsAcc = BTreeMap<String, Value>;
+    type Field = FieldSelection;
+    type Operation = ParsedOperation;
+    #[inline(always)]
+    fn resolve_var(&self, name: &str) -> Self::ArgVal {
+        let Self { vars } = self;
+        vars.get(name).cloned().unwrap_or(Value::Null)
+    }
+    #[inline(always)]
+    fn make_static(&self, val: Value) -> Self::ArgVal {
+        val
+    }
+    #[inline(always)]
+    fn new_array(&self) -> Self::ArrayAcc {
+        Vec::new()
+    }
+    #[inline(always)]
+    fn push_array(&self, acc: &mut Self::ArrayAcc, elem: Self::ArgVal) {
+        acc.push(elem);
+    }
+    #[inline(always)]
+    fn finish_array(&self, acc: Self::ArrayAcc) -> Self::ArgVal {
+        Value::Array(acc)
+    }
+    #[inline(always)]
+    fn new_object(&self) -> Self::ObjectAcc {
+        Map::new()
+    }
+    #[inline(always)]
+    fn insert_object(&self, acc: &mut Self::ObjectAcc, key: String, val: Self::ArgVal) {
+        let _: Option<Value> = acc.insert(key, val);
+    }
+    #[inline(always)]
+    fn finish_object(&self, acc: Self::ObjectAcc) -> Self::ArgVal {
+        Value::Object(acc)
+    }
+    #[inline(always)]
+    fn new_args(&self) -> Self::ArgsAcc {
+        BTreeMap::new()
+    }
+    #[inline(always)]
+    fn insert_arg(&self, acc: &mut Self::ArgsAcc, key: String, val: Self::ArgVal) {
+        let _: Option<Value> = acc.insert(key, val);
+    }
+    #[inline(always)]
+    fn check_duplicate_name(&self, _fields: &[Self::Field], _name: &str, _has_dup: &mut bool) {}
+    #[inline(always)]
+    fn build_field(
+        &self,
+        alias: Option<String>,
+        name: String,
+        args: Self::ArgsAcc,
+        sub_fields: Vec<Self::Field>,
+        _has_duplicate_sub_names: bool,
+    ) -> Self::Field {
+        FieldSelection {
+            alias,
+            name,
+            arguments: args,
+            sub_fields,
+        }
+    }
+    #[inline(always)]
+    fn build_operation(
+        &self,
+        kind: OperationKind,
+        name: Option<String>,
+        selections: Vec<Self::Field>,
+    ) -> Self::Operation {
+        ParsedOperation {
+            kind,
+            name,
+            selections,
+        }
+    }
+}
+impl GraphqlAstBuilder for CachedGraphqlBuilder {
+    type ArgVal = CachedArgValue;
+    type ArrayAcc = CachedArrayAcc;
+    type ObjectAcc = CachedObjectAcc;
+    type ArgsAcc = CachedArgsAcc;
+    type Field = CachedFieldSelection;
+    type Operation = CachedOperation;
+    #[inline(always)]
+    fn resolve_var(&self, name: &str) -> Self::ArgVal {
+        CachedArgValue::Var(name.to_owned())
+    }
+    #[inline(always)]
+    fn make_static(&self, val: Value) -> Self::ArgVal {
+        CachedArgValue::Static(val)
+    }
+    #[inline(always)]
+    fn new_array(&self) -> Self::ArrayAcc {
+        CachedArrayAcc {
+            static_items: Vec::new(),
+            dynamic_items: None,
+        }
+    }
+    #[inline(always)]
+    fn push_array(&self, acc: &mut Self::ArrayAcc, elem: Self::ArgVal) {
+        if let Some(arr) = acc.dynamic_items.as_mut() {
+            arr.push(elem);
+        } else if let CachedArgValue::Static(v) = elem {
+            acc.static_items.push(v);
+        } else {
+            let mut arr: Vec<CachedArgValue> = Vec::with_capacity(acc.static_items.len() + 1);
+            for prev in acc.static_items.drain(..) {
+                arr.push(CachedArgValue::Static(prev));
+            }
+            arr.push(elem);
+            acc.dynamic_items = Some(arr);
+        }
+    }
+    #[inline(always)]
+    fn finish_array(&self, acc: Self::ArrayAcc) -> Self::ArgVal {
+        if let Some(arr) = acc.dynamic_items {
+            return CachedArgValue::Array(arr);
+        }
+        CachedArgValue::Static(Value::Array(acc.static_items))
+    }
+    #[inline(always)]
+    fn new_object(&self) -> Self::ObjectAcc {
+        CachedObjectAcc {
+            static_obj: Map::new(),
+            dynamic_entries: None,
+        }
+    }
+    #[inline(always)]
+    fn insert_object(&self, acc: &mut Self::ObjectAcc, key: String, val: Self::ArgVal) {
+        if let Some(entries) = acc.dynamic_entries.as_mut() {
+            entries.push((key, val));
+        } else if let CachedArgValue::Static(v) = val {
+            let _: Option<Value> = acc.static_obj.insert(key, v);
+        } else {
+            let mut entries: Vec<(String, CachedArgValue)> =
+                Vec::with_capacity(acc.static_obj.len() + 1);
+            for (prev_k, prev_v) in take(&mut acc.static_obj) {
+                entries.push((prev_k, CachedArgValue::Static(prev_v)));
+            }
+            entries.push((key, val));
+            acc.dynamic_entries = Some(entries);
+        }
+    }
+    #[inline(always)]
+    fn finish_object(&self, acc: Self::ObjectAcc) -> Self::ArgVal {
+        if let Some(entries) = acc.dynamic_entries {
+            return CachedArgValue::Object(entries);
+        }
+        CachedArgValue::Static(Value::Object(acc.static_obj))
+    }
+    #[inline(always)]
+    fn new_args(&self) -> Self::ArgsAcc {
+        CachedArgsAcc {
+            static_map: BTreeMap::new(),
+            dynamic_opt: None,
+        }
+    }
+    #[inline(always)]
+    fn insert_arg(&self, acc: &mut Self::ArgsAcc, key: String, val: Self::ArgVal) {
+        if let Some(dyn_args) = acc.dynamic_opt.as_mut() {
+            dyn_args.push((key, val));
+        } else if let CachedArgValue::Static(v) = val {
+            let _: Option<Value> = acc.static_map.insert(key, v);
+        } else {
+            let mut dyn_args: Vec<(String, CachedArgValue)> =
+                Vec::with_capacity(acc.static_map.len() + 1);
+            for (prev_k, prev_v) in take(&mut acc.static_map) {
+                dyn_args.push((prev_k, CachedArgValue::Static(prev_v)));
+            }
+            dyn_args.push((key, val));
+            acc.dynamic_opt = Some(dyn_args);
+        }
+    }
+    #[inline(always)]
+    fn check_duplicate_name(&self, fields: &[Self::Field], name: &str, has_dup: &mut bool) {
+        if !*has_dup
+            && fields
+                .iter()
+                .any(|existing: &CachedFieldSelection| existing.name == name)
+        {
+            *has_dup = true;
+        }
+    }
+    #[inline(always)]
+    fn build_field(
+        &self,
+        alias: Option<String>,
+        name: String,
+        args: Self::ArgsAcc,
+        sub_fields: Vec<Self::Field>,
+        has_duplicate_sub_names: bool,
+    ) -> Self::Field {
+        let mut static_arguments: Arc<BTreeMap<String, Value>> = empty_graphql_args();
+        let mut dynamic_arguments: Vec<(String, CachedArgValue)> = Vec::new();
+        if let Some(dyn_args) = args.dynamic_opt {
+            dynamic_arguments = dyn_args;
+        } else if !args.static_map.is_empty() {
+            static_arguments = Arc::new(args.static_map);
+        }
+        let response_key: String = match alias {
+            Some(a) => a,
+            None => name.clone(),
+        };
+        CachedFieldSelection {
+            name,
+            response_key,
+            static_arguments,
+            dynamic_arguments,
+            sub_fields,
+            has_duplicate_sub_names,
+        }
+    }
+    #[inline(always)]
+    fn build_operation(
+        &self,
+        kind: OperationKind,
+        _name: Option<String>,
+        selections: Vec<Self::Field>,
+    ) -> Self::Operation {
+        CachedOperation { kind, selections }
+    }
+}
 ```
 # Path: hyperlane/plugin/graphql/src/enum.rs
 ```rust
@@ -107403,6 +112693,41 @@ pub(crate) const JSON_ERR_MISSING_QUERY: &[u8] =
     br#"{"errors":[{"message":"missing GraphQL query string"}]}"#;
 pub(crate) const JSON_ERR_METHOD_NOT_ALLOWED: &[u8] =
     br#"{"errors":[{"message":"only GET and POST are supported on GraphQL endpoint"}]}"#;
+pub(crate) const GRAPHQL_TRIVIA_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0u8; 256];
+    lut[b' ' as usize] = 1;
+    lut[b'\t' as usize] = 1;
+    lut[b'\n' as usize] = 1;
+    lut[b'\r' as usize] = 1;
+    lut[0x0C] = 1;
+    lut[b',' as usize] = 1;
+    lut[b'#' as usize] = 2;
+    lut
+};
+pub(crate) const GRAPHQL_IDENT_START_LUT: [bool; 256] = {
+    let mut lut: [bool; 256] = [false; 256];
+    let mut i: usize = b'A' as usize;
+    while i <= b'Z' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    i = b'a' as usize;
+    while i <= b'z' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    lut[b'_' as usize] = true;
+    lut
+};
+pub(crate) const GRAPHQL_IDENT_CONT_LUT: [bool; 256] = {
+    let mut lut: [bool; 256] = GRAPHQL_IDENT_START_LUT;
+    let mut i: usize = b'0' as usize;
+    while i <= b'9' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    lut
+};
 ```
 # Path: hyperlane/plugin/graphql/src/struct.rs
 ```rust
@@ -107462,7 +112787,6 @@ pub struct FnGraphqlResolver<F> {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct CachedFieldSelection {
-    pub(crate) alias: Option<String>,
     pub(crate) name: String,
     pub(crate) response_key: String,
     pub(crate) static_arguments: Arc<BTreeMap<String, Value>>,
@@ -107473,7 +112797,6 @@ pub(crate) struct CachedFieldSelection {
 #[derive(Clone, Debug)]
 pub(crate) struct CachedOperation {
     pub(crate) kind: OperationKind,
-    pub(crate) name: Option<String>,
     pub(crate) selections: Vec<CachedFieldSelection>,
 }
 pub(crate) struct AstCacheShardState {
@@ -107496,41 +112819,73 @@ pub struct GraphqlPlugin {
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-62)]
 pub struct GraphqlHook;
+pub(crate) struct DirectGraphqlBuilder<'a> {
+    pub(crate) vars: &'a Map<String, Value>,
+}
+pub(crate) struct CachedGraphqlBuilder;
+pub(crate) struct CachedArrayAcc {
+    pub(crate) static_items: Vec<Value>,
+    pub(crate) dynamic_items: Option<Vec<CachedArgValue>>,
+}
+pub(crate) struct CachedObjectAcc {
+    pub(crate) static_obj: Map<String, Value>,
+    pub(crate) dynamic_entries: Option<Vec<(String, CachedArgValue)>>,
+}
+pub(crate) struct CachedArgsAcc {
+    pub(crate) static_map: BTreeMap<String, Value>,
+    pub(crate) dynamic_opt: Option<Vec<(String, CachedArgValue)>>,
+}
 ```
 # Path: hyperlane/plugin/graphql/src/fn.rs
 ```rust
 use super::*;
-#[inline]
+#[inline(always)]
 pub(crate) fn skip_trivia(src: &[u8], pos: &mut usize) {
-    while *pos < src.len() {
-        let b: u8 = src[*pos];
-        if b.is_ascii_whitespace() || b == b',' {
-            *pos += 1;
-        } else if b == b'#' {
-            *pos += 1;
-            while *pos < src.len() && src[*pos] != b'\n' {
-                *pos += 1;
+    let mut i: usize = *pos;
+    let len: usize = src.len();
+    while i < len {
+        let kind: u8 = GRAPHQL_TRIVIA_LUT[src[i] as usize];
+        if kind == 1 {
+            i += 1;
+        } else if kind == 2 {
+            i += 1;
+            while i < len && src[i] != b'\n' {
+                i += 1;
             }
         } else {
             break;
         }
     }
+    *pos = i;
 }
+#[inline(always)]
+pub(crate) fn parse_ident_bytes_at<'a>(src: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let start: usize = *pos;
+    let len: usize = src.len();
+    if start >= len || !GRAPHQL_IDENT_START_LUT[src[start] as usize] {
+        return None;
+    }
+    let mut end: usize = start + 1;
+    while end < len && GRAPHQL_IDENT_CONT_LUT[src[end] as usize] {
+        end += 1;
+    }
+    *pos = end;
+    Some(&src[start..end])
+}
+#[inline(always)]
+pub(crate) fn parse_ident_bytes<'a>(src: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    skip_trivia(src, pos);
+    parse_ident_bytes_at(src, pos)
+}
+#[inline(always)]
+pub(crate) fn parse_ident_at(src: &[u8], pos: &mut usize) -> Option<String> {
+    parse_ident_bytes_at(src, pos)
+        .map(|bytes: &[u8]| unsafe { String::from_utf8_unchecked(bytes.to_vec()) })
+}
+#[inline]
 pub(crate) fn parse_ident(src: &[u8], pos: &mut usize) -> Option<String> {
     skip_trivia(src, pos);
-    let start: usize = *pos;
-    if start >= src.len() {
-        return None;
-    }
-    let first: u8 = src[start];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    *pos += 1;
-    while *pos < src.len() && (src[*pos].is_ascii_alphanumeric() || src[*pos] == b'_') {
-        *pos += 1;
-    }
-    from_utf8(&src[start..*pos]).ok().map(str::to_owned)
+    parse_ident_at(src, pos)
 }
 #[inline(always)]
 pub(crate) fn empty_graphql_vars() -> Arc<Map<String, Value>> {
@@ -107572,36 +112927,15 @@ pub(crate) fn resolve_cached_arg(val: &CachedArgValue, vars: &Map<String, Value>
         }
     }
 }
-pub(crate) fn materialize_field_selection(
-    cached: &CachedFieldSelection,
-    vars: &Map<String, Value>,
-) -> FieldSelection {
-    let arguments: BTreeMap<String, Value> = if cached.dynamic_arguments.is_empty() {
-        (*cached.static_arguments).clone()
-    } else {
-        let mut map: BTreeMap<String, Value> = BTreeMap::new();
-        for (k, v) in &cached.dynamic_arguments {
-            let _: Option<Value> = map.insert(k.clone(), resolve_cached_arg(v, vars));
-        }
-        map
-    };
-    let sub_fields: Vec<FieldSelection> = cached
-        .sub_fields
-        .iter()
-        .map(|sub: &CachedFieldSelection| materialize_field_selection(sub, vars))
-        .collect();
-    FieldSelection {
-        alias: cached.alias.clone(),
-        name: cached.name.clone(),
-        arguments,
-        sub_fields,
-    }
-}
-pub(crate) fn parse_cached_value(
+pub(crate) fn parse_value_with<B>(
+    builder: &B,
     src: &[u8],
     pos: &mut usize,
     depth_left: usize,
-) -> Result<(CachedArgValue, bool), String> {
+) -> Result<B::ArgVal, String>
+where
+    B: GraphqlAstBuilder,
+{
     if depth_left == 0 {
         return Err(ERR_DEPTH_EXCEEDED.to_owned());
     }
@@ -107612,9 +112946,10 @@ pub(crate) fn parse_cached_value(
     let b: u8 = src[*pos];
     if b == b'$' {
         *pos += 1;
-        let var_name: String =
-            parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_VAR_NAME.to_owned())?;
-        return Ok((CachedArgValue::Var(var_name), true));
+        let var_bytes: &[u8] =
+            parse_ident_bytes(src, pos).ok_or_else(|| ERR_EXPECTED_VAR_NAME.to_owned())?;
+        let var_name: &str = unsafe { from_utf8_unchecked(var_bytes) };
+        return Ok(builder.resolve_var(var_name));
     }
     if b == b'"' {
         *pos += 1;
@@ -107629,7 +112964,7 @@ pub(crate) fn parse_cached_value(
                     out.push_str(chunk);
                 }
                 *pos += 1;
-                return Ok((CachedArgValue::Static(Value::String(out)), false));
+                return Ok(builder.make_static(Value::String(out)));
             }
             if ch == b'\\' {
                 if seg_start < *pos
@@ -107659,44 +112994,25 @@ pub(crate) fn parse_cached_value(
     }
     if b == b'[' {
         *pos += 1;
-        let mut static_items: Vec<Value> = Vec::new();
-        let mut dynamic_items: Option<Vec<CachedArgValue>> = None;
+        let mut acc: B::ArrayAcc = builder.new_array();
         loop {
             skip_trivia(src, pos);
             if *pos < src.len() && src[*pos] == b']' {
                 *pos += 1;
-                if let Some(arr) = dynamic_items {
-                    return Ok((CachedArgValue::Array(arr), true));
-                }
-                return Ok((CachedArgValue::Static(Value::Array(static_items)), false));
+                return Ok(builder.finish_array(acc));
             }
-            let (elem, _): (CachedArgValue, bool) = parse_cached_value(src, pos, depth_left - 1)?;
-            if let Some(arr) = dynamic_items.as_mut() {
-                arr.push(elem);
-            } else if let CachedArgValue::Static(v) = elem {
-                static_items.push(v);
-            } else {
-                let mut arr: Vec<CachedArgValue> = Vec::with_capacity(static_items.len() + 1);
-                for prev in static_items.drain(..) {
-                    arr.push(CachedArgValue::Static(prev));
-                }
-                arr.push(elem);
-                dynamic_items = Some(arr);
-            }
+            let elem: B::ArgVal = parse_value_with(builder, src, pos, depth_left - 1)?;
+            builder.push_array(&mut acc, elem);
         }
     }
     if b == b'{' {
         *pos += 1;
-        let mut static_obj: Map<String, Value> = Map::new();
-        let mut dynamic_entries: Option<Vec<(String, CachedArgValue)>> = None;
+        let mut acc: B::ObjectAcc = builder.new_object();
         loop {
             skip_trivia(src, pos);
             if *pos < src.len() && src[*pos] == b'}' {
                 *pos += 1;
-                if let Some(entries) = dynamic_entries {
-                    return Ok((CachedArgValue::Object(entries), true));
-                }
-                return Ok((CachedArgValue::Static(Value::Object(static_obj)), false));
+                return Ok(builder.finish_object(acc));
             }
             let key: String =
                 parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_OBJ_KEY.to_owned())?;
@@ -107705,20 +113021,8 @@ pub(crate) fn parse_cached_value(
                 return Err(ERR_EXPECTED_OBJ_COLON.to_owned());
             }
             *pos += 1;
-            let (val, _): (CachedArgValue, bool) = parse_cached_value(src, pos, depth_left - 1)?;
-            if let Some(entries) = dynamic_entries.as_mut() {
-                entries.push((key, val));
-            } else if let CachedArgValue::Static(v) = val {
-                let _: Option<Value> = static_obj.insert(key, v);
-            } else {
-                let mut entries: Vec<(String, CachedArgValue)> =
-                    Vec::with_capacity(static_obj.len() + 1);
-                for (prev_k, prev_v) in take(&mut static_obj) {
-                    entries.push((prev_k, CachedArgValue::Static(prev_v)));
-                }
-                entries.push((key, val));
-                dynamic_entries = Some(entries);
-            }
+            let val: B::ArgVal = parse_value_with(builder, src, pos, depth_left - 1)?;
+            builder.insert_object(&mut acc, key, val);
         }
     }
     if b == b'-' || b.is_ascii_digit() {
@@ -107744,31 +113048,36 @@ pub(crate) fn parse_cached_value(
                 .parse::<f64>()
                 .map_err(|_| ERR_INVALID_FLOAT.to_owned())?;
             let num: Number = Number::from_f64(n).ok_or_else(|| ERR_NON_FINITE_FLOAT.to_owned())?;
-            return Ok((CachedArgValue::Static(Value::Number(num)), false));
+            return Ok(builder.make_static(Value::Number(num)));
         }
         let n: i64 = raw.parse::<i64>().map_err(|_| ERR_INVALID_INT.to_owned())?;
-        return Ok((
-            CachedArgValue::Static(Value::Number(Number::from(n))),
-            false,
-        ));
+        return Ok(builder.make_static(Value::Number(Number::from(n))));
     }
-    let ident: String = parse_ident(src, pos).ok_or_else(|| ERR_UNEXPECTED_TOKEN.to_owned())?;
-    let val: Value = match ident.as_str() {
-        KW_TRUE => Value::Bool(true),
-        KW_FALSE => Value::Bool(false),
-        KW_NULL => Value::Null,
-        _ => Value::String(ident),
+    let ident_bytes: &[u8] =
+        parse_ident_bytes_at(src, pos).ok_or_else(|| ERR_UNEXPECTED_TOKEN.to_owned())?;
+    let val: Value = if ident_bytes == KW_TRUE.as_bytes() {
+        Value::Bool(true)
+    } else if ident_bytes == KW_FALSE.as_bytes() {
+        Value::Bool(false)
+    } else if ident_bytes == KW_NULL.as_bytes() {
+        Value::Null
+    } else {
+        Value::String(unsafe { String::from_utf8_unchecked(ident_bytes.to_vec()) })
     };
-    Ok((CachedArgValue::Static(val), false))
+    Ok(builder.make_static(val))
 }
-pub(crate) fn parse_cached_selection_set(
+pub(crate) fn parse_selection_set_with<B>(
+    builder: &B,
     src: &[u8],
     pos: &mut usize,
     depth: usize,
     max_depth: usize,
     field_count: &mut usize,
     max_fields: usize,
-) -> Result<(Vec<CachedFieldSelection>, bool), String> {
+) -> Result<(Vec<B::Field>, bool), String>
+where
+    B: GraphqlAstBuilder,
+{
     if depth > max_depth {
         return Err(ERR_DEPTH_EXCEEDED.to_owned());
     }
@@ -107777,7 +113086,7 @@ pub(crate) fn parse_cached_selection_set(
         return Err(ERR_EXPECTED_LBRACE.to_owned());
     }
     *pos += 1;
-    let mut fields: Vec<CachedFieldSelection> = Vec::new();
+    let mut fields: Vec<B::Field> = Vec::new();
     let mut has_duplicate_names: bool = false;
     loop {
         skip_trivia(src, pos);
@@ -107793,26 +113102,19 @@ pub(crate) fn parse_cached_selection_set(
             return Err(ERR_COMPLEXITY_EXCEEDED.to_owned());
         }
         let first_ident: String =
-            parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_FIELD_NAME.to_owned())?;
+            parse_ident_at(src, pos).ok_or_else(|| ERR_EXPECTED_FIELD_NAME.to_owned())?;
         skip_trivia(src, pos);
         let (alias, name): (Option<String>, String) = if *pos < src.len() && src[*pos] == b':' {
             *pos += 1;
             let actual: String =
                 parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_ALIAS_TARGET.to_owned())?;
+            skip_trivia(src, pos);
             (Some(first_ident), actual)
         } else {
             (None, first_ident)
         };
-        if !has_duplicate_names
-            && fields
-                .iter()
-                .any(|existing: &CachedFieldSelection| existing.name == name)
-        {
-            has_duplicate_names = true;
-        }
-        let mut static_map: BTreeMap<String, Value> = BTreeMap::new();
-        let mut dynamic_opt: Option<Vec<(String, CachedArgValue)>> = None;
-        skip_trivia(src, pos);
+        builder.check_duplicate_name(&fields, &name, &mut has_duplicate_names);
+        let mut args_acc: B::ArgsAcc = builder.new_args();
         if *pos < src.len() && src[*pos] == b'(' {
             *pos += 1;
             loop {
@@ -107822,63 +113124,49 @@ pub(crate) fn parse_cached_selection_set(
                     break;
                 }
                 let arg_name: String =
-                    parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_ARG_NAME.to_owned())?;
+                    parse_ident_at(src, pos).ok_or_else(|| ERR_EXPECTED_ARG_NAME.to_owned())?;
                 skip_trivia(src, pos);
                 if *pos >= src.len() || src[*pos] != b':' {
                     return Err(ERR_EXPECTED_ARG_COLON.to_owned());
                 }
                 *pos += 1;
-                let (arg_val, _): (CachedArgValue, bool) = parse_cached_value(src, pos, max_depth)?;
-                if let Some(dyn_args) = dynamic_opt.as_mut() {
-                    dyn_args.push((arg_name, arg_val));
-                } else if let CachedArgValue::Static(v) = arg_val {
-                    let _: Option<Value> = static_map.insert(arg_name, v);
-                } else {
-                    let mut dyn_args: Vec<(String, CachedArgValue)> =
-                        Vec::with_capacity(static_map.len() + 1);
-                    for (prev_k, prev_v) in static_map.iter() {
-                        dyn_args.push((prev_k.clone(), CachedArgValue::Static(prev_v.clone())));
-                    }
-                    static_map.clear();
-                    dyn_args.push((arg_name, arg_val));
-                    dynamic_opt = Some(dyn_args);
-                }
+                let arg_val: B::ArgVal = parse_value_with(builder, src, pos, max_depth)?;
+                builder.insert_arg(&mut args_acc, arg_name, arg_val);
             }
+            skip_trivia(src, pos);
         }
-        let mut static_arguments: Arc<BTreeMap<String, Value>> = empty_graphql_args();
-        let mut dynamic_arguments: Vec<(String, CachedArgValue)> = Vec::new();
-        if let Some(dyn_args) = dynamic_opt {
-            dynamic_arguments = dyn_args;
-        } else if !static_map.is_empty() {
-            static_arguments = Arc::new(static_map);
-        }
-        skip_trivia(src, pos);
-        let (sub_fields, has_duplicate_sub_names): (Vec<CachedFieldSelection>, bool) =
+        let (sub_fields, has_duplicate_sub_names): (Vec<B::Field>, bool) =
             if *pos < src.len() && src[*pos] == b'{' {
-                parse_cached_selection_set(src, pos, depth + 1, max_depth, field_count, max_fields)?
+                parse_selection_set_with(
+                    builder,
+                    src,
+                    pos,
+                    depth + 1,
+                    max_depth,
+                    field_count,
+                    max_fields,
+                )?
             } else {
                 (Vec::new(), false)
             };
-        let response_key: String = match &alias {
-            Some(a) => a.clone(),
-            None => name.clone(),
-        };
-        fields.push(CachedFieldSelection {
+        fields.push(builder.build_field(
             alias,
             name,
-            response_key,
-            static_arguments,
-            dynamic_arguments,
+            args_acc,
             sub_fields,
             has_duplicate_sub_names,
-        });
+        ));
     }
 }
-pub(crate) fn parse_cached_graphql_document(
+pub(crate) fn parse_document_with<B>(
+    builder: &B,
     query: &str,
     max_depth: usize,
     max_fields: usize,
-) -> Result<CachedOperation, String> {
+) -> Result<B::Operation, String>
+where
+    B: GraphqlAstBuilder,
+{
     let src: &[u8] = query.as_bytes();
     let mut pos: usize = 0;
     skip_trivia(src, &mut pos);
@@ -107888,16 +113176,19 @@ pub(crate) fn parse_cached_graphql_document(
     let mut kind: OperationKind = OperationKind::Query;
     let mut name: Option<String> = None;
     if src[pos] != b'{' {
-        let kw: String =
-            parse_ident(src, &mut pos).ok_or_else(|| ERR_EXPECTED_OPERATION.to_owned())?;
-        kind = match kw.as_str() {
-            KW_QUERY => OperationKind::Query,
-            KW_MUTATION => OperationKind::Mutation,
-            _ => return Err(format!("unsupported GraphQL operation keyword: {kw}")),
+        let kw_bytes: &[u8] =
+            parse_ident_bytes_at(src, &mut pos).ok_or_else(|| ERR_EXPECTED_OPERATION.to_owned())?;
+        kind = if kw_bytes == KW_QUERY.as_bytes() {
+            OperationKind::Query
+        } else if kw_bytes == KW_MUTATION.as_bytes() {
+            OperationKind::Mutation
+        } else {
+            let kw: &str = unsafe { from_utf8_unchecked(kw_bytes) };
+            return Err(format!("unsupported GraphQL operation keyword: {kw}"));
         };
         skip_trivia(src, &mut pos);
-        if pos < src.len() && (src[pos].is_ascii_alphabetic() || src[pos] == b'_') {
-            name = parse_ident(src, &mut pos);
+        if pos < src.len() && GRAPHQL_IDENT_START_LUT[src[pos] as usize] {
+            name = parse_ident_at(src, &mut pos);
             skip_trivia(src, &mut pos);
         }
         if pos < src.len() && src[pos] == b'(' {
@@ -107914,7 +113205,8 @@ pub(crate) fn parse_cached_graphql_document(
         }
     }
     let mut field_count: usize = 0;
-    let (selections, _): (Vec<CachedFieldSelection>, bool) = parse_cached_selection_set(
+    let (selections, _): (Vec<B::Field>, bool) = parse_selection_set_with(
+        builder,
         src,
         &mut pos,
         1,
@@ -107922,11 +113214,14 @@ pub(crate) fn parse_cached_graphql_document(
         &mut field_count,
         max_fields.max(1),
     )?;
-    Ok(CachedOperation {
-        kind,
-        name,
-        selections,
-    })
+    Ok(builder.build_operation(kind, name, selections))
+}
+pub(crate) fn parse_cached_graphql_document(
+    query: &str,
+    max_depth: usize,
+    max_fields: usize,
+) -> Result<CachedOperation, String> {
+    parse_document_with(&CachedGraphqlBuilder, query, max_depth, max_fields)
 }
 pub fn parse_graphql_document(
     query: &str,
@@ -107934,17 +113229,8 @@ pub fn parse_graphql_document(
     max_depth: usize,
     max_fields: usize,
 ) -> Result<ParsedOperation, String> {
-    let cached: CachedOperation = parse_cached_graphql_document(query, max_depth, max_fields)?;
-    let selections: Vec<FieldSelection> = cached
-        .selections
-        .iter()
-        .map(|sel: &CachedFieldSelection| materialize_field_selection(sel, vars))
-        .collect();
-    Ok(ParsedOperation {
-        kind: cached.kind,
-        name: cached.name,
-        selections,
-    })
+    let builder: DirectGraphqlBuilder<'_> = DirectGraphqlBuilder { vars };
+    parse_document_with(&builder, query, max_depth, max_fields)
 }
 pub(crate) fn project_cached_selection(
     value: Value,
@@ -107985,6 +113271,39 @@ use super::*;
 pub trait GraphqlResolver: Send + Sync + 'static {
     fn resolve(&self, args: &GraphqlFieldArgs) -> Result<Value, String>;
 }
+pub(crate) trait GraphqlAstBuilder {
+    type ArgVal;
+    type ArrayAcc;
+    type ObjectAcc;
+    type ArgsAcc;
+    type Field;
+    type Operation;
+    fn resolve_var(&self, name: &str) -> Self::ArgVal;
+    fn make_static(&self, val: Value) -> Self::ArgVal;
+    fn new_array(&self) -> Self::ArrayAcc;
+    fn push_array(&self, acc: &mut Self::ArrayAcc, elem: Self::ArgVal);
+    fn finish_array(&self, acc: Self::ArrayAcc) -> Self::ArgVal;
+    fn new_object(&self) -> Self::ObjectAcc;
+    fn insert_object(&self, acc: &mut Self::ObjectAcc, key: String, val: Self::ArgVal);
+    fn finish_object(&self, acc: Self::ObjectAcc) -> Self::ArgVal;
+    fn new_args(&self) -> Self::ArgsAcc;
+    fn insert_arg(&self, acc: &mut Self::ArgsAcc, key: String, val: Self::ArgVal);
+    fn check_duplicate_name(&self, fields: &[Self::Field], name: &str, has_dup: &mut bool);
+    fn build_field(
+        &self,
+        alias: Option<String>,
+        name: String,
+        args: Self::ArgsAcc,
+        sub_fields: Vec<Self::Field>,
+        has_duplicate_sub_names: bool,
+    ) -> Self::Field;
+    fn build_operation(
+        &self,
+        kind: OperationKind,
+        name: Option<String>,
+        selections: Vec<Self::Field>,
+    ) -> Self::Operation;
+}
 ```
 # Path: hyperlane/plugin/graphql/src/lib.rs
 ```rust
@@ -108005,7 +113324,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     hash::Hasher,
     mem::take,
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use {
@@ -108546,6 +113865,29 @@ fn test_rewrite_helper_functions_and_edge_branches() {
     attr_ctx.get_mut_request().set_path("/orig".to_owned());
     apply_internal_rewrite_copy(&mut attr_ctx, "/rewritten");
     assert_eq!(attr_ctx.get_request().get_path(), "/rewritten");
+    let mut cap_attr_ctx: Context = Context::default();
+    cap_attr_ctx.get_mut_attributes().reserve(32);
+    cap_attr_ctx.set_attribute("k1", 1u32);
+    assert_eq!(
+        store_original_path_attr(&mut cap_attr_ctx, "/cap1".to_owned()),
+        None
+    );
+    assert_eq!(
+        store_original_path_attr(&mut cap_attr_ctx, "/cap2".to_owned()),
+        Some("/cap1".to_owned())
+    );
+    let mut big_attr_ctx: Context = Context::default();
+    big_attr_ctx.set_attribute("a", 1u32);
+    big_attr_ctx.set_attribute("b", 2u32);
+    big_attr_ctx.set_attribute("c", 3u32);
+    assert_eq!(
+        store_original_path_attr(&mut big_attr_ctx, "/big1".to_owned()),
+        None
+    );
+    assert_eq!(
+        store_original_path_attr(&mut big_attr_ctx, "/big2".to_owned()),
+        Some("/big1".to_owned())
+    );
     let mut pend_ctx: Context = Context::default();
     assert!(take_pending_redirect(&mut pend_ctx).is_none());
     pend_ctx
@@ -109881,14 +115223,16 @@ impl CompiledRewrite {
         if let Some((rule, rest_start)) = self.match_prefix_rules(working_path) {
             let rest: &str = &working_path[rest_start..];
             let replaced: String = join_prefix_replacement(&rule.to, rest);
-            let has_q: bool = rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION);
+            let has_q: bool = matches!(rule.action, RewriteAction::Redirect(_))
+                && (rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION));
             matched = Some((replaced, rule.action, rule.preserve_query, has_q));
         }
         if matched.is_none()
             && !regex_rules.is_empty()
             && let Some((replaced, action, preserve_query)) = self.match_regex_rules(working_path)
         {
-            let has_q: bool = replaced.as_bytes().contains(&BYTE_QUESTION);
+            let has_q: bool = matches!(action, RewriteAction::Redirect(_))
+                && replaced.as_bytes().contains(&BYTE_QUESTION);
             matched = Some((replaced, action, preserve_query, has_q));
         }
         if let Some((mut target, action, preserve_query, has_q)) = matched {
@@ -110107,14 +115451,16 @@ impl CompiledRewrite {
         if let Some((rule, rest_start)) = self.match_prefix_rules(working_path) {
             let rest: &str = &working_path[rest_start..];
             let replaced: String = join_prefix_replacement(&rule.to, rest);
-            let has_q: bool = rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION);
+            let has_q: bool = matches!(rule.action, RewriteAction::Redirect(_))
+                && (rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION));
             matched = Some((replaced, rule.action, rule.preserve_query, has_q));
         }
         if matched.is_none()
             && !regex_rules.is_empty()
             && let Some((replaced, action, preserve_query)) = self.match_regex_rules(working_path)
         {
-            let has_q: bool = replaced.as_bytes().contains(&BYTE_QUESTION);
+            let has_q: bool = matches!(action, RewriteAction::Redirect(_))
+                && replaced.as_bytes().contains(&BYTE_QUESTION);
             matched = Some((replaced, action, preserve_query, has_q));
         }
         if let Some((target, action, preserve_query, has_q)) = matched {
@@ -111089,17 +116435,27 @@ pub(crate) fn redirect_wire_prefix(status: RedirectStatus) -> &'static [u8] {
 }
 #[inline]
 pub(crate) fn store_original_path_attr(ctx: &mut Context, original: String) -> Option<String> {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_ORIGINAL_PATH_MAP_KEY) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= 2 && attrs.capacity() <= 16 {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| *k == ATTR_ORIGINAL_PATH_MAP_KEY)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_ORIGINAL_PATH_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<String>()
         {
             return Some(mem::replace(existing, original));
         }
         *slot = Arc::new(original);
-    } else {
-        ctx.get_mut_attributes()
-            .insert(ATTR_ORIGINAL_PATH_MAP_KEY.to_owned(), Arc::new(original));
+        return None;
     }
+    attrs.insert(ATTR_ORIGINAL_PATH_MAP_KEY.to_owned(), Arc::new(original));
     None
 }
 #[inline]
@@ -112346,6 +117702,41 @@ async fn test_mcp_hook_subproc_open_origins() {
     assert_eq!(hook.handle(&mut stream, &mut ctx).await, Status::Reject);
     assert_eq!(ctx.get_response().get_status_code(), HttpStatus::Ok.code());
 }
+#[test]
+fn test_mcp_fast_parser_edge_cases() {
+    assert_eq!(skip_mcp_ws(b" \t\n\rx", 0), 4usize);
+    assert_eq!(parse_mcp_plain_ascii(b"\"ok\"", 0), Some(("ok", 4usize)));
+    assert!(parse_mcp_plain_ascii(b"abc", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"unterminated", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"a\x01b\"", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"a\\nb\"", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"a\xc3\xa9\"", 0).is_none());
+    assert_eq!(parse_mcp_u64(b"0", 0), Some((0u64, 1usize)));
+    assert_eq!(parse_mcp_u64(b"0,", 0), Some((0u64, 1usize)));
+    assert!(parse_mcp_u64(b"01", 0).is_none());
+    assert!(parse_mcp_u64(b"0.5", 0).is_none());
+    assert!(parse_mcp_u64(b"0e1", 0).is_none());
+    assert!(parse_mcp_u64(b"0E1", 0).is_none());
+    assert_eq!(parse_mcp_u64(b"42", 0), Some((42u64, 2usize)));
+    assert_eq!(parse_mcp_u64(b"42,", 0), Some((42u64, 2usize)));
+    assert!(parse_mcp_u64(b"1.5", 0).is_none());
+    assert!(parse_mcp_u64(b"1e2", 0).is_none());
+    assert!(parse_mcp_u64(b"1E2", 0).is_none());
+    assert!(parse_mcp_u64(b"x", 0).is_none());
+    assert!(parse_mcp_u64(b"99999999999999999999999999", 0).is_none());
+    assert!(try_parse_mcp_request_fast(b"[]").is_none());
+    assert!(try_parse_mcp_request_fast(b"{}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"jsonrpc\" \"2.0\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"method\":\"ping\",\"method\":\"ping\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"id\":1,\"id\":2}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"id\":1 \"method\":\"ping\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"id\":1} extra").is_none());
+    assert!(
+        try_parse_mcp_request_fast(b"{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"ping\"}")
+            .is_some()
+    );
+}
 ```
 # Path: hyperlane/plugin/mcp/src/type.rs
 ```rust
@@ -113276,23 +118667,27 @@ impl McpRegistry {
             prompts_list_cache,
             ..
         } = self;
-        let parsed: McpRpcRequest<'a> = match from_slice(raw) {
-            Ok(req) => req,
-            Err(err) => {
-                let code: i64 = if err.is_data() {
-                    MCP_ERR_INVALID_REQUEST
-                } else {
-                    MCP_ERR_PARSE
-                };
-                let msg: &str = if err.is_data() {
-                    MSG_MCP_INVALID_REQUEST
-                } else {
-                    MSG_MCP_PARSE_ERROR
-                };
-                return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
-                    body: mcp_json_error(&McpRpcId::Null, code, msg),
-                    new_session_id: None,
-                });
+        let parsed: McpRpcRequest<'a> = if let Some(fast) = try_parse_mcp_request_fast(raw) {
+            fast
+        } else {
+            match from_slice(raw) {
+                Ok(req) => req,
+                Err(err) => {
+                    let code: i64 = if err.is_data() {
+                        MCP_ERR_INVALID_REQUEST
+                    } else {
+                        MCP_ERR_PARSE
+                    };
+                    let msg: &str = if err.is_data() {
+                        MSG_MCP_INVALID_REQUEST
+                    } else {
+                        MSG_MCP_PARSE_ERROR
+                    };
+                    return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                        body: mcp_json_error(&McpRpcId::Null, code, msg),
+                        new_session_id: None,
+                    });
+                }
             }
         };
         let McpRpcRequest {
@@ -113875,6 +119270,15 @@ pub(crate) const SWAR_SPACE_BROADCAST: u64 = 0x2020_2020_2020_2020;
 pub(crate) const SWAR_ONES_BROADCAST: u64 = 0x0101_0101_0101_0101;
 pub(crate) const SWAR_QUOTE_BROADCAST: u64 = 0x2222_2222_2222_2222;
 pub(crate) const SWAR_BACKSLASH_BROADCAST: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+pub(crate) const ASCII_LBRACE: u8 = b'{';
+pub(crate) const ASCII_COLON: u8 = b':';
+pub(crate) const ASCII_COMMA: u8 = b',';
+pub(crate) const KEY_BYTES_JSONRPC: &[u8] = b"jsonrpc";
+pub(crate) const KEY_BYTES_METHOD: &[u8] = b"method";
+pub(crate) const KEY_BYTES_ID: &[u8] = b"id";
+pub(crate) const MCP_SEEN_JSONRPC: u8 = 1;
+pub(crate) const MCP_SEEN_METHOD: u8 = 2;
+pub(crate) const MCP_SEEN_ID: u8 = 4;
 ```
 # Path: hyperlane/plugin/mcp/src/struct.rs
 ```rust
@@ -114110,6 +119514,10 @@ pub(crate) fn mint_mcp_session_id(seed: u64, seq: u64, nanos: u64) -> (u128, Str
 }
 #[inline]
 pub(crate) fn push_u64_json(mut val: u64, out: &mut Vec<u8>) {
+    if val < 10 {
+        out.push(ASCII_ZERO + (val as u8));
+        return;
+    }
     let mut digits: [u8; 20] = [0u8; 20];
     let mut pos: usize = 20;
     while val >= 100 {
@@ -114298,6 +119706,148 @@ pub(crate) fn is_origin_allowed(origin: Option<&str>, allowed_origins: &[String]
         .iter()
         .any(|allowed: &String| allowed.eq_ignore_ascii_case(trimmed))
 }
+#[inline(always)]
+pub(crate) fn skip_mcp_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        let b: u8 = bytes[pos];
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+#[inline(always)]
+pub(crate) fn parse_mcp_plain_ascii(bytes: &[u8], pos: usize) -> Option<(&str, usize)> {
+    if *bytes.get(pos)? != ASCII_QUOTE {
+        return None;
+    }
+    let start: usize = pos + 1;
+    let mut i: usize = start;
+    while i < bytes.len() {
+        let b: u8 = bytes[i];
+        if b == ASCII_QUOTE {
+            let s: &str = unsafe { from_utf8_unchecked(&bytes[start..i]) };
+            return Some((s, i + 1));
+        }
+        if b < 0x20 || b == ASCII_BACKSLASH || b >= 0x80 {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+#[inline(always)]
+pub(crate) fn parse_mcp_u64(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let first: u8 = *bytes.get(pos)?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut val: u64 = u64::from(first - ASCII_ZERO);
+    let mut i: usize = pos + 1;
+    if first == ASCII_ZERO {
+        if let Some(&next) = bytes.get(i)
+            && (next.is_ascii_digit() || next == b'.' || next == b'e' || next == b'E')
+        {
+            return None;
+        }
+        return Some((0, i));
+    }
+    while i < bytes.len() {
+        let b: u8 = bytes[i];
+        if b.is_ascii_digit() {
+            val = val
+                .checked_mul(10)?
+                .checked_add(u64::from(b - ASCII_ZERO))?;
+            i += 1;
+        } else if b == b'.' || b == b'e' || b == b'E' {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some((val, i))
+}
+#[inline]
+pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>> {
+    let mut pos: usize = skip_mcp_ws(raw, 0);
+    if *raw.get(pos)? != ASCII_LBRACE {
+        return None;
+    }
+    pos = skip_mcp_ws(raw, pos + 1);
+    if *raw.get(pos)? == ASCII_RBRACE {
+        return None;
+    }
+    let mut seen: u8 = 0;
+    let mut jsonrpc: Option<Cow<'_, str>> = None;
+    let mut method: Option<Cow<'_, str>> = None;
+    let mut id: Option<McpRpcId<'_>> = None;
+    loop {
+        let (key, after_key): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
+        pos = skip_mcp_ws(raw, after_key);
+        if *raw.get(pos)? != ASCII_COLON {
+            return None;
+        }
+        pos = skip_mcp_ws(raw, pos + 1);
+        match key.as_bytes() {
+            KEY_BYTES_JSONRPC => {
+                if (seen & MCP_SEEN_JSONRPC) != 0 {
+                    return None;
+                }
+                seen |= MCP_SEEN_JSONRPC;
+                let (val, next): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
+                jsonrpc = Some(Cow::Borrowed(val));
+                pos = next;
+            }
+            KEY_BYTES_METHOD => {
+                if (seen & MCP_SEEN_METHOD) != 0 {
+                    return None;
+                }
+                seen |= MCP_SEEN_METHOD;
+                let (val, next): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
+                method = Some(Cow::Borrowed(val));
+                pos = next;
+            }
+            KEY_BYTES_ID => {
+                if (seen & MCP_SEEN_ID) != 0 {
+                    return None;
+                }
+                seen |= MCP_SEEN_ID;
+                let first: u8 = *raw.get(pos)?;
+                if first == ASCII_QUOTE {
+                    let (val, next): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
+                    id = Some(McpRpcId::Str(Cow::Borrowed(val)));
+                    pos = next;
+                } else {
+                    let (num, next): (u64, usize) = parse_mcp_u64(raw, pos)?;
+                    id = Some(McpRpcId::U64(num));
+                    pos = next;
+                }
+            }
+            _ => return None,
+        }
+        pos = skip_mcp_ws(raw, pos);
+        let delim: u8 = *raw.get(pos)?;
+        if delim == ASCII_COMMA {
+            pos = skip_mcp_ws(raw, pos + 1);
+        } else if delim == ASCII_RBRACE {
+            pos = skip_mcp_ws(raw, pos + 1);
+            break;
+        } else {
+            return None;
+        }
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some(McpRpcRequest {
+        jsonrpc,
+        method,
+        id,
+        params: McpParsedParams::None,
+    })
+}
 ```
 # Path: hyperlane/plugin/mcp/src/lib.rs
 ```rust
@@ -114322,7 +119872,7 @@ use std::{
     future::Future,
     pin::Pin,
     process,
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -115196,17 +120746,14 @@ impl ConcurrencyLimiterInner {
 }
 impl ConcurrencyPermitInner {
     #[inline]
-    pub(crate) fn release_once(&self) {
+    pub(crate) fn release_inner(&self) {
         let Self {
-            released,
             limiter,
             prefix_slot,
             acquired_at_us_plus_one,
             sem_permits,
+            ..
         } = self;
-        if released.swap(true, Ordering::Relaxed) {
-            return;
-        }
         let Some(limiter_inner) = limiter.as_inner() else {
             return;
         };
@@ -115234,14 +120781,27 @@ impl ConcurrencyPermitInner {
             drop(global);
         }
     }
+    #[inline]
+    pub(crate) fn release_once(&self) {
+        let Self { released, .. } = self;
+        if released.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.release_inner();
+    }
+    #[inline(always)]
+    pub(crate) fn release_unique(&mut self) {
+        let Self { released, .. } = self;
+        if !*released.get_mut() {
+            *released.get_mut() = true;
+            self.release_inner();
+        }
+    }
 }
 impl Drop for ConcurrencyPermitInner {
     #[inline]
     fn drop(&mut self) {
-        let Self { released, .. } = self;
-        if !*released.get_mut() {
-            self.release_once();
-        }
+        self.release_unique();
     }
 }
 impl Drop for ConcurrencyPermit {
@@ -115252,9 +120812,7 @@ impl Drop for ConcurrencyPermit {
             return;
         };
         if let Some(inner_mut) = Arc::get_mut(&mut arc) {
-            if !*inner_mut.released.get_mut() {
-                inner_mut.release_once();
-            }
+            inner_mut.release_unique();
             inner_mut.limiter = LimiterRef::Empty;
             inner_mut.sem_permits = None;
             inner_mut.acquired_at_us_plus_one = 0;
@@ -115878,6 +121436,8 @@ pub(crate) static CONCURRENCY_NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     pub(crate) static CONCURRENCY_THREAD_STRIPE: usize =
         CONCURRENCY_NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_STRIPE_COUNT - 1);
+    pub(crate) static PERMIT_INNER_FAST: Cell<Option<Arc<ConcurrencyPermitInner>>> =
+        const { Cell::new(None) };
     pub(crate) static PERMIT_INNER_POOL: RefCell<Vec<Arc<ConcurrencyPermitInner>>> =
         const { RefCell::new(Vec::new()) };
     pub(crate) static PERMIT_ATTR_POOL: RefCell<Vec<(String, Arc<ConcurrencyPermit>)>> =
@@ -116062,16 +121622,16 @@ pub(crate) fn try_increment_bounded_from(
     current: usize,
 ) -> bool {
     let _: usize = current;
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: usize| {
-            (cur < limit).then_some(cur.wrapping_add(1))
-        })
-        .is_ok()
+    let prev: usize = counter.fetch_add(1, Ordering::Relaxed);
+    if prev < limit {
+        return true;
+    }
+    counter.fetch_sub(1, Ordering::Relaxed);
+    false
 }
 #[inline(always)]
 pub(crate) fn try_increment_bounded(counter: &AtomicUsize, limit: usize) -> bool {
-    let current: usize = counter.load(Ordering::Relaxed);
-    try_increment_bounded_from(counter, limit, current)
+    try_increment_bounded_from(counter, limit, 0)
 }
 #[inline(always)]
 pub(crate) fn elapsed_micros_u64(epoch: Instant) -> u64 {
@@ -116098,14 +121658,20 @@ pub(crate) fn acquire_pooled_permit(
     acquired_at_us_plus_one: u64,
     prefix_slot: u32,
 ) -> ConcurrencyPermit {
-    let recycled: Option<Arc<ConcurrencyPermitInner>> = PERMIT_INNER_POOL
-        .try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
-            cell.try_borrow_mut()
-                .ok()
-                .and_then(|mut v: RefMut<'_, Vec<Arc<ConcurrencyPermitInner>>>| v.pop())
-        })
-        .ok()
-        .flatten();
+    let fast_recycled: Option<Arc<ConcurrencyPermitInner>> =
+        PERMIT_INNER_FAST.try_with(Cell::take).ok().flatten();
+    let recycled: Option<Arc<ConcurrencyPermitInner>> = if fast_recycled.is_some() {
+        fast_recycled
+    } else {
+        PERMIT_INNER_POOL
+            .try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut v: RefMut<'_, Vec<Arc<ConcurrencyPermitInner>>>| v.pop())
+            })
+            .ok()
+            .flatten()
+    };
     if let Some(mut arc) = recycled
         && let Some(inner_mut) = Arc::get_mut(&mut arc)
     {
@@ -116128,14 +121694,19 @@ pub(crate) fn acquire_pooled_permit(
 }
 #[inline(always)]
 pub(crate) fn recycle_permit_inner(arc: Arc<ConcurrencyPermitInner>) {
-    let _: Result<(), AccessError> =
-        PERMIT_INNER_POOL.try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
-            if let Ok(mut pool) = cell.try_borrow_mut()
-                && pool.len() < PERMIT_POOL_CAP
-            {
-                pool.push(arc);
-            }
-        });
+    if let Ok(prev) = PERMIT_INNER_FAST
+        .try_with(|slot: &Cell<Option<Arc<ConcurrencyPermitInner>>>| slot.replace(Some(arc)))
+        && let Some(spilled) = prev
+    {
+        let _: Result<(), AccessError> =
+            PERMIT_INNER_POOL.try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
+                if let Ok(mut pool) = cell.try_borrow_mut()
+                    && pool.len() < PERMIT_POOL_CAP
+                {
+                    pool.push(spilled);
+                }
+            });
+    }
 }
 #[inline(always)]
 pub(crate) fn insert_hook_permit(
@@ -116280,7 +121851,7 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*};
 use std::{
     array::from_fn,
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     cmp::Reverse,
     sync::{
         Arc, Mutex, OnceLock,
@@ -117130,6 +122701,12 @@ fn test_negotiate_headers_accept_encoding_entity_tag_and_etag_matching() {
     assert!(!strong_a.strong_eq(&strong_c));
     assert!(!strong_a.strong_eq(&weak_a));
     assert!(!weak_a.strong_eq(&strong_a));
+    assert_eq!(
+        format!("{strong_a:?}"),
+        format!("EntityTag({:?})", strong_a.as_str())
+    );
+    assert_eq!(strong_a, strong_b);
+    assert_ne!(strong_a, weak_a);
     let empty_req: Request = Request::default();
     assert!(!matches_if_none_match_fast(&empty_req, "\"abc\""));
     let mut no_inm_req: Request = Request::default();
@@ -117332,6 +122909,13 @@ impl ServerHook for CompressMiddleware {
         Some(Status::Continue)
     }
 }
+impl Debug for EntityTag {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple(ENTITY_TAG_DEBUG_NAME)
+            .field(&self.as_str())
+            .finish()
+    }
+}
 impl EntityTag {
     #[inline(always)]
     fn write_hex_digest(digest: u64, dst: &mut [u8]) {
@@ -117377,15 +122961,20 @@ impl EntityTag {
     }
     #[inline]
     pub fn strong(data: &[u8]) -> Self {
-        let buf: [u8; 18] = Self::format_strong_bytes(xxhash3_64_oneshot(data));
-        let tag: String = unsafe { String::from_utf8_unchecked(buf.to_vec()) };
-        Self(tag)
+        let mut buf: [u8; 20] = [BYTE_QUOTE; 20];
+        Self::write_hex_digest(xxhash3_64_oneshot(data), &mut buf[1..17]);
+        Self {
+            buf,
+            len: STRONG_ETAG_LEN,
+        }
     }
     #[inline]
     pub fn weak(data: &[u8]) -> Self {
         let buf: [u8; 20] = Self::format_weak_bytes(xxhash3_64_oneshot(data));
-        let tag: String = unsafe { String::from_utf8_unchecked(buf.to_vec()) };
-        Self(tag)
+        Self {
+            buf,
+            len: WEAK_ETAG_LEN,
+        }
     }
     pub fn is_weak(&self) -> bool {
         self.as_str().starts_with(WEAK_ETAG_PREFIX)
@@ -117401,8 +122990,10 @@ impl EntityTag {
     pub fn strong_eq(&self, other: &Self) -> bool {
         !self.is_weak() && !other.is_weak() && self.opaque_tag() == other.opaque_tag()
     }
+    #[inline(always)]
     pub fn as_str(&self) -> &str {
-        &self.0
+        let Self { buf, len } = self;
+        unsafe { from_utf8_unchecked(&buf[..usize::from(*len)]) }
     }
 }
 impl ConditionalMiddleware {
@@ -117480,6 +123071,9 @@ pub(super) static CONFIG: OnceLock<CompressConfig> = OnceLock::new();
 ```rust
 pub(crate) const DEFAULT_MIN_LENGTH: usize = 256;
 pub(crate) const WEAK_ETAG_PREFIX: &str = "W/";
+pub(crate) const ENTITY_TAG_DEBUG_NAME: &str = "EntityTag";
+pub(crate) const STRONG_ETAG_LEN: u8 = 18;
+pub(crate) const WEAK_ETAG_LEN: u8 = 20;
 pub(crate) const BYTE_QUOTE: u8 = b'"';
 pub(crate) const BYTE_UPPER_W: u8 = b'W';
 pub(crate) const BYTE_SLASH: u8 = b'/';
@@ -117559,8 +123153,11 @@ pub struct CompressConfig {
 pub struct CompressMiddleware;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConditionalMiddleware;
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EntityTag(pub(crate) String);
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct EntityTag {
+    pub(crate) buf: [u8; 20],
+    pub(crate) len: u8,
+}
 ```
 # Path: hyperlane/plugin/negotiate/src/fn.rs
 ```rust
@@ -118044,6 +123641,7 @@ use std::arch::aarch64::{
 };
 use std::{
     collections::VecDeque,
+    fmt::{self, Debug, Formatter},
     hash::Hasher,
     str::{from_utf8, from_utf8_unchecked},
     sync::OnceLock,
@@ -130590,10 +136188,13 @@ inventory::submit! {
             OpenApiParamMeta::new("opt", "query", false, None),
         ])
         .with_responses(&[
-            OpenApiResponseMeta::new(200, "OK", Some("application/json")),
+            OpenApiResponseMeta::new(200, "OK", Some("application/json"))
+                .with_schema(Some("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}")),
+            OpenApiResponseMeta::new(201, "Created", Some("application/json")),
             OpenApiResponseMeta::new(404, "Not Found", None),
         ])
         .with_request_body_content_type(Some("application/json"))
+        .with_request_body_schema(Some("{\"type\":\"object\",\"required\":[\"name\"]}"))
         .with_deprecated(true)
 }
 inventory::submit! {
@@ -130609,6 +136210,7 @@ inventory::submit! {
 inventory::submit! {
     OpenApiEndpointMeta::new("/minimal", &["delete"], "Minimal endpoint duplicate")
         .with_operation_id(Some("minimal_b"))
+        .with_request_body_content_type(Some("text/plain"))
 }
 #[test]
 fn openapi_path_normalization_and_param_extraction() {
@@ -130645,15 +136247,22 @@ fn openapi_collect_and_render_json_covers_all_fields() {
     assert!(rendered.contains("\"application/json\""));
     assert!(rendered.contains("\"/minimal\""));
     assert!(rendered.contains("\"200\":{\"description\":\"OK\"}"));
+    assert!(rendered.contains("\"schema\":{\"type\":\"object\",\"required\":[\"name\"]}"));
+    assert!(rendered.contains(
+        "\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}"
+    ));
+    assert!(rendered.contains("\"201\":{\"description\":\"Created\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}}"));
     let param: OpenApiParamMeta = OpenApiParamMeta::new("k", "query", true, Some("d"));
     assert_eq!(param.get_name(), "k");
     assert_eq!(param.get_location(), "query");
     assert!(param.get_required());
     assert_eq!(param.try_get_description(), Some("d"));
-    let resp: OpenApiResponseMeta = OpenApiResponseMeta::new(201, "Created", None);
+    let resp: OpenApiResponseMeta =
+        OpenApiResponseMeta::new(201, "Created", None).with_schema(Some("{\"type\":\"string\"}"));
     assert_eq!(resp.get_status(), 201);
     assert_eq!(resp.get_description(), "Created");
     assert_eq!(resp.try_get_content_type(), None);
+    assert_eq!(resp.try_get_schema(), Some("{\"type\":\"string\"}"));
     let runtime_params: [OpenApiParamMeta; 1] = [param];
     let runtime_resps: [OpenApiResponseMeta; 1] = [resp];
     let meta: OpenApiEndpointMeta = OpenApiEndpointMeta::new("/rt", &["get"], "RT")
@@ -130663,6 +136272,7 @@ fn openapi_collect_and_render_json_covers_all_fields() {
         .with_parameters(&[])
         .with_responses(&[])
         .with_request_body_content_type(Some("text/plain"))
+        .with_request_body_schema(Some("{\"type\":\"string\"}"))
         .with_deprecated(true);
     assert_eq!(meta.get_path(), "/rt");
     assert_eq!(meta.get_methods(), &["get"]);
@@ -130673,6 +136283,10 @@ fn openapi_collect_and_render_json_covers_all_fields() {
     assert_eq!(meta.get_parameters(), &[]);
     assert_eq!(meta.get_responses(), &[]);
     assert_eq!(meta.try_get_request_body_content_type(), Some("text/plain"));
+    assert_eq!(
+        meta.try_get_request_body_schema(),
+        Some("{\"type\":\"string\"}")
+    );
     assert!(meta.get_deprecated());
     assert_eq!(runtime_params.len(), 1);
     assert_eq!(runtime_resps.len(), 1);
@@ -133576,6 +139190,9 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
         srv_big.route::<SyncStatusHook>(&format!("/static-{i}"));
     }
     srv_big.route::<SyncStatusHook>("/dyn/{id}");
+    srv_big.route::<SyncStatusHook>("/dyn2/{other}");
+    srv_big.route::<SyncStatusHook>("/pair/{a}/{b}");
+    srv_big.route::<SyncStatusHook>("/pair2/{x}/{y}");
     srv_big.route::<SyncStatusHook>("/rx/{n:[0-9]+}");
     srv_big.route::<SyncStatusHook>("/mid/{n:[0-9]+}/end");
     srv_big.route::<SyncStatusHook>("/tail/{rest:.*}");
@@ -133591,6 +139208,15 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
     );
     assert!(pipe_big.resolve_route(&mut params, "/").is_none());
     assert!(pipe_big.resolve_route(&mut params, "/dyn/42").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/dyn/43").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/dyn2/99").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/pair/1/2").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/pair/3/4").is_some());
+    assert_eq!(params.get("a").map(String::as_str), Some("3"));
+    assert_eq!(params.get("b").map(String::as_str), Some("4"));
+    assert!(pipe_big.resolve_route(&mut params, "/pair2/5/6").is_some());
+    assert_eq!(params.get("x").map(String::as_str), Some("5"));
+    assert_eq!(params.get("y").map(String::as_str), Some("6"));
     assert!(pipe_big.resolve_route(&mut params, "/rx/99").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/mid/7/end").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/tail/a/b/c").is_some());
@@ -133649,6 +139275,30 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
         VecDeque::from(vec!["foo, Close".to_owned()]),
     );
     assert!(!CompiledPipeline::response_allows_keep_alive(&ctx_ka, true));
+    let mut ctx_many: Context = Context::default();
+    for i in 0..9usize {
+        ctx_many
+            .get_mut_response()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(vec!["v".to_owned()]));
+    }
+    assert!(CompiledPipeline::response_allows_keep_alive(
+        &ctx_many, true
+    ));
+    ctx_many.get_mut_response().get_mut_headers().insert(
+        CONNECTION.to_owned(),
+        VecDeque::from(vec![KEEP_ALIVE.to_owned(), "foo, bar".to_owned()]),
+    );
+    assert!(CompiledPipeline::response_allows_keep_alive(
+        &ctx_many, true
+    ));
+    ctx_many.get_mut_response().get_mut_headers().insert(
+        CONNECTION.to_owned(),
+        VecDeque::from(vec!["foo, close".to_owned()]),
+    );
+    assert!(!CompiledPipeline::response_allows_keep_alive(
+        &ctx_many, true
+    ));
 }
 #[tokio::test]
 async fn inline_request_future_states_and_drops_full_coverage() {
@@ -133772,6 +139422,13 @@ impl MockAsyncUdpSocket {
     pub(super) fn push_step(&self, step: MockUdpStep) {
         let mut guard: MutexGuard<'_, MockUdpState> = self.state.lock().unwrap();
         guard.steps.push_back(step);
+        if let Some(w) = guard.waker.take() {
+            w.wake();
+        }
+    }
+    pub(super) fn push_steps(&self, steps: Vec<MockUdpStep>) {
+        let mut guard: MutexGuard<'_, MockUdpState> = self.state.lock().unwrap();
+        guard.steps.extend(steps);
         if let Some(w) = guard.waker.take() {
             w.wake();
         }
@@ -134050,7 +139707,10 @@ async fn run_quic_shard_dispatcher_full_coverage() {
         st0.pool.push(Vec::with_capacity(QUIC_DATAGRAM_INIT_CAP));
     }
     let big_pkt: Vec<u8> = vec![0x40; QUIC_DATAGRAM_INIT_CAP * 5];
+    mock.push_step(MockUdpStep::Packets(vec![(Vec::new(), 0)]));
+    sleep(Duration::from_millis(15)).await;
     mock.push_step(MockUdpStep::Packets(vec![(vec![0x40, 0, 9, 9], 4)]));
+    sleep(Duration::from_millis(15)).await;
     mock.push_step(MockUdpStep::Packets(vec![(big_pkt.clone(), big_pkt.len())]));
     sleep(Duration::from_millis(15)).await;
     {
@@ -134102,6 +139762,16 @@ async fn run_quic_shard_dispatcher_full_coverage() {
     )]));
     sleep(Duration::from_millis(20)).await;
     mock.push_step(MockUdpStep::Packets(vec![(vec![0x40, 0, 7, 8], 4)]));
+    sleep(Duration::from_millis(15)).await;
+    mock.push_steps(vec![
+        MockUdpStep::Packets(vec![(vec![0x40, 0, 1, 2], 4)]),
+        MockUdpStep::Err(ErrorKind::Interrupted),
+    ]);
+    sleep(Duration::from_millis(15)).await;
+    let full_batch: Vec<(Vec<u8>, usize)> = (0..QUIC_RECV_BATCH_CAP)
+        .map(|_: usize| (vec![0x40, 0, 3, 4], 4))
+        .collect();
+    mock.push_step(MockUdpStep::Packets(full_batch));
     sleep(Duration::from_millis(15)).await;
     {
         let mut st0: MutexGuard<'_, ShardQueueState> = q0.lock().unwrap();
@@ -135182,8 +140852,8 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
             (":path", "/gated"),
             (":authority", "localhost"),
         ]);
-        let mut cl_recvs: Vec<RecvStream> = Vec::with_capacity(72);
-        for _ in 0..72 {
+        let mut cl_recvs: Vec<RecvStream> = Vec::with_capacity(75);
+        for _ in 0..75 {
             let (mut cs, cr): (SendStream, RecvStream) = c_conn.open_bi().await.unwrap();
             cs.write_all(&gated_hdr).await.unwrap();
             cs.finish().unwrap();
@@ -135192,12 +140862,12 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
         sleep(Duration::from_millis(20)).await;
         let srv_task: JoinHandle<()> = spawn(serve_h3_connection(env_gate, peers, s_conn));
         for _ in 0..200 {
-            if H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 72 {
+            if H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 75 {
                 break;
             }
             sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 72);
+        assert_eq!(H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 75);
         H3_GATE_NOTIFY.notify_waiters();
         for mut cr in cl_recvs {
             let body: Vec<u8> = cr.read_to_end(65_536).await.unwrap();
@@ -140714,8 +146384,8 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
         Ok(srv_conn_g),
         sh_rx_g,
     ));
-    let mut gated_futs: Vec<ResponseFuture> = Vec::with_capacity(72);
-    for _ in 0..72 {
+    let mut gated_futs: Vec<ResponseFuture> = Vec::with_capacity(75);
+    for _ in 0..75 {
         let mut ready_req: SendRequest<Bytes> = send_req_g.clone().ready().await.unwrap();
         let req: http::Request<()> = http::Request::builder()
             .uri("https://localhost/gated")
@@ -140727,12 +146397,12 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
     }
     drop(send_req_g);
     for _ in 0..200 {
-        if GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 72 {
+        if GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 75 {
             break;
         }
         sleep(Duration::from_millis(2)).await;
     }
-    assert_eq!(GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 72);
+    assert_eq!(GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 75);
     sleep(Duration::from_millis(10)).await;
     GATE_NOTIFY.notify_waiters();
     for rf in gated_futs {
@@ -140757,10 +146427,10 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
         Ok(srv_conn_eof),
         sh_rx_eof,
     ));
-    let mut eof_futs: Vec<ResponseFuture> = Vec::with_capacity(6);
-    for i in 0..6 {
+    let mut eof_futs: Vec<ResponseFuture> = Vec::with_capacity(10);
+    for i in 0..10 {
         let mut ready_req: SendRequest<Bytes> = send_req_eof.clone().ready().await.unwrap();
-        let uri: &str = if i < 4 {
+        let uri: &str = if i < 8 {
             "https://localhost/slow"
         } else {
             "https://localhost/gated"
@@ -147109,16 +152779,27 @@ async fn tcp_accept_loop(
 ) {
     let local: Option<SocketAddr> = tcp_listener.local_addr().ok();
     let is_h2: bool = env.shared.protocol == ServerProtocol::Http2;
+    let conn_shutdown_template: Receiver<()> = shutdown_receiver.clone();
+    let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     loop {
-        let accepted: Option<io::Result<(TcpStream, SocketAddr)>> = tokio::select! {
-            biased;
-            _ = shutdown_receiver.changed() => None,
-            accepted = tcp_listener.accept() => Some(accepted),
-        };
+        let accepted: Option<io::Result<(TcpStream, SocketAddr)>> = poll_fn(
+            |cx: &mut task::Context<'_>| -> Poll<Option<io::Result<(TcpStream, SocketAddr)>>> {
+                match tcp_listener.poll_accept(cx) {
+                    Poll::Ready(result) => Poll::Ready(Some(result)),
+                    Poll::Pending => {
+                        if shutdown_fut.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(None);
+                        }
+                        Poll::Pending
+                    }
+                }
+            },
+        )
+        .await;
         let Some(result) = accepted else {
             break;
         };
-        handle_tcp_accept_result(&env, local, is_h2, &shutdown_receiver, result).await;
+        handle_tcp_accept_result(&env, local, is_h2, &conn_shutdown_template, result).await;
     }
     drop(tcp_listener);
 }
@@ -147603,7 +153284,12 @@ impl OpenApiResponseMeta {
             status,
             description,
             content_type,
+            schema: None,
         }
+    }
+    #[inline(always)]
+    pub const fn with_schema(self, schema: Option<&'static str>) -> Self {
+        Self { schema, ..self }
     }
 }
 impl OpenApiEndpointMeta {
@@ -147623,6 +153309,7 @@ impl OpenApiEndpointMeta {
             parameters: &[],
             responses: &[],
             request_body_content_type: None,
+            request_body_schema: None,
             deprecated: false,
         }
     }
@@ -147663,6 +153350,13 @@ impl OpenApiEndpointMeta {
         }
     }
     #[inline(always)]
+    pub const fn with_request_body_schema(self, request_body_schema: Option<&'static str>) -> Self {
+        Self {
+            request_body_schema,
+            ..self
+        }
+    }
+    #[inline(always)]
     pub const fn with_deprecated(self, deprecated: bool) -> Self {
         Self { deprecated, ..self }
     }
@@ -147695,6 +153389,9 @@ pub(crate) const JSON_RESPONSES_PREFIX: &str = ",\"responses\":{";
 pub(crate) const JSON_RESP_DESC_PREFIX: &str = ":{\"description\":";
 pub(crate) const JSON_RESP_CONTENT_PREFIX: &str = ",\"content\":{";
 pub(crate) const JSON_RESP_CONTENT_SUFFIX: &str = ":{\"schema\":{\"type\":\"object\"}}}";
+pub(crate) const JSON_SCHEMA_PREFIX: &str = ":{\"schema\":";
+pub(crate) const JSON_REQ_BODY_SCHEMA_CLOSE: &str = "}}}";
+pub(crate) const JSON_RESP_SCHEMA_CLOSE: &str = "}}";
 ```
 # Path: hyperlane/core/src/openapi/mod.rs
 ```rust
@@ -147728,6 +153425,8 @@ pub struct OpenApiResponseMeta {
     pub(crate) description: &'static str,
     #[get(type(copy))]
     pub(crate) content_type: Option<&'static str>,
+    #[get(type(copy))]
+    pub(crate) schema: Option<&'static str>,
 }
 #[derive(Clone, Copy, Debug, Eq, Getter, PartialEq)]
 pub struct OpenApiEndpointMeta {
@@ -147749,6 +153448,8 @@ pub struct OpenApiEndpointMeta {
     pub(crate) responses: &'static [OpenApiResponseMeta],
     #[get(type(copy))]
     pub(crate) request_body_content_type: Option<&'static str>,
+    #[get(type(copy))]
+    pub(crate) request_body_schema: Option<&'static str>,
     #[get(type(copy))]
     pub(crate) deprecated: bool,
 }
@@ -147972,7 +153673,13 @@ pub fn render_openapi_json(title: &str, version: &str) -> String {
             if let Some(body_ct) = meta.try_get_request_body_content_type() {
                 out.push_str(JSON_REQ_BODY_PREFIX);
                 push_json_str(&mut out, body_ct);
-                out.push_str(JSON_REQ_BODY_SUFFIX);
+                if let Some(schema_json) = meta.try_get_request_body_schema() {
+                    out.push_str(JSON_SCHEMA_PREFIX);
+                    out.push_str(schema_json);
+                    out.push_str(JSON_REQ_BODY_SCHEMA_CLOSE);
+                } else {
+                    out.push_str(JSON_REQ_BODY_SUFFIX);
+                }
             }
             out.push_str(JSON_RESPONSES_PREFIX);
             if meta.get_responses().is_empty() {
@@ -147993,7 +153700,13 @@ pub fn render_openapi_json(title: &str, version: &str) -> String {
                     if let Some(ct) = resp.try_get_content_type() {
                         out.push_str(JSON_RESP_CONTENT_PREFIX);
                         push_json_str(&mut out, ct);
-                        out.push_str(JSON_RESP_CONTENT_SUFFIX);
+                        if let Some(schema_json) = resp.try_get_schema() {
+                            out.push_str(JSON_SCHEMA_PREFIX);
+                            out.push_str(schema_json);
+                            out.push_str(JSON_RESP_SCHEMA_CLOSE);
+                        } else {
+                            out.push_str(JSON_RESP_CONTENT_SUFFIX);
+                        }
                     }
                     out.push('}');
                 }
@@ -151674,23 +157387,39 @@ impl RouteTrie {
             &mut overflow,
         )?;
         if overflow.is_none() && params.len() == captured_len && captured_len > 0 {
-            let mut all_present: bool = true;
-            for slot in &captured[..captured_len] {
-                let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
-                if !params.contains_key(param_name) {
-                    all_present = false;
-                    break;
+            if captured_len == 1 {
+                let (param_name, part): (&str, &str) = unsafe { captured[0].assume_init() };
+                let mut matched_single: bool = false;
+                for (existing_key, existing_val) in params.iter_mut() {
+                    if existing_key.as_str() == param_name {
+                        existing_val.clear();
+                        existing_val.push_str(part);
+                        matched_single = true;
+                    }
                 }
-            }
-            if all_present {
+                if matched_single {
+                    return Some(hook);
+                }
+            } else {
+                let mut all_present: bool = true;
                 for slot in &captured[..captured_len] {
-                    let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
-                    let _: Option<()> = params.get_mut(param_name).map(|existing: &mut String| {
-                        existing.clear();
-                        existing.push_str(part);
-                    });
+                    let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
+                    if !params.contains_key(param_name) {
+                        all_present = false;
+                        break;
+                    }
                 }
-                return Some(hook);
+                if all_present {
+                    for slot in &captured[..captured_len] {
+                        let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                        let _: Option<()> =
+                            params.get_mut(param_name).map(|existing: &mut String| {
+                                existing.clear();
+                                existing.push_str(part);
+                            });
+                    }
+                    return Some(hook);
+                }
             }
         }
         if !params.is_empty() {
@@ -152175,7 +157904,9 @@ impl CompiledPipeline {
         if headers.is_empty() {
             return true;
         }
-        if let Some(values) = headers.get(CONNECTION) {
+        if headers.len() > 8
+            && let Some(values) = headers.get(CONNECTION)
+        {
             for header_value in values {
                 if header_value == KEEP_ALIVE {
                     continue;
@@ -152191,6 +157922,9 @@ impl CompiledPipeline {
         for (name, values) in headers {
             if name.len() == CONNECTION.len() && name.eq_ignore_ascii_case(CONNECTION) {
                 for header_value in values {
+                    if header_value == KEEP_ALIVE {
+                        continue;
+                    }
                     for token in header_value.split(COMMA_U8 as char) {
                         if token.trim().eq_ignore_ascii_case(CLOSE) {
                             return false;
@@ -152210,7 +157944,9 @@ impl CompiledPipeline {
     ) -> InlineRequestFuture<'a> {
         let check_keep_alive: bool = target.is_none();
         let keep_alive: bool = if check_keep_alive {
-            ctx.get_request().is_enable_keep_alive()
+            stream
+                .get_parsed_keep_alive()
+                .unwrap_or_else(|| ctx.get_request().is_enable_keep_alive())
         } else {
             false
         };
@@ -153338,6 +159074,7 @@ pub(crate) static SHARD_SECURE_RANDOM: OnceLock<&'static dyn SecureRandom> = Onc
 pub(crate) const QUIC_SHARD_CID_LEN: usize = 8;
 pub(crate) const QUIC_SHARD_QUEUE_CAP: usize = 4096;
 pub(crate) const QUIC_SHARD_POOL_CAP: usize = 1024;
+pub(crate) const QUIC_RECV_BATCH_CAP: usize = 16;
 pub(crate) const QUIC_DATAGRAM_INIT_CAP: usize = 2048;
 pub(crate) const QUIC_SHARD_SOCKET_BUF_SIZE: usize = 2 * 1024 * 1024;
 pub(crate) const QUIC_DISPATCHER_THREAD_NAME: &str = "hyperlane-quic-rx";
@@ -153431,22 +159168,39 @@ where
     F: Future,
 {
     poll_fn(|cx: &mut task::Context<'_>| {
-        let mut slices: [MaybeUninit<IoSliceMut<'_>>; BATCH_SIZE] =
-            [const { MaybeUninit::uninit() }; BATCH_SIZE];
-        let count: usize = buffers.len().min(BATCH_SIZE).min(metas.len());
+        let mut slices: [MaybeUninit<IoSliceMut<'_>>; QUIC_RECV_BATCH_CAP] =
+            [const { MaybeUninit::uninit() }; QUIC_RECV_BATCH_CAP];
+        let count: usize = buffers.len().min(QUIC_RECV_BATCH_CAP).min(metas.len());
         for (idx, buf) in buffers[..count].iter_mut().enumerate() {
             slices[idx].write(IoSliceMut::new(buf.as_mut_slice()));
         }
         let slice_refs: &mut [IoSliceMut<'_>] = unsafe {
             slice::from_raw_parts_mut(slices.as_mut_ptr().cast::<IoSliceMut<'_>>(), count)
         };
-        match real_socket.poll_recv(cx, slice_refs, &mut metas[..count]) {
-            Poll::Ready(result) => Poll::Ready(Some(result)),
-            Poll::Pending => {
-                if shutdown_fut.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
+        let mut total: usize = 0;
+        loop {
+            match real_socket.poll_recv(cx, &mut slice_refs[total..], &mut metas[total..count]) {
+                Poll::Ready(Ok(n)) => {
+                    total += n;
+                    if n == 0 || total >= count {
+                        return Poll::Ready(Some(Ok(total)));
+                    }
                 }
-                Poll::Pending
+                Poll::Ready(Err(error)) => {
+                    if total > 0 {
+                        return Poll::Ready(Some(Ok(total)));
+                    }
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Pending => {
+                    if total > 0 {
+                        return Poll::Ready(Some(Ok(total)));
+                    }
+                    if shutdown_fut.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     })
@@ -153459,14 +159213,16 @@ pub(super) async fn run_quic_shard_dispatcher(
 ) {
     let seg_count: usize = real_socket.max_receive_segments().max(1);
     let buf_size: usize = (seg_count * 1500).max(64 * 1024);
-    let mut buffers: Vec<Vec<u8>> = (0..BATCH_SIZE).map(|_: usize| vec![0; buf_size]).collect();
-    let mut metas: Vec<RecvMeta> = vec![RecvMeta::default(); BATCH_SIZE];
+    let mut buffers: Vec<Vec<u8>> = (0..QUIC_RECV_BATCH_CAP)
+        .map(|_: usize| vec![0; buf_size])
+        .collect();
+    let mut metas: Vec<RecvMeta> = vec![RecvMeta::default(); QUIC_RECV_BATCH_CAP];
     let shard_count: usize = queues.len().min(64);
     let mut wakers_to_wake: [Option<Waker>; 64] = [const { None }; 64];
     let mut local_pool: Vec<Vec<u8>> = Vec::with_capacity(QUIC_SHARD_POOL_CAP);
     let max_local_pool: usize = QUIC_SHARD_POOL_CAP.saturating_mul(2);
     let mut staged: Vec<Vec<ShardDatagram>> = (0..shard_count)
-        .map(|_: usize| Vec::with_capacity(BATCH_SIZE))
+        .map(|_: usize| Vec::with_capacity(QUIC_RECV_BATCH_CAP))
         .collect();
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_rx.changed());
     loop {
@@ -154511,7 +160267,13 @@ pub(crate) async fn serve_h3_connection(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
+    let slot4: Pin<&mut Option<_>> = pin!(None);
+    let slot5: Pin<&mut Option<_>> = pin!(None);
+    let slot6: Pin<&mut Option<_>> = pin!(None);
+    let slot7: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 8] =
+        [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7];
+    let mut active_mask: u8 = 0;
     let mut extra_reqs: Option<FuturesUnordered<_>> = None;
     let mut uni_driver: FuturesUnordered<_> = FuturesUnordered::new();
     uni_driver.push(drive_h3_uni_streams(&connection, &control_state));
@@ -154521,13 +160283,13 @@ pub(crate) async fn serve_h3_connection(
             return Poll::Ready(());
         }
         loop {
-            let mut any_inline_active: bool = false;
-            for slot in inline_slots.iter_mut() {
-                if let Some(fut) = slot.as_mut().as_pin_mut() {
-                    if Future::poll(fut, cx).is_ready() {
+            if active_mask != 0 {
+                for (idx, slot) in inline_slots.iter_mut().enumerate() {
+                    if let Some(fut) = slot.as_mut().as_pin_mut()
+                        && Future::poll(fut, cx).is_ready()
+                    {
                         slot.set(None);
-                    } else {
-                        any_inline_active = true;
+                        active_mask &= !(1u8 << idx);
                     }
                 }
             }
@@ -154547,10 +160309,9 @@ pub(crate) async fn serve_h3_connection(
                 match Future::poll(accept_bi.as_mut(), cx) {
                     Poll::Ready(Ok((send, recv))) => {
                         accept_bi.set(connection.accept_bi());
-                        let free_slot: Option<&mut Pin<&mut Option<_>>> = inline_slots
-                            .iter_mut()
-                            .find(|slot: &&mut Pin<&mut Option<_>>| slot.is_none());
-                        if let Some(slot) = free_slot {
+                        if active_mask != u8::MAX {
+                            let idx: usize = (!active_mask).trailing_zeros() as usize;
+                            let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(
                                 AssertUnwindSafe(h3_request_task(
                                     shared,
@@ -154568,7 +160329,7 @@ pub(crate) async fn serve_h3_connection(
                             if ready {
                                 slot.set(None);
                             } else {
-                                any_inline_active = true;
+                                active_mask |= 1u8 << idx;
                             }
                         } else {
                             extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
@@ -154592,7 +160353,7 @@ pub(crate) async fn serve_h3_connection(
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let need_loop: bool = completed_reqs > 0 || (accepted_bi > 0 && any_inline_active);
+            let need_loop: bool = completed_reqs > 0 || (accepted_bi > 0 && active_mask != 0);
             if !need_loop {
                 return Poll::Pending;
             }
@@ -155175,76 +160936,29 @@ pub(crate) async fn h3_request_task(
     let mut ctx: Context = take_pooled_context();
     let mut target: String = take_target_buffer();
     let read_timeout_ms: u64 = request_config.get_read_timeout_ms();
-    let head_result: Result<Option<H3DecodedRequestMeta>, RequestError> = if read_timeout_ms
-        == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS
-    {
-        read_h3_request_headers_fast(
-            connection,
-            &mut recv_stream,
-            &mut read_buf,
-            &mut read_pos,
-            &request_config,
-            ctx.get_mut_request(),
-            &mut target,
-        )
-        .await
-    } else {
-        let mut reading: Pin<&mut _> = pin!(read_h3_request_headers_fast(
-            connection,
-            &mut recv_stream,
-            &mut read_buf,
-            &mut read_pos,
-            &request_config,
-            ctx.get_mut_request(),
-            &mut target,
-        ));
-        match poll_with_timeout_protocol(reading.as_mut(), Duration::from_millis(read_timeout_ms))
-            .await
-        {
-            Some(done) => done,
-            None => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
-        }
-    };
-    let meta: H3DecodedRequestMeta = match head_result {
-        Ok(Some(meta)) => meta,
-        Ok(None) => {
-            if let Some(buf) = read_buf {
-                return_h3_buffer(buf);
-            }
-            return_target_buffer(target);
-            return_pooled_context(ctx);
-            return;
-        }
-        Err(error) => {
-            let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
-            if let Some(buf) = read_buf {
-                return_h3_buffer(buf);
-            }
-            return_target_buffer(target);
-            h3_fail_request(
-                server,
-                request_config,
-                peers,
-                send_stream,
-                &mut ctx,
-                HttpVersion::Http3,
-                error,
-            )
-            .await;
-            return_pooled_context(ctx);
-            return;
-        }
-    };
     let max_body_size: usize = request_config.get_max_body_size();
-    let body: &mut Vec<u8> = ctx.get_mut_request().get_mut_body();
-    body.clear();
-    if let Some(expected) = meta.declared_content_length
-        && expected > 0
-    {
-        body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
-    }
-    let body_result: Result<(), RequestError> = {
+    let read_result: Result<Option<H3DecodedRequestMeta>, RequestError> = {
         let mut reading: Pin<&mut _> = pin!(async {
+            let Some(meta) = read_h3_request_headers_fast(
+                connection,
+                &mut recv_stream,
+                &mut read_buf,
+                &mut read_pos,
+                &request_config,
+                ctx.get_mut_request(),
+                &mut target,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let body: &mut Vec<u8> = ctx.get_mut_request().get_mut_body();
+            body.clear();
+            if let Some(expected) = meta.declared_content_length
+                && expected > 0
+            {
+                body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
+            }
             if meta.expect_continue {
                 send_stream
                     .write_all(H3_CONTINUE_FRAME)
@@ -155256,7 +160970,7 @@ pub(crate) async fn h3_request_task(
                 && matches!(meta.declared_content_length, None | Some(0))
             {
                 match recv_stream.read_chunk(H3_READ_CHUNK_SIZE, true).await {
-                    Ok(None) => return Ok(()),
+                    Ok(None) => return Ok(Some(meta)),
                     Ok(Some(chunk)) => {
                         let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
                         buf.extend_from_slice(&chunk.bytes);
@@ -155275,7 +160989,8 @@ pub(crate) async fn h3_request_task(
                 meta.declared_content_length,
                 body,
             )
-            .await
+            .await?;
+            Ok(Some(meta))
         });
         if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
             reading.await
@@ -155294,30 +161009,50 @@ pub(crate) async fn h3_request_task(
     if let Some(buf) = read_buf {
         return_h3_buffer(buf);
     }
-    let body_check: Result<(), RequestError> =
-        body_result.and_then(|()| match meta.declared_content_length {
-            None => Ok(()),
-            Some(declared) => match ctx.get_request().get_body().len().cmp(&declared) {
-                Ordering::Equal => Ok(()),
-                _ => Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned())),
-            },
-        });
-    if let Err(error) = body_check {
-        let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
-        return_target_buffer(target);
-        h3_fail_request(
-            server,
-            request_config,
-            peers,
-            send_stream,
-            &mut ctx,
-            HttpVersion::Http3,
-            error,
-        )
-        .await;
-        return_pooled_context(ctx);
-        return;
-    }
+    let meta: H3DecodedRequestMeta = match read_result {
+        Ok(Some(meta)) => {
+            if let Some(declared) = meta.declared_content_length
+                && ctx.get_request().get_body().len() != declared
+            {
+                let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
+                return_target_buffer(target);
+                h3_fail_request(
+                    server,
+                    request_config,
+                    peers,
+                    send_stream,
+                    &mut ctx,
+                    HttpVersion::Http3,
+                    RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()),
+                )
+                .await;
+                return_pooled_context(ctx);
+                return;
+            }
+            meta
+        }
+        Ok(None) => {
+            return_target_buffer(target);
+            return_pooled_context(ctx);
+            return;
+        }
+        Err(error) => {
+            let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
+            return_target_buffer(target);
+            h3_fail_request(
+                server,
+                request_config,
+                peers,
+                send_stream,
+                &mut ctx,
+                HttpVersion::Http3,
+                error,
+            )
+            .await;
+            return_pooled_context(ctx);
+            return;
+        }
+    };
     let mut stream_guard: H3StreamGuard =
         H3StreamGuard::take(send_stream, peers, request_config, meta.is_head);
     let stream: &mut Stream = stream_guard.stream_mut();
@@ -158182,7 +163917,13 @@ pub(crate) async fn serve_h2_connection<T>(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
+    let slot4: Pin<&mut Option<_>> = pin!(None);
+    let slot5: Pin<&mut Option<_>> = pin!(None);
+    let slot6: Pin<&mut Option<_>> = pin!(None);
+    let slot7: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 8] =
+        [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7];
+    let mut active_mask: u8 = 0;
     let mut requests: Option<FuturesUnordered<_>> = None;
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     let mut shutdown_sent: bool = false;
@@ -158197,13 +163938,13 @@ pub(crate) async fn serve_h2_connection<T>(
                     connection.graceful_shutdown();
                 }
             }
-            let mut any_inline_active: bool = false;
-            for slot in inline_slots.iter_mut() {
-                if let Some(fut) = slot.as_mut().as_pin_mut() {
-                    if Future::poll(fut, cx).is_ready() {
+            if active_mask != 0 {
+                for (idx, slot) in inline_slots.iter_mut().enumerate() {
+                    if let Some(fut) = slot.as_mut().as_pin_mut()
+                        && Future::poll(fut, cx).is_ready()
+                    {
                         slot.set(None);
-                    } else {
-                        any_inline_active = true;
+                        active_mask &= !(1u8 << idx);
                     }
                 }
             }
@@ -158212,10 +163953,9 @@ pub(crate) async fn serve_h2_connection<T>(
             while accepting && accepted_batch < 64 {
                 match connection.poll_accept(cx) {
                     Poll::Ready(Some(Ok((request, send_response)))) => {
-                        let free_slot: Option<&mut Pin<&mut Option<_>>> = inline_slots
-                            .iter_mut()
-                            .find(|slot: &&mut Pin<&mut Option<_>>| slot.is_none());
-                        if let Some(slot) = free_slot {
+                        if active_mask != u8::MAX {
+                            let idx: usize = (!active_mask).trailing_zeros() as usize;
+                            let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(
                                 AssertUnwindSafe(h2_request_task(
                                     shared,
@@ -158232,7 +163972,7 @@ pub(crate) async fn serve_h2_connection<T>(
                             if ready {
                                 slot.set(None);
                             } else {
-                                any_inline_active = true;
+                                active_mask |= 1u8 << idx;
                             }
                         } else {
                             requests.get_or_insert_with(FuturesUnordered::new).push(
@@ -158270,7 +164010,7 @@ pub(crate) async fn serve_h2_connection<T>(
             let queue_empty: bool = requests
                 .as_ref()
                 .is_none_or(|queue: &FuturesUnordered<_>| queue.is_empty());
-            if !accepting && !any_inline_active && queue_empty {
+            if !accepting && active_mask == 0 && queue_empty {
                 return Poll::Ready(());
             }
             if accepted_batch == 64 || completed_batch == 64 {
@@ -158278,7 +164018,7 @@ pub(crate) async fn serve_h2_connection<T>(
                 return Poll::Pending;
             }
             let need_loop: bool = completed_batch > 0
-                || (accepted_batch > 0 && any_inline_active)
+                || (accepted_batch > 0 && active_mask != 0)
                 || just_closed_accept;
             if !need_loop {
                 return Poll::Pending;
@@ -158788,38 +164528,17 @@ fn tls_error_string(error: &pem::Error) -> String {
 }
 ```
 # Path: hyperlane-quick-start/AGENTS.md
-# AGENTS.md — hyperlane-quick-start Workspace Engineering & Documentation Governance
-Mandatory architectural, engineering, formatting, container delivery, release, and documentation governance rules for all contributors and AI coding agents operating in the `hyperlane-quick-start` repository (`hyperlane-dev/hyperlane-quick-start`).
-## 2. Engineering, Rust & Unified Formatting Standards
-1. **Rust Standards (Highest Priority)**: Follow `~/.agents/skills/rust-standards/SKILL.md` without exception:
-- Pure 9-keyword module filenames (`mod.rs`, `const.rs`, `enum.rs`, `struct.rs`, `trait.rs`, `impl.rs`, `fn.rs`, `type.rs`, `static.rs`).
-- Three-section `mod.rs` with zero comments; centralized imports in crate roots (`lib.rs`, `main.rs`, `tests/mod.rs`) and `use super::*;` in submodules.
-- Explicit type annotations on every `let` binding and closure parameter; generic bounds in `where` clauses; zero `#[allow(...)]`; zero `use ... as ...`; zero `.unwrap()`/`.expect()`/`panic!()` in production code; zero comments in `tests/` or `*.toml`.
-- Strict `[workspace.dependencies]` and `[dependencies]` ordering (workspace crates first, blank line, third-party sorted by name length then lexicographically; verified with `verify_dep_order.py`).
-2. **Unified Formatting (`crate fmt`)**:
-- Format Markdown, YAML, JSON, TOML, and Rust files with `crate fmt` (aligned with VS Code Prettier `tabWidth: 2`, `singleQuote: true`, `printWidth: 80`, `proseWrap: "preserve"`, `endOfLine: "lf"`) and confirm zero diff with `crate fmt --check` and `cargo fmt --all -- --check`.
-3. **Commit & PR Hygiene**:
-- All code, comments, commit messages, PR titles/bodies, docs, and skills must be pure English and pass `~/.agents/skills/git-standards/scripts/verify_english_only.py`.
-- Never bypass `~/.git-hooks/pre-commit` (`--no-verify` is forbidden).
-## 4. Verification Gates & Tier 3 Ecosystem Release Workflow
-### Local Verification Gates (Mandatory Before Commit / Push)
-```sh
-crate fmt
-crate fmt --check
-cargo fmt --all -- --check
-cargo clippy --workspace --all-features --all-targets -- -D warnings
-cargo test --workspace --all-features
-cargo check --release --workspace --all-features
-python3 ~/.agents/skills/rust-standards/scripts/staged_file_gate.py .
-python3 ~/.agents/skills/rust-standards/scripts/verify_dep_order.py .
-```
-When modifying `compose.yaml`, `resources/docker/**`, or `resources/env/**`, also validate `docker compose config -q`.
-### Tier 3 Release & Dependency Upgrade Workflow
-`hyperlane-quick-start` is **Tier 3** in the ecosystem dependency graph (downstream of `ctares` Tier 1 and `hyperlane` Tier 2):
-1. Confirm upstream `ctares` and `hyperlane` versions are live on `crates.io`.
-2. Update `hyperlane`, `color-output`, `lombok-macros`, and `instrument-level` in root `Cargo.toml` `[workspace.dependencies]` while preserving `verify_dep_order.py` ordering.
-3. Bump `[package].version` and internal workspace version pins across root `Cargo.toml` and all 5 member `Cargo.toml` manifests (`.github/workflows/rust.yml` also runs `sync_workspace_version`).
-4. Run all local gates, validate commit text via `verify_english_only.py`, push to `master`, and verify `.github/workflows/rust.yml` (`setup`, `sync_workspace_version`, `check`, `tests`, `clippy`, `build`, `publish` in strict order `hyperlane_resources` -> `hyperlane_config` -> `hyperlane_plugin` -> `hyperlane_application` -> `hyperlane_bootstrap` -> `hyperlane-quick-start`, and `release`) plus `docker-push.yml` finish green.
+# AGENTS.md — hyperlane-quick-start Architecture & Standards
+Mandatory architectural, formatting, coverage, verification, and documentation rules for `hyperlane-quick-start`.
+## 2. Core Engineering Standards
+### 2.1 Layering, Wire Contracts & Release Hygiene
+- **Acyclic Layering**: Keep dependencies strictly one-way (`resources/` -> `config/` -> `plugin/` -> `application/` -> `bootstrap/` -> `src/`); keep `config/` static-only and `plugin/` route-agnostic.
+- **Hyperlane Lifecycle Contracts**: Register routes, middleware, and exception hooks via Hyperlane attributes, wire graceful shutdown before awaiting server exit, and preserve low-memory static musl release builds (`lto = "off"`).
+- **Clean Repository Hygiene**: Never commit secrets, credentials, or runtime outputs (`data/`, `dist/`, `target/`, `*.log`, `*.pid`).
+### 2.2 Quality, Coverage & Hygiene Standards
+- **Rust & Testing Standards**: Follow `~/.agents/skills/rust-standards` and `~/.agents/skills/unit-testing-standards` without exception; keep unit tests under each crate's `tests/` directory and reclaim all test listeners and temporary resources.
+- **Coverage Gate & Lowercase CI**: Enforce full and incremental line and branch coverage (`78%`/`58%` full, `90%`/`70%` incremental via `crate-cli` installed uncached with `cargo install --force crate-cli`) in CI and `.githooks/pre-commit`, keep `crate fmt` / `hyperlane fmt` / `cargo fmt` double-run idempotent, and keep all GitHub Actions workflow, job, and step names lowercase.
+- **Pure English & Hook Parity**: Keep code, docs, commits, and PR text pure English per `~/.agents/skills/git-standards`, and never bypass `.githooks/`.
 # Path: hyperlane-quick-start/README.md
 <div align="center">
 # hyperlane-quick-start
@@ -158894,8 +164613,6 @@ cargo test --workspace --all-features
 cargo check --release --workspace --all-features
 docker compose config -q
 ```
-- Layered boundaries, engineering rules, Docker/musl invariants, and release governance live in [`AGENTS.md`](./AGENTS.md).
-- Project-specific agent workflows live in [`.agents/skills/hyperlane-quick-start/SKILL.md`](./.agents/skills/hyperlane-quick-start/SKILL.md).
 - Framework API reference: [`docs.rs/hyperlane`](https://docs.rs/hyperlane/latest/hyperlane/).
 ## Contact
 # Path: hyperlane-quick-start/resources/README.md
@@ -158912,6 +164629,9 @@ pub mod docker;
 pub mod env;
 pub mod sql;
 pub mod templates;
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod tests;
 ```
 # Path: hyperlane-quick-start/resources/env/mod.rs
 ```rust
@@ -158978,6 +164698,65 @@ pub const SERVER_ENV_FILE_PATH: &str = "./resources/env/release/server.env";
 ```rust
 mod r#const;
 pub use r#const::*;
+```
+# Path: hyperlane-quick-start/resources/tests/mod.rs
+```rust
+mod paths;
+use super::{docker::path::*, env::path::*};
+use std::{fs::read_to_string, path::PathBuf};
+```
+# Path: hyperlane-quick-start/resources/tests/paths/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/resources/tests/paths/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_resource_paths_match_build_profile() {
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            SERVER_DOCKER_COMPOSE_FILE_PATH,
+            "./resources/docker/dev/server_docker_compose.yml"
+        );
+        assert_eq!(
+            SERVER_DOCKERFILE_PATH,
+            "./resources/docker/dev/server.dockerfile"
+        );
+        assert_eq!(SERVER_ENV_FILE_PATH, "./resources/env/dev/server.env");
+    } else {
+        assert_eq!(
+            SERVER_DOCKER_COMPOSE_FILE_PATH,
+            "./resources/docker/release/server_docker_compose.yml"
+        );
+        assert_eq!(
+            SERVER_DOCKERFILE_PATH,
+            "./resources/docker/release/server.dockerfile"
+        );
+        assert_eq!(SERVER_ENV_FILE_PATH, "./resources/env/release/server.env");
+    }
+}
+#[test]
+fn test_resource_files_exist_and_are_non_empty() {
+    let manifest_dir: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root: PathBuf = manifest_dir
+        .parent()
+        .expect("resources crate has workspace root")
+        .to_path_buf();
+    let paths: [&str; 3] = [
+        SERVER_DOCKER_COMPOSE_FILE_PATH,
+        SERVER_DOCKERFILE_PATH,
+        SERVER_ENV_FILE_PATH,
+    ];
+    for rel_path in paths {
+        let trimmed: &str = rel_path.trim_start_matches("./");
+        let full_path: PathBuf = workspace_root.join(trimmed);
+        assert!(full_path.is_file(), "expected file at {:?}", full_path);
+        let content: String = read_to_string(&full_path).expect("readable resource file");
+        assert!(!content.trim().is_empty());
+    }
+}
 ```
 # Path: hyperlane-quick-start/resources/docker/mod.rs
 ```rust
@@ -159093,6 +164872,9 @@ pub mod repository;
 pub mod service;
 pub mod utils;
 pub mod view;
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod tests;
 use {
     chrono::Utc,
     hyperlane::*,
@@ -159569,6 +165351,640 @@ use super::*;
 #[derive(Clone, Copy, Data, Debug, Default)]
 pub struct FaviconRoute;
 ```
+# Path: hyperlane-quick-start/application/tests/mod.rs
+```rust
+mod exception;
+mod middleware;
+mod model;
+mod utils;
+mod view;
+use super::{
+    exception::*,
+    middleware::{request::*, response::*},
+    model::response::common::*,
+    utils::{json::*, send::*},
+    *,
+};
+use std::{collections::VecDeque, io, net::SocketAddr, time::Duration};
+use hyperlane::tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use hyperlane_config::application::logo_img::LOGO_IMG_URL;
+use serde::{Serializer, ser};
+```
+# Path: hyperlane-quick-start/application/tests/exception/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/application/tests/exception/fn.rs
+```rust
+use super::*;
+#[tokio::test]
+async fn test_task_panic_hook_sends_500_json_response() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (mut server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    let panic_data: PanicData = PanicData::new(
+        Some(String::from("simulated panic")),
+        Some(String::from("handler.rs:42")),
+        None,
+    );
+    ctx.set_task_panic(panic_data);
+    let hook: TaskPanicHook = TaskPanicHook::new(&mut stream, &mut ctx).await;
+    assert!(hook.get_response_body().contains("simulated panic"));
+    let status: Status = hook.handle(&mut stream, &mut ctx).await;
+    assert_eq!(status, Status::Continue);
+    assert_eq!(ctx.get_response().get_status_code(), 500);
+    assert_eq!(
+        ctx.get_response().try_get_header_back(SERVER).as_deref(),
+        Some(HYPERLANE)
+    );
+    assert!(
+        ctx.get_response()
+            .try_get_header_back(CONTENT_TYPE)
+            .unwrap_or_default()
+            .contains(APPLICATION_JSON)
+    );
+    drop(stream);
+    let mut wire: Vec<u8> = Vec::new();
+    let _read: usize = server_tcp.read_to_end(&mut wire).await.expect("read");
+    let wire_text: String = String::from_utf8_lossy(&wire).to_string();
+    assert!(wire_text.contains("500"));
+    assert!(wire_text.contains("simulated panic"));
+}
+#[hyperlane(server: Server)]
+fn build_exception_test_server() -> Server {
+    server
+}
+#[tokio::test]
+async fn test_request_error_hook_rejects_bad_request() {
+    let probe: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port: u16 = probe.local_addr().expect("addr").port();
+    drop(probe);
+    let mut server_config: ServerConfig = ServerConfig::default();
+    server_config.set_address(Server::format_bind_address("127.0.0.1", port));
+    let mut server: Server = build_exception_test_server();
+    server.server_config(server_config);
+    let control: ServerControlHook = server.run().await.expect("server run");
+    let mut client: TcpStream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: invalid\r\n\r\n")
+        .await
+        .expect("write malformed");
+    let mut raw: Vec<u8> = Vec::new();
+    let _read: Result<usize, io::Error> =
+        timeout(Duration::from_secs(2), client.read_to_end(&mut raw))
+            .await
+            .expect("read timeout");
+    control.shutdown().await;
+    control.wait().await;
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (_server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    let mut hook: RequestErrorHook = RequestErrorHook::default();
+    hook.set_response_status_code(HttpStatus::BadRequest.code())
+        .set_content_type(ContentType::format_content_type_with_charset(
+            APPLICATION_JSON,
+            UTF8,
+        ))
+        .set_response_body(String::from("bad request"));
+    assert_eq!(hook.get_response_status_code(), 400);
+    let status: Status = hook.handle(&mut stream, &mut ctx).await;
+    assert_eq!(status, Status::Reject);
+}
+#[tokio::test]
+async fn test_request_error_hook_handles_timeout_and_other_errors() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (mut server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut timeout_ctx: Context = Context::default();
+    let mut timeout_hook: RequestErrorHook = RequestErrorHook::default();
+    timeout_hook
+        .set_response_status_code(HttpStatus::RequestTimeout.code())
+        .set_content_type(ContentType::format_content_type_with_charset(
+            APPLICATION_JSON,
+            UTF8,
+        ))
+        .set_response_body(String::from("timeout"));
+    assert_eq!(timeout_hook.get_response_status_code(), 408);
+    assert_eq!(
+        timeout_hook.handle(&mut stream, &mut timeout_ctx).await,
+        Status::Continue
+    );
+    let mut large_ctx: Context = Context::default();
+    let mut large_hook: RequestErrorHook = RequestErrorHook::default();
+    large_hook
+        .set_response_status_code(HttpStatus::PayloadTooLarge.code())
+        .set_content_type(ContentType::format_content_type_with_charset(
+            APPLICATION_JSON,
+            UTF8,
+        ))
+        .set_response_body(String::from("payload too large"));
+    assert_eq!(large_hook.get_response_status_code(), 413);
+    assert_eq!(
+        large_hook.handle(&mut stream, &mut large_ctx).await,
+        Status::Continue
+    );
+    drop(stream);
+    let mut wire: Vec<u8> = Vec::new();
+    let _read: usize = server_tcp.read_to_end(&mut wire).await.expect("read");
+    let wire_text: String = String::from_utf8_lossy(&wire).to_string();
+    assert!(wire_text.contains("408"));
+    assert!(wire_text.contains("413"));
+}
+```
+# Path: hyperlane-quick-start/application/tests/model/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/application/tests/model/fn.rs
+```rust
+use super::*;
+#[derive(Clone, Default)]
+struct FailingSerialize;
+impl Serialize for FailingSerialize {
+    fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        Err(ser::Error::custom("forced serialization error"))
+    }
+}
+#[test]
+fn test_api_response_status_numeric_codes() {
+    let cases: [(ApiResponseStatus, i32); 11] = [
+        (ApiResponseStatus::Success, 200),
+        (ApiResponseStatus::InvalidRequest, 400),
+        (ApiResponseStatus::Unauthorized, 401),
+        (ApiResponseStatus::Forbidden, 403),
+        (ApiResponseStatus::ResourceNotFound, 404),
+        (ApiResponseStatus::DatabaseError, 500),
+        (ApiResponseStatus::BusinessLogicError, 500),
+        (ApiResponseStatus::InternalServerError, 500),
+        (ApiResponseStatus::ExternalServiceError, 502),
+        (ApiResponseStatus::RateLimitExceeded, 429),
+        (ApiResponseStatus::RequestTimeout, 408),
+    ];
+    for (status, expected_code) in cases {
+        let code: i32 = i32::from(status);
+        assert_eq!(code, expected_code);
+    }
+}
+#[test]
+fn test_api_response_status_display_messages() {
+    let cases: [(ApiResponseStatus, &str); 11] = [
+        (ApiResponseStatus::Success, RESPONSE_STATUS_SUCCESS),
+        (
+            ApiResponseStatus::InvalidRequest,
+            RESPONSE_STATUS_INVALID_REQUEST,
+        ),
+        (
+            ApiResponseStatus::Unauthorized,
+            RESPONSE_STATUS_UNAUTHORIZED,
+        ),
+        (ApiResponseStatus::Forbidden, RESPONSE_STATUS_FORBIDDEN),
+        (
+            ApiResponseStatus::ResourceNotFound,
+            RESPONSE_STATUS_RESOURCE_NOT_FOUND,
+        ),
+        (
+            ApiResponseStatus::DatabaseError,
+            RESPONSE_STATUS_DATABASE_ERROR,
+        ),
+        (
+            ApiResponseStatus::BusinessLogicError,
+            RESPONSE_STATUS_BUSINESS_LOGIC_ERROR,
+        ),
+        (
+            ApiResponseStatus::InternalServerError,
+            RESPONSE_STATUS_INTERNAL_SERVER_ERROR,
+        ),
+        (
+            ApiResponseStatus::ExternalServiceError,
+            RESPONSE_STATUS_EXTERNAL_SERVICE_ERROR,
+        ),
+        (
+            ApiResponseStatus::RateLimitExceeded,
+            RESPONSE_STATUS_RATE_LIMIT_EXCEEDED,
+        ),
+        (
+            ApiResponseStatus::RequestTimeout,
+            RESPONSE_STATUS_REQUEST_TIMEOUT,
+        ),
+    ];
+    for (status, expected_message) in cases {
+        let text: String = status.to_string();
+        assert_eq!(text.as_str(), expected_message);
+    }
+}
+#[test]
+fn test_api_response_new_and_json_serialization() {
+    let response: ApiResponse<String> =
+        ApiResponse::new(ApiResponseStatus::Success, String::from("ok-payload"));
+    assert_eq!(response.get_code(), 200);
+    assert_eq!(response.get_message().as_str(), RESPONSE_STATUS_SUCCESS);
+    assert_eq!(response.get_data().as_str(), "ok-payload");
+    assert!(response.get_timestamp().unwrap_or_default() > 0);
+    let json_text: String = response.try_to_json_string().expect("valid json string");
+    assert_eq!(json_text, response.to_json_string());
+    assert!(json_text.contains("\"code\":200"));
+    assert!(json_text.contains("\"message\":\"Success\""));
+    assert!(json_text.contains("\"data\":\"ok-payload\""));
+    let json_bytes: Vec<u8> = response.try_to_json_bytes().expect("valid json bytes");
+    assert_eq!(json_bytes, response.to_json_bytes());
+    assert_eq!(json_bytes, json_text.as_bytes());
+}
+#[test]
+fn test_api_response_default_skips_none_fields() {
+    let response: ApiResponse<String> = ApiResponse::default();
+    let json_text: String = response.to_json_string();
+    assert!(!json_text.contains("\"data\""));
+    assert!(!json_text.contains("\"timestamp\""));
+}
+#[test]
+fn test_api_response_serialization_error_fallbacks() {
+    let response: ApiResponse<FailingSerialize> =
+        ApiResponse::new(ApiResponseStatus::InternalServerError, FailingSerialize);
+    assert!(response.try_to_json_string().is_err());
+    assert!(response.to_json_string().is_empty());
+    assert!(response.try_to_json_bytes().is_err());
+    assert!(response.to_json_bytes().is_empty());
+}
+```
+# Path: hyperlane-quick-start/application/tests/middleware/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/application/tests/middleware/fn.rs
+```rust
+use super::*;
+#[tokio::test]
+async fn test_http_request_middleware_allows_http_and_closes_non_http() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (mut server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut http_ctx: Context = Context::default();
+    http_ctx.get_mut_request().set_version(HttpVersion::Http1_1);
+    let http_hook: HttpRequestMiddleware =
+        HttpRequestMiddleware::new(&mut stream, &mut http_ctx).await;
+    let http_status: Status = http_hook.handle(&mut stream, &mut http_ctx).await;
+    assert_eq!(http_status, Status::Continue);
+    assert!(!stream.get_closed());
+    let mut unknown_ctx: Context = Context::default();
+    unknown_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Unknown(String::from("FTP/1.0")));
+    let non_http_hook: HttpRequestMiddleware =
+        HttpRequestMiddleware::new(&mut stream, &mut unknown_ctx).await;
+    let non_http_status: Status = non_http_hook.handle(&mut stream, &mut unknown_ctx).await;
+    assert_eq!(non_http_status, Status::Continue);
+    assert!(stream.get_closed());
+    drop(stream);
+    let mut bytes: Vec<u8> = Vec::new();
+    let _read: usize = server_tcp.read_to_end(&mut bytes).await.expect("read");
+    assert!(!bytes.is_empty());
+}
+#[tokio::test]
+async fn test_cross_header_and_status_code_middlewares() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (_server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    let cross: CrossMiddleware = CrossMiddleware::new(&mut stream, &mut ctx).await;
+    assert_eq!(cross.handle(&mut stream, &mut ctx).await, Status::Continue);
+    assert_eq!(ctx.get_response().get_version(), &HttpVersion::Http1_1);
+    assert_eq!(
+        ctx.get_response()
+            .try_get_header_back(ACCESS_CONTROL_ALLOW_ORIGIN)
+            .as_deref(),
+        Some(WILDCARD_ANY)
+    );
+    assert_eq!(
+        ctx.get_response()
+            .try_get_header_back(ACCESS_CONTROL_ALLOW_METHODS)
+            .as_deref(),
+        Some(ALL_METHODS)
+    );
+    assert_eq!(
+        ctx.get_response()
+            .try_get_header_back(ACCESS_CONTROL_ALLOW_HEADERS)
+            .as_deref(),
+        Some(WILDCARD_ANY)
+    );
+    let header_mw: ResponseHeaderMiddleware =
+        ResponseHeaderMiddleware::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        header_mw.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        ctx.get_response().try_get_header_back(SERVER).as_deref(),
+        Some(HYPERLANE)
+    );
+    assert_eq!(
+        ctx.get_response()
+            .try_get_header_back(CONNECTION)
+            .as_deref(),
+        Some(KEEP_ALIVE)
+    );
+    assert!(ctx.get_response().try_get_header_back(TRACE).is_some());
+    assert!(ctx.get_response().try_get_header_back("date").is_some());
+    assert!(
+        ctx.get_response()
+            .try_get_header_back(CONTENT_TYPE)
+            .unwrap_or_default()
+            .contains(TEXT_HTML)
+    );
+    let status_mw: ResponseStatusCodeMiddleware =
+        ResponseStatusCodeMiddleware::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        status_mw.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    assert_eq!(ctx.get_response().get_status_code(), 200);
+}
+#[tokio::test]
+async fn test_option_method_middleware_filters_get_and_rejects_options() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (mut server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut get_ctx: Context = Context::default();
+    get_ctx.get_mut_request().set_method(Method::Get);
+    let get_hook: OptionMethodMiddleware =
+        OptionMethodMiddleware::new(&mut stream, &mut get_ctx).await;
+    assert_eq!(
+        get_hook.handle(&mut stream, &mut get_ctx).await,
+        Status::Continue
+    );
+    let mut opt_ctx: Context = Context::default();
+    opt_ctx.get_mut_request().set_method(Method::Options);
+    let opt_hook: OptionMethodMiddleware =
+        OptionMethodMiddleware::new(&mut stream, &mut opt_ctx).await;
+    assert_eq!(
+        opt_hook.handle(&mut stream, &mut opt_ctx).await,
+        Status::Reject
+    );
+    drop(stream);
+    let mut bytes: Vec<u8> = Vec::new();
+    let _read: usize = server_tcp.read_to_end(&mut bytes).await.expect("read");
+    assert!(!bytes.is_empty());
+}
+#[tokio::test]
+async fn test_upgrade_middleware_handles_websocket_and_skips_plain_http() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (mut server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut plain_ctx: Context = Context::default();
+    let plain_hook: UpgradeMiddleware = UpgradeMiddleware::new(&mut stream, &mut plain_ctx).await;
+    assert_eq!(
+        plain_hook.handle(&mut stream, &mut plain_ctx).await,
+        Status::Continue
+    );
+    assert_ne!(plain_ctx.get_response().get_status_code(), 101);
+    let mut ws_ctx: Context = Context::default();
+    ws_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(UPGRADE.to_string(), VecDeque::from([WEBSOCKET.to_string()]));
+    ws_ctx.get_mut_request().get_mut_headers().insert(
+        SEC_WEBSOCKET_KEY.to_string(),
+        VecDeque::from([String::from("dGhlIHNhbXBsZSBub25jZQ==")]),
+    );
+    let ws_hook: UpgradeMiddleware = UpgradeMiddleware::new(&mut stream, &mut ws_ctx).await;
+    assert_eq!(
+        ws_hook.handle(&mut stream, &mut ws_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(ws_ctx.get_response().get_status_code(), 101);
+    assert_eq!(
+        ws_ctx
+            .get_response()
+            .try_get_header_back(SEC_WEBSOCKET_ACCEPT)
+            .as_deref(),
+        Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    );
+    drop(stream);
+    let mut bytes: Vec<u8> = Vec::new();
+    let _read: usize = server_tcp.read_to_end(&mut bytes).await.expect("read");
+    assert!(String::from_utf8_lossy(&bytes).contains("101"));
+}
+#[tokio::test]
+async fn test_send_and_log_response_middlewares() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (mut server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut ws_ctx: Context = Context::default();
+    ws_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(UPGRADE.to_string(), VecDeque::from([WEBSOCKET.to_string()]));
+    let send_ws: SendMiddleware = SendMiddleware::new(&mut stream, &mut ws_ctx).await;
+    assert_eq!(
+        send_ws.handle(&mut stream, &mut ws_ctx).await,
+        Status::Continue
+    );
+    let mut http_ctx: Context = Context::default();
+    http_ctx.get_mut_response().set_body(b"hello-send");
+    let send_http: SendMiddleware = SendMiddleware::new(&mut stream, &mut http_ctx).await;
+    assert_eq!(
+        send_http.handle(&mut stream, &mut http_ctx).await,
+        Status::Continue
+    );
+    let log_mw: LogMiddleware = LogMiddleware::new(&mut stream, &mut http_ctx).await;
+    assert_eq!(
+        log_mw.handle(&mut stream, &mut http_ctx).await,
+        Status::Continue
+    );
+    drop(stream);
+    let mut bytes: Vec<u8> = Vec::new();
+    let _read: usize = server_tcp.read_to_end(&mut bytes).await.expect("read");
+    assert!(String::from_utf8_lossy(&bytes).contains("hello-send"));
+}
+```
+# Path: hyperlane-quick-start/application/tests/view/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/application/tests/view/fn.rs
+```rust
+use super::*;
+#[hyperlane(server: Server)]
+fn build_application_server() -> Server {
+    server
+}
+#[tokio::test]
+async fn test_favicon_route_redirects_get_and_skips_post() {
+    let probe: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port: u16 = probe.local_addr().expect("addr").port();
+    drop(probe);
+    let mut server_config: ServerConfig = ServerConfig::default();
+    server_config.set_address(Server::format_bind_address("127.0.0.1", port));
+    let mut server: Server = build_application_server();
+    server.server_config(server_config);
+    let control: ServerControlHook = server.run().await.expect("server run");
+    let mut get_client: TcpStream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect get");
+    get_client
+        .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write get");
+    let mut get_bytes: Vec<u8> = Vec::new();
+    let _read_get: usize = timeout(
+        Duration::from_secs(3),
+        get_client.read_to_end(&mut get_bytes),
+    )
+    .await
+    .expect("get timeout")
+    .expect("get read");
+    let get_text: String = String::from_utf8_lossy(&get_bytes).to_string();
+    assert!(get_text.contains("302"), "expected 302 in {get_text}");
+    assert!(
+        get_text.contains(LOGO_IMG_URL),
+        "expected logo url in {get_text}"
+    );
+    let mut post_client: TcpStream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect post");
+    post_client
+        .write_all(b"POST /favicon.ico HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write post");
+    let mut post_bytes: Vec<u8> = Vec::new();
+    let _read_post: usize = timeout(
+        Duration::from_secs(3),
+        post_client.read_to_end(&mut post_bytes),
+    )
+    .await
+    .expect("post timeout")
+    .expect("post read");
+    let post_text: String = String::from_utf8_lossy(&post_bytes).to_string();
+    assert!(
+        !post_text.contains("302"),
+        "POST must not redirect: {post_text}"
+    );
+    control.shutdown().await;
+    control.wait().await;
+}
+```
+# Path: hyperlane-quick-start/application/tests/utils/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/application/tests/utils/fn.rs
+```rust
+use super::*;
+#[tokio::test]
+async fn test_get_request_and_response_json_replace_body_with_length() {
+    let mut ctx: Context = Context::default();
+    let mut request: Request = Request::default();
+    request.set_body(b"hello-world".to_vec());
+    ctx.set_request(request);
+    let mut response: Response = Response::default();
+    response.set_body(b"123456");
+    ctx.set_response(response);
+    let req_json: String = get_request_json(&ctx).await;
+    let res_json: String = get_response_json(&ctx).await;
+    assert!(req_json.contains("[49,49]") || req_json.contains("11"));
+    assert!(res_json.contains("[54]") || res_json.contains("6"));
+    assert_eq!(ctx.get_request().get_body().as_slice(), b"hello-world");
+    assert_eq!(ctx.get_response().get_body().as_slice(), b"123456");
+}
+#[tokio::test]
+async fn test_try_send_body_hook_http_and_send_body_hook() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (mut server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_response().set_body(b"payload-a");
+    let first_res: Result<(), ResponseError> = try_send_body_hook(&mut stream, &mut ctx).await;
+    assert!(first_res.is_ok());
+    ctx.get_mut_response().set_body(b"-b");
+    send_body_hook(&mut stream, &mut ctx).await;
+    drop(stream);
+    let mut received: Vec<u8> = Vec::new();
+    let _read: usize = server_tcp
+        .read_to_end(&mut received)
+        .await
+        .expect("read bytes");
+    assert_eq!(received.as_slice(), b"payload-a-b");
+}
+#[tokio::test]
+async fn test_try_send_body_hook_websocket_frames() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (mut server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request()
+        .get_mut_headers()
+        .insert(UPGRADE.to_string(), VecDeque::from([WEBSOCKET.to_string()]));
+    ctx.get_mut_response().set_body(b"ws-msg");
+    let res: Result<(), ResponseError> = try_send_body_hook(&mut stream, &mut ctx).await;
+    assert!(res.is_ok());
+    drop(stream);
+    let mut received: Vec<u8> = Vec::new();
+    let _read: usize = server_tcp
+        .read_to_end(&mut received)
+        .await
+        .expect("read ws bytes");
+    let expected_frames: Vec<ResponseBody> = WebSocketFrame::create_frame_list(b"ws-msg");
+    let expected: Vec<u8> = expected_frames.concat();
+    assert_eq!(received, expected);
+}
+#[tokio::test]
+async fn test_try_send_body_hook_marks_stream_closed_on_error() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let client_tcp: TcpStream = TcpStream::connect(addr).await.expect("connect");
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    drop(server_tcp);
+    drop(listener);
+    let mut stream: Stream = Stream::new(client_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    let large_body: Vec<u8> = vec![b'x'; 2 * 1024 * 1024];
+    ctx.get_mut_response().set_body(large_body);
+    let mut failed: bool = false;
+    for _ in 0..8 {
+        if try_send_body_hook(&mut stream, &mut ctx).await.is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed);
+    assert!(stream.get_closed());
+}
+```
 # Path: hyperlane-quick-start/application/utils/mod.rs
 ```rust
 pub mod json;
@@ -159629,42 +166045,6 @@ pub async fn get_response_json(ctx: &Context) -> String {
     serde_json::to_string(&response).unwrap_or(response.to_string())
 }
 ```
-# Path: hyperlane-quick-start/.agents/skills/hyperlane-quick-start/SKILL.md
-# hyperlane-quick-start standards and workflow
-## Mandatory Standards
-1. Load `rust-standards` and `hyperlane` before modifying any Rust or Cargo file.
-2. Enforce strict 5-member layered workspace boundaries:
-- `config/` (`hyperlane_config`): static application and framework configuration types only; zero database or HTTP business logic.
-- `resources/` (`hyperlane_resources`): environment templates (`env/`), SQL migrations (`sql/`), Dockerfiles (`docker/`), and static/template assets; never commit production secrets.
-- `plugin/` (`hyperlane_plugin`): infrastructure adapters (`mysql`, `postgresql`, `redis`, `database`, `env`, `logger`, `process`, `shutdown`); no HTTP route controllers.
-- `application/` (`hyperlane_application`): business layers (`controller`, `service`, `repository`, `mapper`, `domain`, `model`, `middleware`, `exception`, `utils`, `view`).
-- `bootstrap/` (`hyperlane_bootstrap`): composition root wiring config, plugins, routes, and server lifecycle.
-3. Preserve all `hyperlane` wire and `ServerHook` contracts: synchronous route/middleware registration, `ctx.build_response()` for HEAD-aware output, explicit error propagation from `Server::run().await`.
-4. Never commit generated runtime artifacts (`data/`, `*.log`, `*.pid`, untracked `resources/static/` outputs).
-5. Keep all code, comments, commit messages, docs, and skills strictly English-only.
-## Verification Workflow
-Run every gate locally before committing or pushing:
-```sh
-crate fmt
-crate fmt --check
-cargo fmt --all -- --check
-cargo clippy --workspace --all-features --all-targets -- -D warnings
-cargo test --workspace --all-features
-cargo check --release --workspace --all-features
-python3 ~/.agents/skills/rust-standards/scripts/staged_file_gate.py .
-python3 ~/.agents/skills/rust-standards/scripts/verify_dep_order.py .
-```
-When changing Dockerfiles, `compose.yaml`, or `resources/env/`, also validate `docker compose config` and verify runtime environment fallback behavior.
-## Dependency & Release Workflow
-`hyperlane-quick-start` is **Tier 3** (depends on published `ctares` and `hyperlane`):
-1. Wait until upstream `ctares` and `hyperlane` versions are live on `crates.io`.
-2. Upgrade `hyperlane`, `color-output`, `lombok-macros`, and `instrument-level` in root `Cargo.toml` `[workspace.dependencies]` while preserving `verify_dep_order.py` order.
-3. Bump `[package].version` and internal `[workspace.dependencies]` pins in root `Cargo.toml` (and member `Cargo.toml` files if not using `version.workspace = true`).
-4. Run all local verification gates, validate commit text via `verify_english_only.py`, push to `master`, and wait until `.github/workflows/rust.yml` (check, tests, musl binary build, release) completes green.
-## Documentation & Skill Governance
-- Update root `README.md`, `<member>/README.md`, and `AGENTS.md` in the same commit whenever changing workspace layers, runtime env keys, Docker/musl startup, or CI gates.
-- Keep `.agents/skills/hyperlane-quick-start/SKILL.md` and `~/.agents/skills/hyperlane-quick-start/SKILL.md` synchronized and strictly limited to standards, requirements, and workflows (`<= 160` lines).
-- After updating any skill, run `python3 ~/.agents/scripts/audit_skills.py` and `python3 ~/.agents/scripts/update_skill_lock.py`.
 # Path: hyperlane-quick-start/config/README.md
 <div align="center">
 # hyperlane_config
@@ -159677,6 +166057,9 @@ When changing Dockerfiles, `compose.yaml`, or `resources/env/`, also validate `d
 #![recursion_limit = "1024"]
 pub mod application;
 pub mod framework;
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod tests;
 ```
 # Path: hyperlane-quick-start/config/application/mod.rs
 ```rust
@@ -159717,6 +166100,46 @@ pub const DEFAULT_EXPIRES_FAR_FUTURE: &str = "Wed, 1 Apr 8888 00:00:00 GMT";
 mod r#const;
 pub use r#const::*;
 ```
+# Path: hyperlane-quick-start/config/tests/mod.rs
+```rust
+mod constants;
+use super::{
+    application::{logger::*, logo_img::*},
+    framework::*,
+};
+use log::LevelFilter;
+```
+# Path: hyperlane-quick-start/config/tests/constants/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/config/tests/constants/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_log_level_filter_matches_profile() {
+    if cfg!(debug_assertions) {
+        assert_eq!(LOG_LEVEL_FILTER, LevelFilter::Trace);
+    } else {
+        assert_eq!(LOG_LEVEL_FILTER, LevelFilter::Info);
+    }
+}
+#[test]
+fn test_logo_img_url_is_https_png() {
+    assert!(LOGO_IMG_URL.starts_with("https://"));
+    assert!(LOGO_IMG_URL.ends_with(".png"));
+}
+#[test]
+fn test_framework_cache_header_constants() {
+    assert_eq!(
+        DEFAULT_CACHE_CONTROL_STATIC_ASSETS,
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(DEFAULT_CACHE_CONTROL_SHORT_TERM, "public, max-age=3600");
+    assert_eq!(DEFAULT_EXPIRES_FAR_FUTURE, "Wed, 1 Apr 8888 00:00:00 GMT");
+}
+```
 # Path: hyperlane-quick-start/bootstrap/README.md
 <div align="center">
 # hyperlane_bootstrap
@@ -159730,6 +166153,9 @@ pub use r#const::*;
 pub mod application;
 pub mod common;
 pub mod framework;
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod tests;
 use common::*;
 use std::sync::Arc;
 use {hyperlane::tokio::sync::RwLock, hyperlane::*, log::*, lombok_macros::*};
@@ -159981,6 +166407,180 @@ pub struct ConfigBootstrap {
     pub(super) request_config: RequestConfig,
 }
 ```
+# Path: hyperlane-quick-start/bootstrap/tests/mod.rs
+```rust
+mod lifecycle;
+use super::{
+    application::{db::*, env::*, logger::*},
+    common::*,
+    framework::{config::*, runtime::*, server::*},
+};
+use std::{
+    any::Any,
+    env::{current_dir, set_current_dir},
+    fs::{create_dir_all, write},
+    io,
+    net::TcpListener,
+    panic::catch_unwind,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use hyperlane::tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    spawn,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use hyperlane_config::application::logo_img::LOGO_IMG_URL;
+use hyperlane_plugin::{
+    common::GetOrInit,
+    env::{EnvConfig, EnvPlugin},
+    shutdown::ShutdownPlugin,
+};
+use tempfile::TempDir;
+```
+# Path: hyperlane-quick-start/bootstrap/tests/lifecycle/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/bootstrap/tests/lifecycle/fn.rs
+```rust
+use super::*;
+struct CwdGuard {
+    previous: PathBuf,
+}
+impl CwdGuard {
+    fn switch_to(path: &Path) -> Self {
+        let previous: PathBuf = current_dir().expect("current dir");
+        set_current_dir(path).expect("switch cwd");
+        Self { previous }
+    }
+}
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _: Result<(), io::Error> = set_current_dir(&self.previous);
+    }
+}
+fn free_local_port() -> u16 {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    listener.local_addr().expect("local addr").port()
+}
+fn build_env_contents(
+    server_port: u16,
+    closed_port: u16,
+    log_dir: &Path,
+    pid_file: &Path,
+) -> String {
+    let log_dir_str: String = log_dir.to_string_lossy().to_string();
+    let pid_str: String = pid_file.to_string_lossy().to_string();
+    format!(
+        "DB_CONNECTION_TIMEOUT_MILLIS=100\n\
+DB_RETRY_INTERVAL_MILLIS=50\n\
+GPT_API_URL=\n\
+GPT_MODEL=\n\
+MYSQL='[{{\"name\":\"mysql_default\",\"host\":\"127.0.0.1\",\"port\":{closed_port},\"database\":\"test_db\",\"username\":\"user\",\"password\":\"pass\"}}]'\n\
+POSTGRESQL='[{{\"name\":\"postgres_default\",\"host\":\"127.0.0.1\",\"port\":{closed_port},\"database\":\"test_db\",\"username\":\"user\",\"password\":\"pass\"}}]'\n\
+REDIS='[{{\"name\":\"redis_default\",\"host\":\"127.0.0.1\",\"port\":{closed_port},\"username\":\"\",\"password\":\"pass\"}}]'\n\
+SERVER_PORT={server_port}\n\
+SERVER_HOST=127.0.0.1\n\
+SERVER_BUFFER=4096\n\
+SERVER_LOG_SIZE=1048576\n\
+SERVER_LOG_DIR={log_dir_str}\n\
+SERVER_INNER_PRINT=false\n\
+SERVER_INNER_LOG=false\n\
+SERVER_NODELAY=true\n\
+SERVER_TTI=64\n\
+SERVER_PID_FILE_PATH={pid_str}\n\
+SERVER_REQUEST_HTTP_READ_TIMEOUT_MS=5000\n\
+SERVER_REQUEST_MAX_BODY_SIZE=65536\n"
+    )
+}
+#[test]
+fn test_bootstrap_full_lifecycle() {
+    let runtime_bootstrap: RuntimeBootstrap = RuntimeBootstrap::init();
+    let computed: usize = runtime_bootstrap.get_runtime().block_on(async { 40 + 2 });
+    assert_eq!(computed, 42);
+    let empty_dir: TempDir = TempDir::new().expect("empty temp dir");
+    {
+        let _guard: CwdGuard = CwdGuard::switch_to(empty_dir.path());
+        let missing_res: Result<EnvBootstrap, Box<dyn Any + Send>> =
+            catch_unwind(EnvBootstrap::init);
+        assert!(missing_res.is_err());
+    }
+    let temp_dir: TempDir = TempDir::new().expect("temp dir");
+    let env_rel: &str = if cfg!(debug_assertions) {
+        "resources/env/dev"
+    } else {
+        "resources/env/release"
+    };
+    let env_dir: PathBuf = temp_dir.path().join(env_rel);
+    create_dir_all(&env_dir).expect("create env dir");
+    let log_dir: PathBuf = temp_dir.path().join("logs");
+    let pid_file: PathBuf = temp_dir.path().join("server.pid");
+    let server_port: u16 = free_local_port();
+    let closed_port: u16 = free_local_port();
+    let env_content: String = build_env_contents(server_port, closed_port, &log_dir, &pid_file);
+    write(env_dir.join("server.env"), env_content).expect("write server.env");
+    {
+        let _guard: CwdGuard = CwdGuard::switch_to(temp_dir.path());
+        let _env_boot: EnvBootstrap = EnvBootstrap::init();
+        let duplicate_res: Result<EnvBootstrap, Box<dyn Any + Send>> =
+            catch_unwind(EnvBootstrap::init);
+        assert!(duplicate_res.is_err());
+    }
+    let _logger_boot: LoggerBootstrap = LoggerBootstrap::init();
+    let env_cfg: &EnvConfig = EnvPlugin::get_or_init();
+    assert_eq!(env_cfg.get_server_port(), server_port);
+    runtime_bootstrap.get_runtime().block_on(async {
+        let cfg_boot: ConfigBootstrap = ConfigBootstrap::init().await;
+        assert_eq!(
+            cfg_boot.get_server_config().get_address().as_str(),
+            format!("127.0.0.1:{server_port}").as_str()
+        );
+        assert_eq!(cfg_boot.get_server_config().get_ttl(), Some(64));
+        assert_eq!(cfg_boot.get_server_config().get_nodelay(), Some(true));
+        assert_eq!(cfg_boot.get_request_config().get_max_body_size(), 65536);
+        assert_eq!(cfg_boot.get_request_config().get_read_timeout_ms(), 5000);
+        let _db_boot: DbBootstrap = DbBootstrap::init().await;
+        let blocker: TcpListener =
+            TcpListener::bind(format!("127.0.0.1:{server_port}")).expect("bind blocker");
+        let _failed_server: ServerBootstrap = ServerBootstrap::init().await;
+        drop(blocker);
+        let server_task: JoinHandle<ServerBootstrap> = spawn(ServerBootstrap::init());
+        let mut connected: Option<TcpStream> = None;
+        for _ in 0..40 {
+            if let Ok(stream) = TcpStream::connect(format!("127.0.0.1:{server_port}")).await {
+                connected = Some(stream);
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let mut client: TcpStream = connected.expect("server accepted connection");
+        client
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut resp_bytes: Vec<u8> = Vec::new();
+        let _n: usize = timeout(Duration::from_secs(3), client.read_to_end(&mut resp_bytes))
+            .await
+            .expect("read timeout")
+            .expect("read response");
+        let resp_text: String = String::from_utf8_lossy(&resp_bytes).to_string();
+        assert!(resp_text.contains("302"), "expected 302 in {resp_text}");
+        assert!(
+            resp_text.contains(LOGO_IMG_URL),
+            "expected logo redirect in {resp_text}"
+        );
+        (ShutdownPlugin::get_or_init())().await;
+        let _joined: ServerBootstrap = timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server shutdown timeout")
+            .expect("server join");
+    });
+}
+```
 # Path: hyperlane-quick-start/bootstrap/common/mod.rs
 ```rust
 mod r#trait;
@@ -160041,6 +166641,9 @@ pub mod postgresql;
 pub mod process;
 pub mod redis;
 pub mod shutdown;
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod tests;
 use common::*;
 use std::{
     collections::HashMap,
@@ -160998,14 +167601,13 @@ pub(crate) fn get_file_dir_name() -> String {
 }
 pub(crate) fn get_log_path(system_dir: &str, base_path: &str, limit_file_size: &usize) -> String {
     let mut combined_path: String = base_path.trim_end_matches(ROOT_PATH).to_string();
-    if !system_dir.starts_with(ROOT_PATH) {
+    let trimmed_dir: &str = system_dir
+        .trim_start_matches(ROOT_PATH)
+        .trim_end_matches(ROOT_PATH);
+    if !trimmed_dir.is_empty() {
         combined_path.push_str(ROOT_PATH);
+        combined_path.push_str(trimmed_dir);
     }
-    combined_path.push_str(
-        system_dir
-            .trim_start_matches(ROOT_PATH)
-            .trim_end_matches(ROOT_PATH),
-    );
     combined_path.push_str(&get_file_dir_name());
     let idx: usize = get_second_element_from_filename(&combined_path);
     let mut combined_path_clone: String = combined_path.clone();
@@ -162281,16 +168883,383 @@ pub struct RedisInstanceConfig {
 ```
 # Path: hyperlane-quick-start/plugin/tests/mod.rs
 ```rust
-use {
-    hyperlane_plugin::{
-        database::{
-            AutoCreationConfig, AutoCreationResult, ConnectionCache, DatabaseSchema,
-            PluginAutoCreationConfig, PluginType, TableSchema,
-        },
-        logger::*,
-    },
-    std::{collections::HashSet, str::FromStr, time::Duration},
+mod database;
+mod env;
+mod logger;
+mod mysql;
+mod postgresql;
+mod process;
+mod redis;
+mod shutdown;
+use super::{
+    common::*, database::*, env::*, logger::*, mysql::*, postgresql::*, process::*, redis::*,
+    shutdown::*, *,
 };
+use std::{
+    any::Any,
+    collections::HashSet,
+    env::{args, current_dir, current_exe, remove_var, set_current_dir, set_var, var},
+    fs::{create_dir_all, read_dir, read_to_string, write},
+    io::{self, BufRead, Read, Write},
+    net::{self, SocketAddr},
+    panic::catch_unwind,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    str::FromStr,
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use ::redis::Connection;
+use hyperlane::tokio::{
+    sync::{self, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    time::sleep,
+};
+use log::{Level, LevelFilter, Log, Metadata, Record, set_max_level};
+use tempfile::TempDir;
+static ENV_LOADED: AtomicBool = AtomicBool::new(false);
+static LOGGER_INIT_LOCK: Mutex<()> = Mutex::new(());
+static LOGGER_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static ENV_ASYNC_LOCK: OnceLock<sync::RwLock<()>> = OnceLock::new();
+static REDIS_LIVE_LISTENER: OnceLock<Mutex<Option<net::TcpListener>>> = OnceLock::new();
+static REDIS_AUTH_LISTENER: OnceLock<Mutex<Option<net::TcpListener>>> = OnceLock::new();
+static REDIS_HANG_LISTENER: OnceLock<Mutex<Option<net::TcpListener>>> = OnceLock::new();
+fn env_async_lock() -> &'static sync::RwLock<()> {
+    ENV_ASYNC_LOCK.get_or_init(|| sync::RwLock::new(()))
+}
+fn free_closed_port() -> u16 {
+    let listener: net::TcpListener = net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.local_addr().expect("addr").port()
+}
+fn ensure_global_env_loaded() {
+    if ENV_LOADED.load(Ordering::SeqCst) {
+        return;
+    }
+    let temp: TempDir = TempDir::new().expect("temp dir");
+    let env_rel: &str = if cfg!(debug_assertions) {
+        "resources/env/dev"
+    } else {
+        "resources/env/release"
+    };
+    let env_dir: PathBuf = temp.path().join(env_rel);
+    create_dir_all(&env_dir).expect("create env dir");
+    let closed_port: u16 = free_closed_port();
+    let live_listener: net::TcpListener = net::TcpListener::bind("127.0.0.1:0").expect("bind live");
+    let live_port: u16 = live_listener.local_addr().expect("live addr").port();
+    let auth_listener: net::TcpListener = net::TcpListener::bind("127.0.0.1:0").expect("bind auth");
+    let auth_port: u16 = auth_listener.local_addr().expect("auth addr").port();
+    let hang_listener: net::TcpListener = net::TcpListener::bind("127.0.0.1:0").expect("bind hang");
+    let hang_port: u16 = hang_listener.local_addr().expect("hang addr").port();
+    let _: Result<(), Mutex<Option<net::TcpListener>>> =
+        REDIS_LIVE_LISTENER.set(Mutex::new(Some(live_listener)));
+    let _: Result<(), Mutex<Option<net::TcpListener>>> =
+        REDIS_AUTH_LISTENER.set(Mutex::new(Some(auth_listener)));
+    let _: Result<(), Mutex<Option<net::TcpListener>>> =
+        REDIS_HANG_LISTENER.set(Mutex::new(Some(hang_listener)));
+    let gpt_url: &str = "api.example.com";
+    let env_text: String = format!(
+        "DB_CONNECTION_TIMEOUT_MILLIS=200\n\
+DB_RETRY_INTERVAL_MILLIS=50\n\
+GPT_API_URL={gpt_url}\n\
+GPT_MODEL=gpt-test\n\
+MYSQL='[{{\"name\":\"mysql_default\",\"host\":\"127.0.0.1\",\"port\":{closed_port},\"database\":\"app_mysql\",\"username\":\"u1\",\"password\":\"p1\"}}]'\n\
+POSTGRESQL='[{{\"name\":\"postgres_default\",\"host\":\"127.0.0.1\",\"port\":{closed_port},\"database\":\"app_pg\",\"username\":\"u2\",\"password\":\"p2\"}}]'\n\
+REDIS='[{{\"name\":\"redis_default\",\"host\":\"127.0.0.1\",\"port\":{closed_port},\"username\":\"\",\"password\":\"p3\"}},{{\"name\":\"redis_live\",\"host\":\"127.0.0.1\",\"port\":{live_port},\"username\":\"\",\"password\":\"p3\"}},{{\"name\":\"redis_auth\",\"host\":\"127.0.0.1\",\"port\":{auth_port},\"username\":\"\",\"password\":\"p3\"}},{{\"name\":\"redis_hang\",\"host\":\"127.0.0.1\",\"port\":{hang_port},\"username\":\"\",\"password\":\"p3\"}},{{\"name\":\"redis_bad_url\",\"host\":\"bad host name\",\"port\":6379,\"username\":\"\",\"password\":\"p3\"}}]'\n\
+SERVER_PORT=8080\n\
+SERVER_HOST=127.0.0.1\n\
+SERVER_BUFFER=8192\n\
+SERVER_LOG_SIZE=1024\n\
+SERVER_LOG_DIR=./tmp_logs\n\
+SERVER_INNER_PRINT=true\n\
+SERVER_INNER_LOG=false\n\
+SERVER_NODELAY=true\n\
+SERVER_TTI=120\n\
+SERVER_PID_FILE_PATH=./tmp.pid\n\
+SERVER_REQUEST_HTTP_READ_TIMEOUT_MS=5000\n\
+SERVER_REQUEST_MAX_BODY_SIZE=65536\n"
+    );
+    write(env_dir.join("server.env"), env_text).expect("write server.env");
+    let prev_cwd: PathBuf = current_dir().expect("cwd");
+    set_current_dir(temp.path()).expect("set cwd");
+    let res: Result<(), String> = EnvPlugin::try_load_config();
+    let _: Result<(), io::Error> = set_current_dir(&prev_cwd);
+    if !ENV_LOADED.swap(true, Ordering::SeqCst) {
+        assert!(res.is_ok(), "initial global env load failed: {res:?}");
+    }
+    unsafe {
+        set_var(ENV_KEY_DB_CONNECTION_TIMEOUT_MILLIS, "200");
+        set_var(ENV_KEY_DB_RETRY_INTERVAL_MILLIS, "50");
+    }
+}
+async fn read_env_guard() -> RwLockReadGuard<'static, ()> {
+    if !ENV_LOADED.load(Ordering::SeqCst) {
+        let _write: RwLockWriteGuard<'_, ()> = env_async_lock().write().await;
+        ensure_global_env_loaded();
+    }
+    env_async_lock().read().await
+}
+```
+# Path: hyperlane-quick-start/plugin/tests/postgresql/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/plugin/tests/postgresql/fn.rs
+```rust
+use super::*;
+fn pg_instance(name: &str, port: u16) -> PostgreSqlInstanceConfig {
+    let mut cfg: PostgreSqlInstanceConfig = PostgreSqlInstanceConfig::default();
+    cfg.set_name(name.to_string())
+        .set_host(String::from("127.0.0.1"))
+        .set_port(usize::from(port))
+        .set_database(String::from("app_pg"))
+        .set_username(String::from("pguser"))
+        .set_password(String::from("pgpass"));
+    cfg
+}
+fn sample_pg_schema() -> DatabaseSchema {
+    DatabaseSchema::default()
+        .add_table(TableSchema::new(
+            vec![],
+            String::from("users"),
+            String::from("CREATE TABLE users (id INT);"),
+        ))
+        .add_index(String::from("CREATE INDEX idx_users ON users(id);"))
+        .add_constraint(String::from(
+            "ALTER TABLE users ADD CONSTRAINT uq UNIQUE(id);",
+        ))
+        .add_init_data(String::from("INSERT INTO users VALUES (1);"))
+}
+#[tokio::test]
+async fn test_postgresql_plugin_basics_auto_creation_and_cache() {
+    let _guard: RwLockReadGuard<'_, ()> = read_env_guard().await;
+    assert_eq!(PostgreSqlPlugin::plugin_type(), PluginType::PostgreSQL);
+    let _cache_ref: &'static RwLock<HashMap<String, ConnectionCache<DatabaseConnection>>> =
+        PostgreSqlPlugin::get_or_init();
+    let _default_ac: PostgreSqlAutoCreation = PostgreSqlAutoCreation::default();
+    let cfg: PostgreSqlInstanceConfig = pg_instance("pg_test", free_closed_port());
+    let creator_plain: PostgreSqlAutoCreation = PostgreSqlAutoCreation::new(cfg.clone());
+    assert!(creator_plain.create_database_if_not_exists().await.is_err());
+    assert!(creator_plain.create_tables_if_not_exist().await.is_err());
+    assert!(creator_plain.init_data().await.is_err());
+    assert!(creator_plain.verify_connection().await.is_err());
+    let creator_schema: PostgreSqlAutoCreation =
+        PostgreSqlAutoCreation::with_schema(cfg.clone(), sample_pg_schema());
+    assert!(creator_schema.verify_connection().await.is_err());
+    let res_no_schema: Result<AutoCreationResult, AutoCreationError> =
+        PostgreSqlPlugin::perform_auto_creation(&cfg, None).await;
+    assert!(matches!(
+        res_no_schema,
+        Err(AutoCreationError::ConnectionFailed(_))
+    ));
+    let res_with_schema: Result<AutoCreationResult, AutoCreationError> =
+        PostgreSqlPlugin::perform_auto_creation(&cfg, Some(sample_pg_schema())).await;
+    assert!(matches!(
+        res_with_schema,
+        Err(AutoCreationError::ConnectionFailed(_))
+    ));
+    let missing_conn: Result<DatabaseConnection, String> =
+        PostgreSqlPlugin::get_connection("pg_does_not_exist", None).await;
+    assert!(missing_conn.is_err());
+    let cached_missing: Result<DatabaseConnection, String> =
+        PostgreSqlPlugin::get_connection("pg_does_not_exist", None).await;
+    assert!(cached_missing.is_err());
+    sleep(Duration::from_millis(70)).await;
+    let retried_missing: Result<DatabaseConnection, String> =
+        PostgreSqlPlugin::get_connection("pg_does_not_exist", None).await;
+    assert!(retried_missing.is_err());
+    let default_conn: Result<DatabaseConnection, String> =
+        PostgreSqlPlugin::connection_db(DEFAULT_POSTGRESQL_INSTANCE_NAME, None).await;
+    assert!(default_conn.is_err());
+}
+```
+# Path: hyperlane-quick-start/plugin/tests/logger/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/plugin/tests/logger/fn.rs
+```rust
+use super::*;
+#[test]
+fn test_file_logger_zero_limit_is_disable() {
+    let logger: FileLogger = FileLogger::new("./logs", 0);
+    assert!(logger.is_disable());
+    assert!(!logger.is_enable());
+}
+#[test]
+fn test_file_logger_non_zero_limit_is_enable() {
+    let logger: FileLogger = FileLogger::new("./logs", 1024);
+    assert!(logger.is_enable());
+    assert!(!logger.is_disable());
+}
+#[test]
+fn test_file_logger_new_keeps_path_and_limit() {
+    let logger: FileLogger = FileLogger::new("/var/log/app", 2048);
+    assert_eq!(logger.get_path().as_str(), "/var/log/app");
+    assert_eq!(logger.get_limit_file_size(), 2048);
+    assert_eq!(logger.get_trace_dir().as_str(), "trace");
+    assert_eq!(logger.get_error_dir().as_str(), "error");
+}
+#[test]
+fn test_file_logger_default_uses_default_dir() {
+    assert_eq!(FileLogger::default().get_path().as_str(), "./logs");
+}
+#[test]
+fn test_common_log_prefixes_and_terminates_each_line() {
+    let logged: String = common_log("first\nsecond");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].ends_with(" first"));
+    assert!(lines[1].ends_with(" second"));
+    assert!(logged.ends_with('\n'));
+}
+#[test]
+fn test_common_log_of_empty_is_empty() {
+    assert!(common_log("").is_empty());
+}
+#[test]
+fn test_log_handler_matches_common_log() {
+    assert_eq!(log_handler("payload"), common_log("payload"));
+}
+#[test]
+fn test_file_logger_writes_all_levels_rotates_and_skips_when_disabled() {
+    let temp_dir: TempDir = TempDir::new().expect("temp dir");
+    let base: String = temp_dir.path().to_string_lossy().to_string();
+    let disabled: FileLogger = FileLogger::new(&base, 0);
+    disabled.trace("skip", log_handler);
+    disabled.debug("skip", log_handler);
+    disabled.info("skip", log_handler);
+    disabled.warn("skip", log_handler);
+    disabled.error("skip", log_handler);
+    let entries_before: usize = read_dir(temp_dir.path()).expect("read dir").count();
+    assert_eq!(entries_before, 0);
+    let active: FileLogger = FileLogger::new(&base, 16);
+    active.trace("trace-entry-1234567890", log_handler);
+    active.trace("trace-rotated-entry", log_handler);
+    active.debug("debug-entry", log_handler);
+    active.info("info-entry", log_handler);
+    active.warn("warn-entry", log_handler);
+    active.error("error-entry", log_handler);
+    let trace_dir: PathBuf = temp_dir.path().join("trace");
+    assert!(trace_dir.is_dir());
+    let mut date_dirs: Vec<PathBuf> = Vec::new();
+    for entry in read_dir(&trace_dir).expect("read trace dir").flatten() {
+        date_dirs.push(entry.path());
+    }
+    assert_eq!(date_dirs.len(), 1);
+    let date_dir: &Path = &date_dirs[0];
+    let log_files_count: usize = read_dir(date_dir).expect("read date dir").count();
+    assert!(log_files_count >= 2);
+    write(date_dir.join("README"), b"x").expect("write no-dot file");
+    write(date_dir.join("ignore.txt"), b"x").expect("write ignore");
+    write(date_dir.join("bad.notnum.log"), b"x").expect("write bad");
+    let day_name: String = date_dir
+        .file_name()
+        .expect("date dir name")
+        .to_string_lossy()
+        .to_string();
+    write(
+        date_dir.join(format!("{day_name}.7.log")),
+        b"0123456789abcdef0123456789",
+    )
+    .expect("write idx 7");
+    let mut slashed: FileLogger = FileLogger::new(format!("{base}/"), 16);
+    slashed.set_trace_dir(String::from("/trace/"));
+    slashed.trace("after-idx-7-rotation", log_handler);
+    slashed.set_debug_dir(String::new());
+    slashed.debug("root-dir-entry", log_handler);
+    let mut has_idx_8: bool = false;
+    for entry in read_dir(date_dir).expect("read rotated dir").flatten() {
+        if entry.file_name().to_string_lossy().contains(".8.log") {
+            let content: String = read_to_string(entry.path()).expect("read idx 8");
+            assert!(content.contains("after-idx-7-rotation"));
+            has_idx_8 = true;
+        }
+    }
+    assert!(has_idx_8);
+    let info_dir: PathBuf = temp_dir.path().join("info");
+    assert!(info_dir.is_dir());
+    let mut found_info: bool = false;
+    for day_entry in read_dir(&info_dir).expect("read info dir").flatten() {
+        for log_entry in read_dir(day_entry.path()).expect("read info day").flatten() {
+            let info_content: String = read_to_string(log_entry.path()).expect("read info log");
+            if info_content.contains("info-entry") {
+                found_info = true;
+            }
+        }
+    }
+    assert!(found_info);
+}
+#[test]
+fn test_global_logger_init_levels_enabled_and_flush() {
+    let _lock: MutexGuard<'_, ()> = LOGGER_INIT_LOCK.lock().expect("logger lock");
+    let temp_dir: TempDir = TempDir::new().expect("temp dir");
+    let file_logger: FileLogger = FileLogger::new(temp_dir.path().to_string_lossy(), 4096);
+    if !LOGGER_INITIALIZED.swap(true, Ordering::SeqCst) {
+        Logger::init(LevelFilter::Trace, file_logger);
+    }
+    let logger_ref: &Logger = &Logger;
+    set_max_level(LevelFilter::Warn);
+    let debug_meta: Metadata<'_> = Metadata::builder().level(Level::Debug).target("t").build();
+    let warn_meta: Metadata<'_> = Metadata::builder().level(Level::Warn).target("t").build();
+    assert!(!logger_ref.enabled(&debug_meta));
+    assert!(logger_ref.enabled(&warn_meta));
+    let skipped_record: Record<'_> = Record::builder()
+        .metadata(debug_meta)
+        .args(format_args!("should skip"))
+        .build();
+    logger_ref.log(&skipped_record);
+    set_max_level(LevelFilter::Trace);
+    let levels: [Level; 5] = [
+        Level::Trace,
+        Level::Debug,
+        Level::Info,
+        Level::Warn,
+        Level::Error,
+    ];
+    for level in levels {
+        let meta: Metadata<'_> = Metadata::builder()
+            .level(level)
+            .target("target_mod")
+            .build();
+        let record_with_file: Record<'_> = Record::builder()
+            .metadata(meta.clone())
+            .file(Some("test.rs"))
+            .line(Some(10))
+            .args(format_args!("msg with file"))
+            .build();
+        logger_ref.log(&record_with_file);
+        let record_target_only: Record<'_> = Record::builder()
+            .metadata(meta)
+            .args(format_args!("msg target only"))
+            .build();
+        logger_ref.log(&record_target_only);
+    }
+    logger_ref.flush();
+    Logger::log_trace("direct trace");
+    Logger::log_debug("direct debug");
+    Logger::log_info("direct info");
+    Logger::log_warn("direct warn");
+    Logger::log_error("direct error");
+    assert!(temp_dir.path().join("trace").is_dir());
+    assert!(temp_dir.path().join("debug").is_dir());
+    assert!(temp_dir.path().join("info").is_dir());
+    assert!(temp_dir.path().join("warn").is_dir());
+    assert!(temp_dir.path().join("error").is_dir());
+}
+```
+# Path: hyperlane-quick-start/plugin/tests/database/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/plugin/tests/database/fn.rs
+```rust
+use super::*;
 fn try_table(name: &str, dependencies: Vec<&str>) -> TableSchema {
     TableSchema::new(
         dependencies
@@ -162329,10 +169298,7 @@ fn test_ordered_tables_orders_by_dependency_not_declaration() {
         .iter()
         .position(|name: &String| name.as_str() == "sessions")
         .expect("sessions present");
-    assert!(
-        users_at < sessions_at,
-        "dependency must be created first: {names:?}"
-    );
+    assert!(users_at < sessions_at);
 }
 #[test]
 fn test_ordered_tables_sorts_a_transitive_chain() {
@@ -162351,9 +169317,9 @@ fn test_ordered_tables_survives_a_dependency_cycle() {
         .add_table(try_table("a", vec!["b"]))
         .add_table(try_table("b", vec!["a"]));
     let names: Vec<String> = try_names(schema.ordered_tables());
-    assert_eq!(names.len(), 2, "a cycle must still return every table");
+    assert_eq!(names.len(), 2);
     let unique: HashSet<&String> = names.iter().collect();
-    assert_eq!(unique.len(), 2, "no table may be emitted twice: {names:?}");
+    assert_eq!(unique.len(), 2);
 }
 #[test]
 fn test_ordered_tables_appends_tables_with_unknown_dependency() {
@@ -162374,157 +169340,974 @@ fn test_ordered_tables_returns_each_table_once() {
     let names: Vec<String> = try_names(schema.ordered_tables());
     assert_eq!(names.len(), 3);
     let unique: HashSet<&String> = names.iter().collect();
-    assert_eq!(unique.len(), 3, "duplicates in {names:?}");
+    assert_eq!(unique.len(), 3);
 }
 #[test]
-fn test_has_changes_is_false_for_an_untouched_result() {
+fn test_schema_builders_and_table_with_dependency() {
+    let table: TableSchema = try_table("orders", vec![]).with_dependency(String::from("users"));
+    assert_eq!(table.get_dependencies(), &vec![String::from("users")]);
+    let schema: DatabaseSchema = DatabaseSchema::default()
+        .add_table(table)
+        .add_index(String::from("CREATE INDEX idx_orders ON orders(id);"))
+        .add_constraint(String::from("ALTER TABLE orders ADD CONSTRAINT fk;"))
+        .add_init_data(String::from("INSERT INTO orders VALUES (1);"));
+    assert_eq!(schema.get_tables().len(), 1);
+    assert_eq!(schema.get_indexes().len(), 1);
+    assert_eq!(schema.get_constraints().len(), 1);
+    assert_eq!(schema.get_init_data().len(), 1);
+}
+#[test]
+fn test_has_changes_and_has_errors() {
     assert!(!AutoCreationResult::default().has_changes());
-}
-#[test]
-fn test_has_changes_is_true_when_database_created() {
-    let mut result: AutoCreationResult = AutoCreationResult::default();
-    result.set_database_created(true);
-    assert!(result.has_changes());
-}
-#[test]
-fn test_has_changes_is_false_for_errors_only() {
-    let mut result: AutoCreationResult = AutoCreationResult::default();
-    result.set_errors(vec![String::from("permission denied")]);
-    assert!(!result.has_changes());
-    assert!(result.has_errors());
-}
-#[test]
-fn test_has_errors_is_false_when_no_errors() {
     assert!(!AutoCreationResult::default().has_errors());
+    let mut db_created: AutoCreationResult = AutoCreationResult::default();
+    db_created.set_database_created(true);
+    assert!(db_created.has_changes());
+    let mut table_created: AutoCreationResult = AutoCreationResult::default();
+    table_created.set_tables_created(vec![String::from("users")]);
+    assert!(table_created.has_changes());
+    let mut err_only: AutoCreationResult = AutoCreationResult::default();
+    err_only.set_errors(vec![String::from("permission denied")]);
+    assert!(!err_only.has_changes());
+    assert!(err_only.has_errors());
 }
 #[test]
-fn test_is_plugin_enabled_accepts_known_names() {
-    assert!(
-        AutoCreationConfig::for_plugin("MySQL").is_plugin_enabled(),
-        "MySQL must be enabled"
-    );
-    assert!(
-        AutoCreationConfig::for_plugin("PostgreSQL").is_plugin_enabled(),
-        "PostgreSQL must be enabled"
-    );
-    assert!(
-        AutoCreationConfig::for_plugin("Redis").is_plugin_enabled(),
-        "Redis must be enabled"
-    );
-}
-#[test]
-fn test_is_plugin_enabled_rejects_unknown_name() {
-    assert!(!AutoCreationConfig::for_plugin("mongodb").is_plugin_enabled());
-    assert!(!AutoCreationConfig::for_plugin("").is_plugin_enabled());
-    assert!(!AutoCreationConfig::for_plugin("mysql").is_plugin_enabled());
-}
-#[test]
-fn test_for_plugin_keeps_the_plugin_name() {
-    let config: PluginAutoCreationConfig = AutoCreationConfig::for_plugin("Redis");
-    assert_eq!(config.get_plugin_name().as_str(), "Redis");
-}
-#[test]
-fn test_plugin_type_from_str_is_case_sensitive() {
+fn test_plugin_type_display_and_from_str() {
+    assert_eq!(PluginType::MySQL.to_string(), MYSQL_DISPLAY_NAME);
+    assert_eq!(PluginType::PostgreSQL.to_string(), POSTGRESQL_DISPLAY_NAME);
+    assert_eq!(PluginType::Redis.to_string(), REDIS_DISPLAY_NAME);
     assert_eq!(
-        PluginType::from_str("PostgreSQL").expect("exact name parses"),
+        PluginType::from_str("MySQL").expect("mysql"),
+        PluginType::MySQL
+    );
+    assert_eq!(
+        PluginType::from_str("PostgreSQL").expect("pg"),
         PluginType::PostgreSQL
+    );
+    assert_eq!(
+        PluginType::from_str("Redis").expect("redis"),
+        PluginType::Redis
     );
     assert!(PluginType::from_str("postgresql").is_err());
     assert!(PluginType::from_str("POSTGRESQL").is_err());
 }
 #[test]
-fn test_plugin_type_parses_all_display_names() {
+fn test_is_plugin_enabled_and_for_plugin() {
+    assert!(AutoCreationConfig::for_plugin("MySQL").is_plugin_enabled());
+    assert!(AutoCreationConfig::for_plugin("PostgreSQL").is_plugin_enabled());
+    assert!(AutoCreationConfig::for_plugin("Redis").is_plugin_enabled());
+    assert!(!AutoCreationConfig::for_plugin("mongodb").is_plugin_enabled());
+    assert!(!AutoCreationConfig::for_plugin("").is_plugin_enabled());
+    assert!(!AutoCreationConfig::for_plugin("mysql").is_plugin_enabled());
+    let config: PluginAutoCreationConfig = AutoCreationConfig::for_plugin("Redis");
+    assert_eq!(config.get_plugin_name().as_str(), "Redis");
+}
+#[test]
+fn test_auto_creation_error_display_should_continue_and_user_message() {
+    let cases: [(AutoCreationError, bool, &str, &str); 5] = [
+        (
+            AutoCreationError::InsufficientPermissions(String::from("no grant")),
+            true,
+            "no grant",
+            "Insufficient permissions no grant",
+        ),
+        (
+            AutoCreationError::ConnectionFailed(String::from("refused")),
+            false,
+            "refused",
+            "Connection failed refused",
+        ),
+        (
+            AutoCreationError::SchemaError(String::from("bad ddl")),
+            true,
+            "bad ddl",
+            "Schema error bad ddl",
+        ),
+        (
+            AutoCreationError::Timeout(String::from("5s elapsed")),
+            true,
+            "5s elapsed",
+            "Timeout 5s elapsed",
+        ),
+        (
+            AutoCreationError::DatabaseError(String::from("io fail")),
+            true,
+            "io fail",
+            "Database error io fail",
+        ),
+    ];
+    for (err, expected_continue, expected_msg, expected_display) in cases {
+        assert_eq!(err.should_continue(), expected_continue);
+        assert_eq!(err.user_message(), expected_msg);
+        assert_eq!(err.to_string(), expected_display);
+    }
+}
+#[test]
+fn test_connection_cache_expiry_and_retry() {
+    let fresh_err: ConnectionCache<String> = ConnectionCache::new(Err(String::from("refused")));
+    assert!(!fresh_err.is_expired(Duration::from_secs(60)));
+    assert!(!fresh_err.should_retry(Duration::from_secs(60)));
+    assert!(fresh_err.is_expired(Duration::from_nanos(0)));
+    assert!(fresh_err.should_retry(Duration::from_nanos(0)));
+    let ok_cache: ConnectionCache<String> = ConnectionCache::new(Ok(String::from("connected")));
+    assert!(!ok_cache.should_retry(Duration::from_nanos(0)));
     assert_eq!(
-        PluginType::from_str("MySQL").expect("mysql parses"),
-        PluginType::MySQL
-    );
-    assert_eq!(
-        PluginType::from_str("PostgreSQL").expect("postgresql parses"),
-        PluginType::PostgreSQL
-    );
-    assert_eq!(
-        PluginType::from_str("Redis").expect("redis parses"),
-        PluginType::Redis
-    );
-}
-#[test]
-fn test_auto_creation_config_is_constructible() {
-    let config: PluginAutoCreationConfig = AutoCreationConfig::for_plugin("MySQL");
-    assert!(
-        config.is_plugin_enabled(),
-        "the built config must be usable"
-    );
-    assert_eq!(
-        AutoCreationConfig::for_plugin("Redis")
-            .get_plugin_name()
-            .as_str(),
-        "Redis"
-    );
-}
-#[test]
-fn test_file_logger_zero_limit_is_disable() {
-    let logger: FileLogger = FileLogger::new("./logs", 0);
-    assert!(logger.is_disable());
-    assert!(!logger.is_enable());
-}
-#[test]
-fn test_file_logger_non_zero_limit_is_enable() {
-    let logger: FileLogger = FileLogger::new("./logs", 1024);
-    assert!(logger.is_enable());
-    assert!(!logger.is_disable());
-}
-#[test]
-fn test_file_logger_new_keeps_path_and_limit() {
-    let logger: FileLogger = FileLogger::new("/var/log/app", 2048);
-    assert_eq!(logger.get_path().as_str(), "/var/log/app");
-    assert_eq!(logger.get_limit_file_size(), 2048);
-    assert_eq!(logger.get_trace_dir().as_str(), "trace");
-    assert_eq!(logger.get_error_dir().as_str(), "error");
-}
-#[test]
-fn test_file_logger_default_uses_default_dir() {
-    assert_eq!(FileLogger::default().get_path().as_str(), "./logs");
-}
-#[test]
-fn test_common_log_prefixes_and_terminates_each_line() {
-    let logged: String = common_log("first\nsecond");
-    let lines: Vec<&str> = logged.lines().collect();
-    assert_eq!(lines.len(), 2);
-    assert!(lines[0].ends_with(" first"));
-    assert!(lines[1].ends_with(" second"));
-    assert!(logged.ends_with('\n'), "every line must be terminated");
-}
-#[test]
-fn test_common_log_of_empty_is_empty() {
-    assert!(common_log("").is_empty());
-}
-#[test]
-fn test_log_handler_matches_common_log() {
-    assert_eq!(log_handler("payload"), common_log("payload"));
-}
-#[test]
-fn test_fresh_connection_cache_is_not_expired() {
-    let cache: ConnectionCache<String> = ConnectionCache::new(Err(String::from("refused")));
-    assert!(!cache.is_expired(Duration::from_secs(60)));
-    assert!(!cache.should_retry(Duration::from_secs(60)));
-}
-#[test]
-fn test_expired_failure_is_retryable() {
-    let cache: ConnectionCache<String> = ConnectionCache::new(Err(String::from("refused")));
-    assert!(cache.is_expired(Duration::from_nanos(0)));
-    assert!(cache.should_retry(Duration::from_nanos(0)));
-}
-#[test]
-fn test_cached_success_is_never_retryable() {
-    let cache: ConnectionCache<String> = ConnectionCache::new(Ok(String::from("connected")));
-    assert!(!cache.should_retry(Duration::from_nanos(0)));
-    assert_eq!(
-        cache
-            .try_get_result()
-            .clone()
-            .expect("the cached success must be readable"),
+        ok_cache.try_get_result().clone().expect("cached success"),
         String::from("connected")
     );
+}
+#[tokio::test]
+async fn test_database_plugin_timeout_and_retry_env_parsing() {
+    let _lock: RwLockWriteGuard<'_, ()> = env_async_lock().write().await;
+    ensure_global_env_loaded();
+    let prev_timeout: Option<String> = var(ENV_KEY_DB_CONNECTION_TIMEOUT_MILLIS).ok();
+    let prev_retry: Option<String> = var(ENV_KEY_DB_RETRY_INTERVAL_MILLIS).ok();
+    unsafe {
+        set_var(ENV_KEY_DB_CONNECTION_TIMEOUT_MILLIS, "250");
+        set_var(ENV_KEY_DB_RETRY_INTERVAL_MILLIS, "75");
+    }
+    assert_eq!(
+        DatabasePlugin::get_connection_timeout_duration(),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        DatabasePlugin::get_retry_duration(),
+        Duration::from_millis(75)
+    );
+    unsafe {
+        set_var(ENV_KEY_DB_CONNECTION_TIMEOUT_MILLIS, "not-a-number");
+        set_var(ENV_KEY_DB_RETRY_INTERVAL_MILLIS, "not-a-number");
+    }
+    let bad_timeout: Result<Duration, Box<dyn Any + Send>> =
+        catch_unwind(DatabasePlugin::get_connection_timeout_duration);
+    assert!(bad_timeout.is_err());
+    let bad_retry: Result<Duration, Box<dyn Any + Send>> =
+        catch_unwind(DatabasePlugin::get_retry_duration);
+    assert!(bad_retry.is_err());
+    unsafe {
+        match prev_timeout {
+            Some(val) => set_var(ENV_KEY_DB_CONNECTION_TIMEOUT_MILLIS, val),
+            None => remove_var(ENV_KEY_DB_CONNECTION_TIMEOUT_MILLIS),
+        }
+        match prev_retry {
+            Some(val) => set_var(ENV_KEY_DB_RETRY_INTERVAL_MILLIS, val),
+            None => remove_var(ENV_KEY_DB_RETRY_INTERVAL_MILLIS),
+        }
+    }
+}
+#[tokio::test]
+async fn test_auto_creation_logger_methods() {
+    AutoCreationLogger::log_auto_creation_start(PluginType::MySQL, "app_db").await;
+    let ok_res: AutoCreationResult = AutoCreationResult::default();
+    AutoCreationLogger::log_auto_creation_complete(PluginType::PostgreSQL, &ok_res).await;
+    let mut warn_res: AutoCreationResult = AutoCreationResult::default();
+    warn_res.set_errors(vec![String::from("warn1"), String::from("warn2")]);
+    AutoCreationLogger::log_auto_creation_complete(PluginType::Redis, &warn_res).await;
+    let err: AutoCreationError = AutoCreationError::Timeout(String::from("slow"));
+    AutoCreationLogger::log_auto_creation_error(&err, "probe", PluginType::MySQL, Some("db")).await;
+    AutoCreationLogger::log_auto_creation_error(&err, "probe", PluginType::MySQL, None).await;
+    AutoCreationLogger::log_connection_verification(PluginType::PostgreSQL, "db", true, None).await;
+    AutoCreationLogger::log_connection_verification(
+        PluginType::PostgreSQL,
+        "db",
+        false,
+        Some("boom"),
+    )
+    .await;
+    AutoCreationLogger::log_connection_verification(PluginType::PostgreSQL, "db", false, None)
+        .await;
+    AutoCreationLogger::log_database_created("db", PluginType::MySQL).await;
+    AutoCreationLogger::log_database_exists("db", PluginType::PostgreSQL).await;
+    AutoCreationLogger::log_table_created("users", "db", PluginType::MySQL).await;
+    AutoCreationLogger::log_table_exists("users", "db", PluginType::PostgreSQL).await;
+    AutoCreationLogger::log_tables_created(&[], "db", PluginType::Redis).await;
+    let created: Vec<String> = vec![String::from("users"), String::from("posts")];
+    AutoCreationLogger::log_tables_created(&created, "db", PluginType::MySQL).await;
+}
+```
+# Path: hyperlane-quick-start/plugin/tests/process/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/plugin/tests/process/fn.rs
+```rust
+use super::*;
+#[tokio::test]
+async fn test_process_plugin_create_stop_restart_and_invalid() {
+    if var("HQS_PROCESS_SUBPROC").is_ok() {
+        return;
+    }
+    let exe: PathBuf = current_exe().expect("current exe");
+    let temp_dir: TempDir = TempDir::new().expect("temp dir");
+    let pid_path: String = temp_dir
+        .path()
+        .join("test.pid")
+        .to_string_lossy()
+        .to_string();
+    let stop_out: Output = Command::new(&exe)
+        .arg("stop")
+        .env("HQS_PROCESS_SUBPROC", "stop")
+        .env("HQS_PROCESS_PID", &pid_path)
+        .output()
+        .expect("spawn stop");
+    assert!(stop_out.status.success(), "{stop_out:?}");
+    let restart_out: Output = Command::new(&exe)
+        .arg("restart")
+        .env("HQS_PROCESS_SUBPROC", "restart")
+        .env("HQS_PROCESS_PID", &pid_path)
+        .output()
+        .expect("spawn restart");
+    assert!(restart_out.status.success(), "{restart_out:?}");
+    let invalid_out: Output = Command::new(&exe)
+        .arg("process_subproc_invalid_cmd")
+        .env("HQS_PROCESS_SUBPROC", "invalid")
+        .env("HQS_PROCESS_PID", &pid_path)
+        .output()
+        .expect("spawn invalid");
+    assert!(invalid_out.status.success(), "{invalid_out:?}");
+    if args().count() < 2 {
+        let called: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let flag: Arc<AtomicBool> = called.clone();
+        ProcessPlugin::create(&pid_path, move || {
+            let inner: Arc<AtomicBool> = flag.clone();
+            async move {
+                inner.store(true, Ordering::SeqCst);
+            }
+        })
+        .await;
+        assert!(called.load(Ordering::SeqCst));
+    }
+}
+#[tokio::test]
+async fn stop() {
+    if var("HQS_PROCESS_SUBPROC").as_deref() != Ok("stop") {
+        return;
+    }
+    let pid_path: String = var("HQS_PROCESS_PID").expect("pid path");
+    ProcessPlugin::create(&pid_path, || async {}).await;
+}
+#[tokio::test]
+async fn restart() {
+    if var("HQS_PROCESS_SUBPROC").as_deref() != Ok("restart") {
+        return;
+    }
+    let pid_path: String = var("HQS_PROCESS_PID").expect("pid path");
+    let called: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let flag: Arc<AtomicBool> = called.clone();
+    ProcessPlugin::create(&pid_path, move || {
+        let inner: Arc<AtomicBool> = flag.clone();
+        async move {
+            inner.store(true, Ordering::SeqCst);
+        }
+    })
+    .await;
+    assert!(called.load(Ordering::SeqCst));
+}
+#[tokio::test]
+async fn process_subproc_invalid_cmd() {
+    if var("HQS_PROCESS_SUBPROC").as_deref() != Ok("invalid") {
+        return;
+    }
+    let pid_path: String = var("HQS_PROCESS_PID").expect("pid path");
+    ProcessPlugin::create(&pid_path, || async {}).await;
+}
+```
+# Path: hyperlane-quick-start/plugin/tests/shutdown/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/plugin/tests/shutdown/fn.rs
+```rust
+use super::*;
+#[tokio::test]
+async fn test_shutdown_plugin_default_and_custom_hook() {
+    let default_hook: Arc<dyn FutureFn<()>> = ShutdownPlugin::get_init();
+    default_hook().await;
+    let invoked: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let invoked_clone: Arc<AtomicBool> = invoked.clone();
+    let custom_hook: Arc<dyn FutureFn<()>> = Arc::new(move || {
+        let flag: Arc<AtomicBool> = invoked_clone.clone();
+        Box::pin(async move {
+            flag.store(true, Ordering::SeqCst);
+        })
+    });
+    ShutdownPlugin::set(&custom_hook);
+    let stored: &'static Arc<dyn FutureFn<()>> = ShutdownPlugin::get_or_init();
+    stored().await;
+    assert!(invoked.load(Ordering::SeqCst));
+}
+```
+# Path: hyperlane-quick-start/plugin/tests/env/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/plugin/tests/env/fn.rs
+```rust
+use super::*;
+struct EnvSandbox {
+    previous_cwd: PathBuf,
+    saved_vars: Vec<(String, Option<String>)>,
+}
+const ALL_ENV_KEYS: [&str; 19] = [
+    ENV_KEY_DB_CONNECTION_TIMEOUT_MILLIS,
+    ENV_KEY_DB_RETRY_INTERVAL_MILLIS,
+    ENV_KEY_MYSQL,
+    ENV_KEY_POSTGRESQL,
+    ENV_KEY_REDIS,
+    ENV_KEY_GPT_API_URL,
+    ENV_KEY_GPT_MODEL,
+    ENV_KEY_SERVER_PORT,
+    ENV_KEY_SERVER_HOST,
+    ENV_KEY_SERVER_BUFFER,
+    ENV_KEY_SERVER_LOG_SIZE,
+    ENV_KEY_SERVER_LOG_DIR,
+    ENV_KEY_SERVER_INNER_PRINT,
+    ENV_KEY_SERVER_INNER_LOG,
+    ENV_KEY_SERVER_NODELAY,
+    ENV_KEY_SERVER_TTI,
+    ENV_KEY_SERVER_PID_FILE_PATH,
+    ENV_KEY_SERVER_REQUEST_HTTP_READ_TIMEOUT_MS,
+    ENV_KEY_SERVER_REQUEST_MAX_BODY_SIZE,
+];
+impl EnvSandbox {
+    fn enter(dir: &Path) -> Self {
+        let previous_cwd: PathBuf = current_dir().expect("cwd");
+        let mut saved_vars: Vec<(String, Option<String>)> = Vec::new();
+        for key in ALL_ENV_KEYS {
+            saved_vars.push((key.to_string(), var(key).ok()));
+            unsafe {
+                remove_var(key);
+            }
+        }
+        set_current_dir(dir).expect("set cwd");
+        Self {
+            previous_cwd,
+            saved_vars,
+        }
+    }
+    fn clear_all(&self) {
+        for key in ALL_ENV_KEYS {
+            unsafe {
+                remove_var(key);
+            }
+        }
+    }
+}
+impl Drop for EnvSandbox {
+    fn drop(&mut self) {
+        let _: Result<(), io::Error> = set_current_dir(&self.previous_cwd);
+        for (key, value) in &self.saved_vars {
+            unsafe {
+                match value {
+                    Some(v) => set_var(key, v),
+                    None => remove_var(key),
+                }
+            }
+        }
+    }
+}
+fn env_dir_rel() -> &'static str {
+    if cfg!(debug_assertions) {
+        "resources/env/dev"
+    } else {
+        "resources/env/release"
+    }
+}
+fn docker_dir_rel() -> &'static str {
+    if cfg!(debug_assertions) {
+        "resources/docker/dev"
+    } else {
+        "resources/docker/release"
+    }
+}
+fn write_env_file(root: &Path, content: &str) {
+    let dir: PathBuf = root.join(env_dir_rel());
+    create_dir_all(&dir).expect("create env dir");
+    write(dir.join("server.env"), content).expect("write server.env");
+}
+fn write_docker_file(root: &Path, content: &str) {
+    let dir: PathBuf = root.join(docker_dir_rel());
+    create_dir_all(&dir).expect("create docker dir");
+    write(dir.join("server_docker_compose.yml"), content).expect("write compose");
+}
+fn base_valid_env(inner_print: &str, inner_log: &str, nodelay: &str, zero_ports: bool) -> String {
+    let mysql_port: u16 = if zero_ports { 0 } else { 3307 };
+    let pg_port: u16 = if zero_ports { 0 } else { 5433 };
+    let redis_port: u16 = if zero_ports { 0 } else { 6380 };
+    let gpt_url: &str = "api.example.com";
+    format!(
+        "DB_CONNECTION_TIMEOUT_MILLIS=200\n\
+DB_RETRY_INTERVAL_MILLIS=50\n\
+GPT_API_URL={gpt_url}\n\
+GPT_MODEL=gpt-test\n\
+MYSQL='[{{\"name\":\"mysql_default\",\"host\":\"127.0.0.1\",\"port\":{mysql_port},\"database\":\"app_mysql\",\"username\":\"u1\",\"password\":\"p1\"}}]'\n\
+POSTGRESQL='[{{\"name\":\"postgres_default\",\"host\":\"127.0.0.1\",\"port\":{pg_port},\"database\":\"app_pg\",\"username\":\"u2\",\"password\":\"p2\"}}]'\n\
+REDIS='[{{\"name\":\"redis_default\",\"host\":\"127.0.0.1\",\"port\":{redis_port},\"username\":\"ruser\",\"password\":\"p3\"}}]'\n\
+SERVER_PORT=8080\n\
+SERVER_HOST=127.0.0.1\n\
+SERVER_BUFFER=8192\n\
+SERVER_LOG_SIZE=1024\n\
+SERVER_LOG_DIR=./tmp_logs\n\
+SERVER_INNER_PRINT={inner_print}\n\
+SERVER_INNER_LOG={inner_log}\n\
+SERVER_NODELAY={nodelay}\n\
+SERVER_TTI=120\n\
+SERVER_PID_FILE_PATH=./tmp.pid\n\
+SERVER_REQUEST_HTTP_READ_TIMEOUT_MS=5000\n\
+SERVER_REQUEST_MAX_BODY_SIZE=65536\n"
+    )
+}
+#[test]
+fn test_instance_connection_urls_and_env_config_lookups() {
+    let mut mysql: MySqlInstanceConfig = MySqlInstanceConfig::default();
+    mysql
+        .set_name(String::from("m1"))
+        .set_host(String::from("127.0.0.1"))
+        .set_port(3306)
+        .set_database(String::from("shop"))
+        .set_username(String::from("root"))
+        .set_password(String::from("secret"));
+    assert_eq!(
+        mysql.get_connection_url(),
+#[tokio::test]
+async fn test_env_config_load_success_docker_compose_and_error_paths() {
+    let _lock: RwLockWriteGuard<'_, ()> = env_async_lock().write().await;
+    ensure_global_env_loaded();
+    let temp: TempDir = TempDir::new().expect("temp dir");
+    let sandbox: EnvSandbox = EnvSandbox::enter(temp.path());
+    assert!(EnvConfig::load().is_err());
+    write_env_file(temp.path(), &base_valid_env("true", "false", "1", false));
+    sandbox.clear_all();
+    let explicit: EnvConfig = EnvConfig::load().expect("explicit load");
+    assert_eq!(explicit.get_mysql_instances()[0].get_port(), 3307);
+    assert_eq!(explicit.get_postgresql_instances()[0].get_port(), 5433);
+    assert_eq!(explicit.get_redis_instances()[0].get_port(), 6380);
+    assert!(explicit.get_server_inner_print());
+    assert!(!explicit.get_server_inner_log());
+    assert_eq!(explicit.get_server_nodelay(), Some(true));
+    write_env_file(temp.path(), &base_valid_env("0", "1", "false", true));
+    sandbox.clear_all();
+    let fallback_defaults: EnvConfig = EnvConfig::load().expect("default port fallback");
+    assert_eq!(fallback_defaults.get_mysql_instances()[0].get_port(), 3306);
+    assert_eq!(
+        fallback_defaults.get_postgresql_instances()[0].get_port(),
+        5432
+    );
+    assert_eq!(fallback_defaults.get_redis_instances()[0].get_port(), 6379);
+    assert!(!fallback_defaults.get_server_inner_print());
+    assert!(fallback_defaults.get_server_inner_log());
+    assert_eq!(fallback_defaults.get_server_nodelay(), Some(false));
+    write_docker_file(temp.path(), "not: [valid: yaml");
+    sandbox.clear_all();
+    let bad_yaml: EnvConfig = EnvConfig::load().expect("invalid yaml falls back");
+    assert_eq!(bad_yaml.get_mysql_instances()[0].get_port(), 3306);
+    let compose_yaml: &str = concat!(
+        "services:\n",
+        "  mysql:\n",
+        "    environment:\n",
+        "      MYSQL_DATABASE: comp_my\n",
+        "      MYSQL_USER: comp_mu\n",
+        "      MYSQL_PASSWORD: comp_mp\n",
+        "    ports:\n",
+        "      - '13306:3306'\n",
+        "  postgresql:\n",
+        "    environment:\n",
+        "      POSTGRES_DB: comp_pg\n",
+        "      POSTGRES_USER: comp_pu\n",
+        "      POSTGRES_PASSWORD: comp_pp\n",
+        "    ports:\n",
+        "      - '15432:5432'\n",
+        "  redis:\n",
+        "    command: redis-server --requirepass comp_rp\n",
+        "    ports:\n",
+        "      - '16379:6379'\n",
+    );
+    write_docker_file(temp.path(), compose_yaml);
+    sandbox.clear_all();
+    let from_compose: EnvConfig = EnvConfig::load().expect("compose port merge");
+    assert_eq!(from_compose.get_mysql_instances()[0].get_port(), 13306);
+    assert_eq!(from_compose.get_postgresql_instances()[0].get_port(), 15432);
+    assert_eq!(from_compose.get_redis_instances()[0].get_port(), 16379);
+    let error_cases: [&str; 13] = [
+        "",
+        "MYSQL=invalid_json\n",
+        "MYSQL='[]'\n",
+        "MYSQL='[]'\nPOSTGRESQL=invalid_json\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS=invalid_json\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=bad\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\nSERVER_PORT=bad\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\nSERVER_PORT=80\nSERVER_HOST=127.0.0.1\nSERVER_BUFFER=bad\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\nSERVER_PORT=80\nSERVER_HOST=127.0.0.1\nSERVER_BUFFER=1\nSERVER_LOG_SIZE=1\nSERVER_LOG_DIR=.\nSERVER_INNER_PRINT=maybe\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\nSERVER_PORT=80\nSERVER_HOST=127.0.0.1\nSERVER_BUFFER=1\nSERVER_LOG_SIZE=1\nSERVER_LOG_DIR=.\nSERVER_INNER_PRINT=true\nSERVER_INNER_LOG=true\nSERVER_NODELAY=true\nSERVER_TTI=bad\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\nSERVER_PORT=80\n",
+    ];
+    for case in error_cases {
+        write_env_file(temp.path(), case);
+        sandbox.clear_all();
+        assert!(
+            EnvConfig::load().is_err(),
+            "expected error for case: {case}"
+        );
+    }
+    let missing_cases: [&str; 4] = [
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\nSERVER_PORT=80\nSERVER_HOST=127.0.0.1\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\nSERVER_PORT=80\nSERVER_HOST=127.0.0.1\nSERVER_BUFFER=1\nSERVER_LOG_SIZE=1\nSERVER_LOG_DIR=.\n",
+        "MYSQL='[]'\nPOSTGRESQL='[]'\nREDIS='[]'\nDB_CONNECTION_TIMEOUT_MILLIS=1\nDB_RETRY_INTERVAL_MILLIS=1\nSERVER_PORT=80\nSERVER_HOST=127.0.0.1\nSERVER_BUFFER=1\nSERVER_LOG_SIZE=1\nSERVER_LOG_DIR=.\nSERVER_INNER_PRINT=true\nSERVER_INNER_LOG=true\nSERVER_NODELAY=true\n",
+    ];
+    for case in missing_cases {
+        write_env_file(temp.path(), case);
+        sandbox.clear_all();
+        assert!(
+            EnvConfig::load().is_err(),
+            "expected missing error for case"
+        );
+    }
+    write_env_file(temp.path(), &base_valid_env("true", "false", "1", false));
+    sandbox.clear_all();
+    assert_eq!(
+        EnvPlugin::try_load_config().expect_err("second load fails"),
+        GLOBAL_ENV_INIT_ERROR
+    );
+    EnvConfig::log_config();
+    assert!(AutoCreationConfig::validate().is_ok());
+    assert_eq!(
+        AutoCreationConfig::for_plugin("MySQL").get_database_name(),
+        "app_mysql"
+    );
+    assert_eq!(
+        AutoCreationConfig::for_plugin("PostgreSQL").get_database_name(),
+        "app_pg"
+    );
+    assert_eq!(
+        AutoCreationConfig::for_plugin("Redis").get_database_name(),
+        DEFAULT_REDIS_DATABASE_NAME
+    );
+    assert_eq!(
+        AutoCreationConfig::for_plugin("Other").get_database_name(),
+        UNKNOWN_DATABASE_NAME
+    );
+    assert!(
+        AutoCreationConfig::for_plugin("MySQL")
+            .get_connection_info()
+            .contains("app_mysql")
+    );
+    assert!(
+        AutoCreationConfig::for_plugin("PostgreSQL")
+            .get_connection_info()
+            .contains("app_pg")
+    );
+    assert!(
+        AutoCreationConfig::for_plugin("Redis")
+            .get_connection_info()
+            .contains("127.0.0.1:")
+    );
+    assert_eq!(
+        AutoCreationConfig::for_plugin("Other").get_connection_info(),
+        UNKNOWN_DATABASE_NAME
+    );
+    assert!(DatabasePlugin::initialize_auto_creation().await.is_err());
+}
+```
+# Path: hyperlane-quick-start/plugin/tests/mysql/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/plugin/tests/mysql/fn.rs
+```rust
+use super::*;
+fn mysql_instance(name: &str, port: u16) -> MySqlInstanceConfig {
+    let mut cfg: MySqlInstanceConfig = MySqlInstanceConfig::default();
+    cfg.set_name(name.to_string())
+        .set_host(String::from("127.0.0.1"))
+        .set_port(usize::from(port))
+        .set_database(String::from("app_mysql"))
+        .set_username(String::from("myuser"))
+        .set_password(String::from("mypass"));
+    cfg
+}
+fn sample_mysql_schema() -> DatabaseSchema {
+    DatabaseSchema::default()
+        .add_table(TableSchema::new(
+            vec![],
+            String::from("users"),
+            String::from("CREATE TABLE users (id INT);"),
+        ))
+        .add_index(String::from("CREATE INDEX idx_users ON users(id);"))
+        .add_constraint(String::from(
+            "ALTER TABLE users ADD CONSTRAINT uq UNIQUE(id);",
+        ))
+        .add_init_data(String::from("INSERT INTO users VALUES (1);"))
+}
+#[tokio::test]
+async fn test_mysql_plugin_basics_auto_creation_and_cache() {
+    let _guard: RwLockReadGuard<'_, ()> = read_env_guard().await;
+    assert_eq!(MySqlPlugin::plugin_type(), PluginType::MySQL);
+    let _cache_ref: &'static RwLock<HashMap<String, ConnectionCache<DatabaseConnection>>> =
+        MySqlPlugin::get_or_init();
+    let _default_ac: MySqlAutoCreation = MySqlAutoCreation::default();
+    let cfg: MySqlInstanceConfig = mysql_instance("my_test", free_closed_port());
+    let creator_plain: MySqlAutoCreation = MySqlAutoCreation::new(cfg.clone());
+    assert!(creator_plain.create_database_if_not_exists().await.is_err());
+    assert!(creator_plain.create_tables_if_not_exist().await.is_err());
+    assert!(creator_plain.init_data().await.is_err());
+    assert!(creator_plain.verify_connection().await.is_err());
+    let creator_schema: MySqlAutoCreation =
+        MySqlAutoCreation::with_schema(cfg.clone(), sample_mysql_schema());
+    assert!(creator_schema.verify_connection().await.is_err());
+    let res_no_schema: Result<AutoCreationResult, AutoCreationError> =
+        MySqlPlugin::perform_auto_creation(&cfg, None).await;
+    assert!(matches!(
+        res_no_schema,
+        Err(AutoCreationError::ConnectionFailed(_))
+    ));
+    let res_with_schema: Result<AutoCreationResult, AutoCreationError> =
+        MySqlPlugin::perform_auto_creation(&cfg, Some(sample_mysql_schema())).await;
+    assert!(matches!(
+        res_with_schema,
+        Err(AutoCreationError::ConnectionFailed(_))
+    ));
+    let missing_conn: Result<DatabaseConnection, String> =
+        MySqlPlugin::get_connection("my_does_not_exist", None).await;
+    assert!(missing_conn.is_err());
+    let cached_missing: Result<DatabaseConnection, String> =
+        MySqlPlugin::get_connection("my_does_not_exist", None).await;
+    assert!(cached_missing.is_err());
+    sleep(Duration::from_millis(70)).await;
+    let retried_missing: Result<DatabaseConnection, String> =
+        MySqlPlugin::get_connection("my_does_not_exist", None).await;
+    assert!(retried_missing.is_err());
+    let default_conn: Result<DatabaseConnection, String> =
+        MySqlPlugin::connection_db(DEFAULT_MYSQL_INSTANCE_NAME, None).await;
+    assert!(default_conn.is_err());
+}
+```
+# Path: hyperlane-quick-start/plugin/tests/redis/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane-quick-start/plugin/tests/redis/fn.rs
+```rust
+use super::*;
+#[derive(Clone, Copy)]
+enum MockRedisMode {
+    HealthyFresh,
+    HealthyExisting,
+    BadPong,
+    PingError,
+    InfoError,
+    ExistsError,
+    SetErrorFirst,
+    SetErrorSecond,
+    AuthError,
+    GenericAuthError,
+    Hang,
+}
+struct MockRedisServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+impl Drop for MockRedisServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _: Result<net::TcpStream, io::Error> =
+            net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.handle.take() {
+            let _: Result<(), Box<dyn Any + Send>> = handle.join();
+        }
+    }
+}
+fn read_resp_command(reader: &mut io::BufReader<net::TcpStream>) -> Option<Vec<String>> {
+    let mut header: String = String::new();
+    let n: usize = reader.read_line(&mut header).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let trimmed: &str = header.trim();
+    if let Some(count_str) = trimmed.strip_prefix('*') {
+        let count: usize = count_str.parse::<usize>().ok()?;
+        let mut parts: Vec<String> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut len_line: String = String::new();
+            let read_len: usize = reader.read_line(&mut len_line).ok()?;
+            if read_len == 0 {
+                return None;
+            }
+            let bulk_len: usize = len_line.trim().strip_prefix('$')?.parse::<usize>().ok()?;
+            let mut buf: Vec<u8> = vec![0u8; bulk_len + 2];
+            reader.read_exact(&mut buf).ok()?;
+            parts.push(String::from_utf8_lossy(&buf[..bulk_len]).to_string());
+        }
+        Some(parts)
+    } else {
+        Some(
+            trimmed
+                .split_whitespace()
+                .map(|part: &str| part.to_string())
+                .collect(),
+        )
+    }
+}
+fn handle_mock_redis_client(socket: net::TcpStream, mode: MockRedisMode) {
+    let _: Result<(), io::Error> = socket.set_read_timeout(Some(Duration::from_millis(500)));
+    if matches!(mode, MockRedisMode::Hang) {
+        thread::sleep(Duration::from_millis(350));
+        return;
+    }
+    let mut reader: io::BufReader<net::TcpStream> = io::BufReader::new(socket);
+    let mut set_count: usize = 0;
+    while let Some(cmd) = read_resp_command(&mut reader) {
+        if cmd.is_empty() {
+            continue;
+        }
+        let op: String = cmd[0].to_ascii_uppercase();
+        let reply: Vec<u8> = match op.as_str() {
+            "AUTH" => match mode {
+                MockRedisMode::AuthError => b"-NOAUTH authentication failed\r\n".to_vec(),
+                MockRedisMode::GenericAuthError => b"-ERR generic auth error\r\n".to_vec(),
+                _ => b"+OK\r\n".to_vec(),
+            },
+            "PING" => match mode {
+                MockRedisMode::BadPong => b"+NOT_PONG\r\n".to_vec(),
+                MockRedisMode::PingError => b"-ERR ping failed\r\n".to_vec(),
+                MockRedisMode::AuthError => b"-NOAUTH authentication failed\r\n".to_vec(),
+                _ => b"+PONG\r\n".to_vec(),
+            },
+            "INFO" => match mode {
+                MockRedisMode::InfoError => b"-ERR info failed\r\n".to_vec(),
+                _ => {
+                    let payload: &str = "redis_version:7.2.0\r\n";
+                    format!("${}\r\n{payload}\r\n", payload.len()).into_bytes()
+                }
+            },
+            "EXISTS" => match mode {
+                MockRedisMode::ExistsError => b"-ERR exists failed\r\n".to_vec(),
+                MockRedisMode::HealthyExisting => b":1\r\n".to_vec(),
+                _ => b":0\r\n".to_vec(),
+            },
+            "SET" => {
+                set_count += 1;
+                match mode {
+                    MockRedisMode::SetErrorFirst if set_count == 1 => {
+                        b"-ERR set1 failed\r\n".to_vec()
+                    }
+                    MockRedisMode::SetErrorSecond if set_count == 2 => {
+                        b"-ERR set2 failed\r\n".to_vec()
+                    }
+                    _ => b"+OK\r\n".to_vec(),
+                }
+            }
+            _ => b"+OK\r\n".to_vec(),
+        };
+        if reader.get_mut().write_all(&reply).is_err() {
+            break;
+        }
+    }
+}
+fn spawn_mock_redis_on(listener: net::TcpListener, mode: MockRedisMode) -> MockRedisServer {
+    let port: u16 = listener.local_addr().expect("addr").port();
+    let stop: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let stop_flag: Arc<AtomicBool> = stop.clone();
+    let handle: thread::JoinHandle<()> = thread::spawn(move || {
+        let mut children: Vec<thread::JoinHandle<()>> = Vec::new();
+        while !stop_flag.load(Ordering::SeqCst) {
+            let accepted: Result<(net::TcpStream, SocketAddr), io::Error> = listener.accept();
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok((socket, _)) = accepted {
+                children.push(thread::spawn(move || {
+                    handle_mock_redis_client(socket, mode);
+                }));
+            }
+        }
+        for child in children {
+            let _: Result<(), Box<dyn Any + Send>> = child.join();
+        }
+    });
+    MockRedisServer {
+        port,
+        stop,
+        handle: Some(handle),
+    }
+}
+fn spawn_mock_redis(mode: MockRedisMode) -> MockRedisServer {
+    let listener: net::TcpListener = net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    spawn_mock_redis_on(listener, mode)
+}
+fn redis_instance(name: &str, port: u16, password: &str) -> RedisInstanceConfig {
+    let mut cfg: RedisInstanceConfig = RedisInstanceConfig::default();
+    cfg.set_name(name.to_string())
+        .set_host(String::from("127.0.0.1"))
+        .set_port(usize::from(port))
+        .set_username(String::new())
+        .set_password(password.to_string());
+    cfg
+}
+#[tokio::test]
+async fn test_redis_plugin_basics_and_healthy_auto_creation() {
+    let _guard: RwLockReadGuard<'_, ()> = read_env_guard().await;
+    assert_eq!(RedisPlugin::plugin_type(), PluginType::Redis);
+    let _cache_ref: &'static RwLock<RedisConnectionMap> = RedisPlugin::get_or_init();
+    let _default_ac: RedisAutoCreation = RedisAutoCreation::default();
+    let fresh_server: MockRedisServer = spawn_mock_redis(MockRedisMode::HealthyFresh);
+    let fresh_cfg: RedisInstanceConfig = redis_instance("redis_fresh", fresh_server.port, "secret");
+    let fresh_res: AutoCreationResult =
+        RedisPlugin::perform_auto_creation(&fresh_cfg, Some(DatabaseSchema::default()))
+            .await
+            .expect("fresh redis auto creation");
+    assert!(!fresh_res.get_database_created());
+    assert_eq!(fresh_res.get_tables_created().len(), 2);
+    assert!(!fresh_res.has_errors());
+    let creator: RedisAutoCreation = RedisAutoCreation::new(fresh_cfg.clone());
+    assert!(creator.init_data().await.is_ok());
+    let existing_server: MockRedisServer = spawn_mock_redis(MockRedisMode::HealthyExisting);
+    let existing_cfg: RedisInstanceConfig =
+        redis_instance("redis_existing", existing_server.port, "secret");
+    let existing_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&existing_cfg, None)
+        .await
+        .expect("existing redis auto creation");
+    assert!(existing_res.get_tables_created().is_empty());
+    assert!(!existing_res.has_errors());
+}
+#[tokio::test]
+async fn test_redis_auto_creation_error_and_timeout_branches() {
+    let _guard: RwLockReadGuard<'_, ()> = read_env_guard().await;
+    let closed_port: u16 = free_closed_port();
+    let closed_cfg: RedisInstanceConfig = redis_instance("redis_closed", closed_port, "secret");
+    let closed_err: AutoCreationError = RedisPlugin::perform_auto_creation(&closed_cfg, None)
+        .await
+        .expect_err("closed port fails");
+    assert!(matches!(closed_err, AutoCreationError::ConnectionFailed(_)));
+    let bad_pong: MockRedisServer = spawn_mock_redis(MockRedisMode::BadPong);
+    let bad_pong_cfg: RedisInstanceConfig = redis_instance("redis_pong", bad_pong.port, "secret");
+    assert!(
+        RedisPlugin::perform_auto_creation(&bad_pong_cfg, None)
+            .await
+            .is_err()
+    );
+    let ping_err: MockRedisServer = spawn_mock_redis(MockRedisMode::PingError);
+    let ping_err_cfg: RedisInstanceConfig = redis_instance("redis_ping", ping_err.port, "secret");
+    assert!(
+        RedisPlugin::perform_auto_creation(&ping_err_cfg, None)
+            .await
+            .is_err()
+    );
+    let auth_err: MockRedisServer = spawn_mock_redis(MockRedisMode::AuthError);
+    let auth_cfg: RedisInstanceConfig = redis_instance("redis_auth", auth_err.port, "secret");
+    let auth_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&auth_cfg, None)
+        .await
+        .expect("auth error continues with recorded errors");
+    assert!(auth_res.has_errors());
+    let gen_auth_err: MockRedisServer = spawn_mock_redis(MockRedisMode::GenericAuthError);
+    let gen_auth_cfg: RedisInstanceConfig =
+        redis_instance("redis_gen_auth", gen_auth_err.port, "secret");
+    let gen_auth_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&gen_auth_cfg, None)
+        .await
+        .expect("generic auth error continues");
+    assert!(gen_auth_res.has_errors());
+    let info_err: MockRedisServer = spawn_mock_redis(MockRedisMode::InfoError);
+    let info_cfg: RedisInstanceConfig = redis_instance("redis_info", info_err.port, "secret");
+    let info_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&info_cfg, None)
+        .await
+        .expect("info error continues");
+    assert!(info_res.has_errors());
+    let exists_err: MockRedisServer = spawn_mock_redis(MockRedisMode::ExistsError);
+    let exists_cfg: RedisInstanceConfig = redis_instance("redis_exists", exists_err.port, "secret");
+    let exists_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&exists_cfg, None)
+        .await
+        .expect("exists error continues");
+    assert!(exists_res.has_errors());
+    let set1_err: MockRedisServer = spawn_mock_redis(MockRedisMode::SetErrorFirst);
+    let set1_cfg: RedisInstanceConfig = redis_instance("redis_set1", set1_err.port, "secret");
+    let set1_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&set1_cfg, None)
+        .await
+        .expect("set1 error continues");
+    assert!(set1_res.has_errors());
+    let set2_err: MockRedisServer = spawn_mock_redis(MockRedisMode::SetErrorSecond);
+    let set2_cfg: RedisInstanceConfig = redis_instance("redis_set2", set2_err.port, "secret");
+    let set2_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&set2_cfg, None)
+        .await
+        .expect("set2 error continues");
+    assert!(set2_res.has_errors());
+    let hang_server: MockRedisServer = spawn_mock_redis(MockRedisMode::Hang);
+    let hang_cfg: RedisInstanceConfig = redis_instance("redis_hang", hang_server.port, "secret");
+    let hang_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&hang_cfg, None)
+        .await
+        .expect("timeout continues");
+    assert!(hang_res.has_errors());
+    let mut bad_url_cfg: RedisInstanceConfig = redis_instance("redis_bad_url", 6379, "secret");
+    bad_url_cfg.set_host(String::from("bad host name"));
+    let bad_url_res: AutoCreationResult = RedisPlugin::perform_auto_creation(&bad_url_cfg, None)
+        .await
+        .expect("invalid url error continues");
+    assert!(bad_url_res.has_errors());
+    let missing_conn: Result<Arc<RwLock<Connection>>, String> =
+        RedisPlugin::get_connection("redis_does_not_exist", None).await;
+    assert!(missing_conn.is_err());
+    let cached_missing: Result<Arc<RwLock<Connection>>, String> =
+        RedisPlugin::get_connection("redis_does_not_exist", None).await;
+    assert!(cached_missing.is_err());
+    sleep(Duration::from_millis(70)).await;
+    let retried_missing: Result<Arc<RwLock<Connection>>, String> =
+        RedisPlugin::get_connection("redis_does_not_exist", None).await;
+    assert!(retried_missing.is_err());
+    let default_conn: Result<Arc<RwLock<Connection>>, String> =
+        RedisPlugin::connection_db(DEFAULT_REDIS_INSTANCE_NAME, None).await;
+    assert!(default_conn.is_err());
+}
+#[tokio::test]
+async fn test_redis_connection_db_live_auth_hang_and_bad_url() {
+    let _guard: RwLockReadGuard<'_, ()> = read_env_guard().await;
+    let live_listener: net::TcpListener = REDIS_LIVE_LISTENER
+        .get()
+        .expect("live listener slot")
+        .lock()
+        .expect("live lock")
+        .take()
+        .expect("live listener");
+    let _live_srv: MockRedisServer =
+        spawn_mock_redis_on(live_listener, MockRedisMode::HealthyFresh);
+    let conn1: Arc<RwLock<Connection>> = RedisPlugin::get_connection("redis_live", None)
+        .await
+        .expect("live redis get_connection");
+    let conn2: Arc<RwLock<Connection>> = RedisPlugin::get_connection("redis_live", None)
+        .await
+        .expect("cached live redis get_connection");
+    assert!(Arc::ptr_eq(&conn1, &conn2));
+    let bad_url_res: Result<Arc<RwLock<Connection>>, String> =
+        RedisPlugin::connection_db("redis_bad_url", None).await;
+    assert!(bad_url_res.is_err());
+    let auth_listener: net::TcpListener = REDIS_AUTH_LISTENER
+        .get()
+        .expect("auth listener slot")
+        .lock()
+        .expect("auth lock")
+        .take()
+        .expect("auth listener");
+    let _auth_srv: MockRedisServer = spawn_mock_redis_on(auth_listener, MockRedisMode::AuthError);
+    let auth_res: Result<Arc<RwLock<Connection>>, String> =
+        RedisPlugin::connection_db("redis_auth", None).await;
+    assert!(auth_res.is_err());
+    let hang_listener: net::TcpListener = REDIS_HANG_LISTENER
+        .get()
+        .expect("hang listener slot")
+        .lock()
+        .expect("hang lock")
+        .take()
+        .expect("hang listener");
+    let _hang_srv: MockRedisServer = spawn_mock_redis_on(hang_listener, MockRedisMode::Hang);
+    let hang_res: Result<Arc<RwLock<Connection>>, String> =
+        RedisPlugin::connection_db("redis_hang", None).await;
+    assert!(hang_res.is_err());
 }
 ```
 # Path: hyperlane-quick-start/plugin/common/mod.rs
