@@ -1,4 +1,4 @@
-<!--2026-12-07 07:07:23-->
+<!--2026-12-08 01:36:23-->
 # Path: hyperlane/AGENTS.md
 # AGENTS.md — Hyperlane Architecture & Standards
 Mandatory architectural, formatting, coverage, verification, and documentation rules for `hyperlane`.
