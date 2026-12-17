@@ -1,4 +1,4 @@
-<!--2026-12-16 23:53:09-->
+<!--2026-12-17 05:11:44-->
 # Path: hyperlane/AGENTS.md
 # AGENTS.md — Hyperlane Architecture & Standards
 Mandatory architectural, formatting, coverage, verification, and documentation rules for `hyperlane`.
@@ -166752,15 +166752,17 @@ docker compose up -d
 ```
 Open `http://127.0.0.1:65002`. The executable entry point wires all bootstrap stages cleanly:
 ```rust
-use hyperlane_bootstrap::{
-    application::{db::DbBootstrap, env::EnvBootstrap, logger::LoggerBootstrap},
-    common::{BootstrapAsyncInit, BootstrapSyncInit},
-    framework::{runtime::RuntimeBootstrap, server::ServerBootstrap},
-};
-use hyperlane_plugin::{
-    common::GetOrInit,
-    env::{EnvConfig, EnvPlugin},
-    process::ProcessPlugin,
+use {
+    hyperlane_bootstrap::{
+        application::{db::DbBootstrap, env::EnvBootstrap, logger::LoggerBootstrap},
+        common::{BootstrapAsyncInit, BootstrapSyncInit},
+        framework::{runtime::RuntimeBootstrap, server::ServerBootstrap},
+    },
+    hyperlane_plugin::{
+        common::GetOrInit,
+        env::{EnvConfig, EnvPlugin},
+        process::ProcessPlugin,
+    },
 };
 fn main() {
     EnvBootstrap::init();
