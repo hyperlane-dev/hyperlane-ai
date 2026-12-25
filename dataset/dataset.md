@@ -1,9 +1,9 @@
-<!--2026-12-25 05:13:00-->
+<!--2026-12-25 13:21:21-->
 # Path: hyperlane/README.md
 <div align="center">
 # Hyperlane
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 40 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 43 Opt-In Zero-Overhead Plugins · Cross-Platform_
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
 [API Docs][api] · [Quick Start](#quick-start) · [Workspace Architecture](#workspace-architecture) · [Plugin Ecosystem](./plugin/README.md) · [Benchmarks](#benchmarks)
@@ -553,6 +553,15 @@ fn gzip_header_flags_and_error_branches_are_covered() {
     let mut bad_isize: Vec<u8> = full_header_gz.clone();
     bad_isize[len_gz - 1] ^= 0xff;
     assert!(Compress::Gzip.decode(&bad_isize, 1024).is_empty());
+    let mut fname_only_gz: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 255];
+    fname_only_gz.extend_from_slice(b"name.txt\0");
+    fname_only_gz.extend_from_slice(&raw_deflate);
+    fname_only_gz.extend_from_slice(&trailer_crc);
+    fname_only_gz.extend_from_slice(&trailer_isize);
+    assert_eq!(
+        Compress::Gzip.decode(&fname_only_gz, 1024).as_ref(),
+        payload
+    );
 }
 #[test]
 fn brotli_allocator_all_types_and_pool_bounds() {
@@ -667,6 +676,30 @@ fn brotli_allocator_all_types_and_pool_bounds() {
         Compress::Br.decode(&one_mib_br, 4096).as_ref(),
         one_mib.as_slice()
     );
+}
+#[test]
+fn large_fused_gzip_and_x_gzip_precedence() {
+    assert_eq!(
+        Compress::from_accept_encoding("gzip;q=0.9, x-gzip;q=0.2, deflate;q=0.5"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("x-gzip;q=0.9, gzip;q=0.2, deflate;q=0.5"),
+        Some(Compress::Gzip)
+    );
+    let large_payload: Vec<u8> = b"hyperlane large fused gzip payload ".repeat(9000);
+    let large_gz: Cow<'_, [u8]> = Compress::Gzip.encode(&large_payload, 65_536);
+    assert_eq!(
+        Compress::Gzip
+            .decode(&large_gz, large_payload.len())
+            .as_ref(),
+        large_payload.as_slice()
+    );
+    for variant in [Compress::Gzip, Compress::Deflate, Compress::Br] {
+        let mut out: Vec<u8> = Vec::new();
+        assert!(variant.encode_into(&[], &mut out));
+        assert!(variant.decode(&out, 64).is_empty());
+    }
 }
 ```
 # Path: hyperlane/compress/tests/compress/mod.rs
@@ -976,10 +1009,10 @@ impl Compress {
                     brotli = Some(quality);
                 }
                 4 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_GZIP) => {
-                    gzip = Some(quality);
+                    gzip = Some(gzip.map_or(quality, |prev: u16| prev.max(quality)));
                 }
                 6 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_X_GZIP) => {
-                    gzip = Some(quality);
+                    gzip = Some(gzip.map_or(quality, |prev: u16| prev.max(quality)));
                 }
                 7 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_DEFLATE) => {
                     deflate = Some(quality);
@@ -1131,6 +1164,7 @@ use super::*;
 ```
 # Path: hyperlane/compress/src/brotli/const.rs
 ```rust
+pub(crate) const BROTLI_EMPTY_STREAM: &[u8] = &[0x06];
 pub(crate) const BROTLI_MIN_WINDOW_BITS: u32 = 10;
 pub(crate) const BROTLI_WINDOW_GAP: usize = 16;
 pub(crate) const BROTLI_MAX_POOL_PER_TYPE: usize = 16;
@@ -1200,7 +1234,11 @@ pub(crate) fn noop_metablock_cb(
     _: &mut BrotliPoolPtr,
 ) {
 }
-pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+fn encode_into_with_quality(data: &[u8], quality: u32, out: &mut Vec<u8>) -> bool {
+    let reserve_hint: usize = (data.len() >> 1).max(64);
+    if out.capacity() - out.len() < reserve_hint {
+        out.reserve(reserve_hint);
+    }
     let lgwin: u32 = data
         .len()
         .saturating_add(BROTLI_WINDOW_GAP)
@@ -1218,10 +1256,7 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         let pool_ptr: RawPtr<BrotliBufferPool> = RawPtr::from_mut(pool.as_mut());
         let mut state: BrotliEncoderStateStruct<BrotliPoolPtr> =
             BrotliEncoderStateStruct::new(BrotliPoolPtr { pool: pool_ptr });
-        state.set_parameter(
-            BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
-            BROTLI_DEFAULT_QUALITY,
-        );
+        state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, quality);
         state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, lgwin);
         state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT, size_hint);
         let mut available_in: usize = data.len();
@@ -1249,13 +1284,23 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         ok
     })
 }
+pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    if data.is_empty() {
+        out.extend_from_slice(BROTLI_EMPTY_STREAM);
+        return true;
+    }
+    encode_into_with_quality(data, BROTLI_DEFAULT_QUALITY, out)
+}
 pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+    if data.is_empty() {
+        return Cow::Borrowed(BROTLI_EMPTY_STREAM);
+    }
     let initial_capacity: usize = data.len().min(buffer_size).max(64);
     let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
     let _: bool = encode_into(data, &mut out);
     Cow::Owned(out)
 }
-pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn decode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Owned(Vec::new());
     }
@@ -1306,23 +1351,10 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
             }
             match result {
                 BrotliResult::ResultSuccess => {
-                    if out.is_empty() {
-                        out = scratch[..output_offset].to_vec();
-                    } else {
-                        out.extend_from_slice(&scratch[..output_offset]);
-                    }
+                    out.extend_from_slice(&scratch[..output_offset]);
                     return true;
                 }
                 BrotliResult::NeedsMoreOutput => {
-                    if out.is_empty() {
-                        let initial_capacity: usize = data
-                            .len()
-                            .saturating_mul(4)
-                            .max(output_offset.saturating_mul(2))
-                            .min(buffer_size.max(output_offset.saturating_mul(2)))
-                            .min(MAX_DECOMPRESSED_BYTES);
-                        out.reserve(initial_capacity);
-                    }
                     out.extend_from_slice(&scratch[..output_offset]);
                 }
                 BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => {
@@ -1707,10 +1739,16 @@ use super::*;
 ```
 # Path: hyperlane/compress/src/gzip/const.rs
 ```rust
+pub(crate) const GZIP_EMPTY_STREAM: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+];
 pub(crate) const GZIP_HEADER_LEN: usize = 10;
 pub(crate) const GZIP_TRAILER_LEN: usize = 8;
-pub(crate) const GZIP_DEFAULT_HEADER: [u8; GZIP_HEADER_LEN] =
-    [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
+pub(crate) const GZIP_FAST_LEVEL: u32 = 1;
+pub(crate) const GZIP_FAST_MAX_BYTES: usize = 256 * 1024;
+pub(crate) const GZIP_DEFAULT_LEVEL: u32 = 4;
+pub(crate) const GZIP_WINDOW_BITS: u8 = 15;
 pub(crate) const GZIP_ID1: u8 = 0x1f;
 pub(crate) const GZIP_ID2: u8 = 0x8b;
 pub(crate) const GZIP_METHOD_DEFLATE: u8 = 8;
@@ -1723,6 +1761,16 @@ pub(crate) const GZIP_HINT_MAX_RATIO: usize = 256;
 pub(crate) const GZIP_HINT_DIRECT_CAP: usize = 65_536;
 pub(crate) const GZIP_HINT_HEADROOM: usize = 16;
 pub(crate) const GZIP_FALLBACK_RESERVE: usize = 4096;
+```
+# Path: hyperlane/compress/src/gzip/static.rs
+```rust
+use super::*;
+thread_local! {
+    pub(crate) static GZIP_FAST_COMPRESSOR: RefCell<flate2::Compress> =
+        RefCell::new(flate2::Compress::new_gzip(Compression::new(GZIP_FAST_LEVEL), GZIP_WINDOW_BITS));
+    pub(crate) static GZIP_COMPRESSOR: RefCell<flate2::Compress> =
+        RefCell::new(flate2::Compress::new_gzip(Compression::new(GZIP_DEFAULT_LEVEL), GZIP_WINDOW_BITS));
+}
 ```
 # Path: hyperlane/compress/src/gzip/fn.rs
 ```rust
@@ -1738,6 +1786,9 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
         return None;
     }
     let flags: u8 = data[offset + 3];
+    if flags == 0 {
+        return Some(offset + GZIP_HEADER_LEN);
+    }
     if flags & GZIP_FLAG_RESERVED != 0 {
         return None;
     }
@@ -1788,19 +1839,31 @@ fn gzip_reserve_hint(input_len: usize) -> usize {
 }
 #[inline]
 pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    if data.is_empty() {
+        out.extend_from_slice(GZIP_EMPTY_STREAM);
+        return true;
+    }
     let reserve_hint: usize = gzip_reserve_hint(data.len());
     if out.capacity() - out.len() < reserve_hint {
         out.reserve(reserve_hint);
     }
-    out.extend_from_slice(&GZIP_DEFAULT_HEADER);
-    let mut crc: Crc = Crc::new();
-    crc.update(data);
-    deflate::compress_raw_into(data, out);
-    out.extend_from_slice(&crc.sum().to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    if data.len() <= GZIP_FAST_MAX_BYTES {
+        GZIP_FAST_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
+            let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
+            deflate::compress_with_state(&mut compressor, data, out);
+        });
+        return true;
+    }
+    GZIP_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
+        let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
+        deflate::compress_with_state(&mut compressor, data, out);
+    });
     true
 }
 pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+    if data.is_empty() {
+        return Cow::Borrowed(GZIP_EMPTY_STREAM);
+    }
     let hint: usize = gzip_reserve_hint(data.len());
     let initial_capacity: usize = if data.len() <= 16_384 {
         hint
@@ -1812,10 +1875,10 @@ pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
-    if data.len() < GZIP_HEADER_LEN + GZIP_TRAILER_LEN {
+    let data_len: usize = data.len();
+    if data_len < GZIP_HEADER_LEN + GZIP_TRAILER_LEN {
         return Cow::Owned(Vec::new());
     }
-    let data_len: usize = data.len();
     let trailer_hint: usize = usize::try_from(u32::from_le_bytes([
         data[data_len - 4],
         data[data_len - 3],
@@ -1830,7 +1893,7 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
         trailer_hint
             .saturating_add(GZIP_HINT_HEADROOM)
             .min(buffer_size.max(GZIP_HINT_DIRECT_CAP))
-            .min(MAX_DECOMPRESSED_BYTES + 1)
+            .min(MAX_DECOMPRESSED_BYTES.saturating_add(1))
     } else {
         data_len
             .saturating_mul(4)
@@ -1844,9 +1907,11 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
             return Cow::Owned(Vec::new());
         };
         let member_out_start: usize = decompressed_data.len();
-        let Some(consumed) =
-            deflate::decompress_raw_into(&data[deflate_start..], &mut decompressed_data)
-        else {
+        let Some(consumed) = deflate::decompress_raw_into_bounded(
+            &data[deflate_start..],
+            &mut decompressed_data,
+            MAX_DECOMPRESSED_BYTES,
+        ) else {
             return Cow::Owned(Vec::new());
         };
         let trailer_start: usize = deflate_start + consumed;
@@ -1881,11 +1946,13 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
 ```rust
 mod r#const;
 mod r#fn;
-pub(crate) use {r#const::*, r#fn::*};
+mod r#static;
+pub(crate) use {r#const::*, r#fn::*, r#static::*};
 use super::*;
 ```
 # Path: hyperlane/compress/src/deflate/const.rs
 ```rust
+pub(crate) const DEFLATE_EMPTY_STREAM: &[u8] = &[0x03, 0x00];
 pub(crate) const DEFLATE_MIN_RESERVE: usize = 4096;
 pub(crate) const DEFLATE_FAST_LEVEL: u32 = 1;
 pub(crate) const DEFLATE_FAST_MAX_BYTES: usize = 256 * 1024;
@@ -1904,7 +1971,11 @@ thread_local! {
 # Path: hyperlane/compress/src/deflate/fn.rs
 ```rust
 use super::*;
-fn compress_raw_with_state(compressor: &mut flate2::Compress, data: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn compress_with_state(
+    compressor: &mut flate2::Compress,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) {
     compressor.reset();
     loop {
         let consumed: usize = compressor.total_in() as usize;
@@ -1925,22 +1996,23 @@ pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) {
     if data.len() <= DEFLATE_FAST_MAX_BYTES {
         DEFLATE_FAST_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
             let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
-            compress_raw_with_state(&mut compressor, data, out);
+            compress_with_state(&mut compressor, data, out);
         });
         return;
     }
     DEFLATE_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
         let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
-        compress_raw_with_state(&mut compressor, data, out);
+        compress_with_state(&mut compressor, data, out);
     });
 }
 fn decompress_raw_with_state(
     decompressor: &mut Decompress,
     data: &[u8],
     out: &mut Vec<u8>,
+    max_total_len: usize,
 ) -> Option<usize> {
     decompressor.reset(false);
-    let limit: usize = MAX_DECOMPRESSED_BYTES + 1;
+    let limit: usize = max_total_len.saturating_add(1);
     loop {
         let max_room: usize = limit - out.len();
         if out.capacity() == out.len() {
@@ -1957,7 +2029,7 @@ fn decompress_raw_with_state(
         let status: Status = decompressor
             .decompress_vec(input, out, FlushDecompress::None)
             .ok()?;
-        if out.len() > MAX_DECOMPRESSED_BYTES {
+        if out.len() > max_total_len {
             return None;
         }
         if status == Status::StreamEnd {
@@ -1970,19 +2042,30 @@ fn decompress_raw_with_state(
         }
     }
 }
-pub(crate) fn decompress_raw_into(data: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+pub(crate) fn decompress_raw_into_bounded(
+    data: &[u8],
+    out: &mut Vec<u8>,
+    max_total_len: usize,
+) -> Option<usize> {
     DEFLATE_DECOMPRESSOR.with(|cell: &RefCell<Decompress>| {
         let mut decompressor: RefMut<'_, Decompress> = cell.borrow_mut();
-        decompress_raw_with_state(&mut decompressor, data, out)
+        decompress_raw_with_state(&mut decompressor, data, out, max_total_len)
     })
 }
 #[inline]
 pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    if data.is_empty() {
+        out.extend_from_slice(DEFLATE_EMPTY_STREAM);
+        return true;
+    }
     out.reserve(data.len().saturating_add(16).max(32));
     compress_raw_into(data, out);
     true
 }
 pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+    if data.is_empty() {
+        return Cow::Borrowed(DEFLATE_EMPTY_STREAM);
+    }
     let initial_capacity: usize = data
         .len()
         .saturating_add(16)
@@ -2002,7 +2085,7 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
         .min(buffer_size.max(DEFLATE_MIN_RESERVE))
         .min(MAX_DECOMPRESSED_BYTES);
     let mut decompressed_data: Vec<u8> = Vec::with_capacity(initial_capacity);
-    if decompress_raw_into(data, &mut decompressed_data).is_none() {
+    if decompress_raw_into_bounded(data, &mut decompressed_data, MAX_DECOMPRESSED_BYTES).is_none() {
         return Cow::Owned(Vec::new());
     }
     Cow::Owned(decompressed_data)
@@ -2315,7 +2398,7 @@ use super::*;
 # Path: hyperlane/plugin/README.md
 <div align="center">
 # Hyperlane Plugin Ecosystem
-**40 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**43 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [Workspace Overview](../README.md) · [API Docs](https://docs.rs/hyperlane/latest/)
 </div>
@@ -7695,13 +7778,13 @@ pub(crate) struct StashedCacheHit {
     pub(crate) now_ms: u64,
     pub(crate) is_head: bool,
 }
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CacheCounters {
     pub(crate) entry_count: AtomicUsize,
     pub(crate) total_bytes: AtomicUsize,
     pub(crate) min_expires_at_ms: AtomicU64,
 }
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CacheShard {
     pub(crate) map: RwLock<HashMapXxHash3_64<String, Arc<CacheEntry>>>,
 }
@@ -16249,7 +16332,7 @@ async fn test_mq_config_errors_single_group_reclaim_dlq_overflow_and_trait() {
         .unwrap();
     let ov_clone: InMemoryBroker = overflow_broker.clone();
     let _: Result<(), Box<dyn Any + Send>> = thread::spawn(move || {
-        let _w: RwLockWriteGuard<'_, Vec<Arc<TopicBroker>>> =
+        let _w: RwLockWriteGuard<'_, Vec<Option<Arc<TopicBroker>>>> =
             ov_clone.inner.overflow_topics.write().unwrap();
         panic!("poison overflow topics");
     })
@@ -16350,6 +16433,24 @@ async fn test_mq_plugin_singleton_and_poisoned_locks() {
         shard_broker.consume("shard_poison", DEFAULT_MQ_GROUP).await,
         Err(MqError::BrokerClosed)
     );
+    let batch_broker: InMemoryBroker =
+        InMemoryBroker::new(MqConfig::default().with_max_queue_len(2));
+    for idx in 0..3u8 {
+        let _: u64 = batch_broker
+            .publish(MqMessage::new("dlq_cap", vec![idx]))
+            .await
+            .unwrap();
+        let d: MqDelivery = batch_broker
+            .consume("dlq_cap", DEFAULT_MQ_GROUP)
+            .await
+            .unwrap()
+            .unwrap();
+        batch_broker.nack(d.get_receipt_id(), false).await.unwrap();
+    }
+    assert_eq!(batch_broker.dlq_len("dlq_cap"), 2);
+    let dlq_items: Vec<MqMessage> = batch_broker.drain_dlq("dlq_cap");
+    assert_eq!(dlq_items[0].get_payload(), &[1u8]);
+    assert_eq!(dlq_items[1].get_payload(), &[2u8]);
 }
 ```
 # Path: hyperlane/plugin/mq/tests/mq/mod.rs
@@ -16844,7 +16945,9 @@ impl InMemoryBroker {
         }
         let overflow_idx: usize = topic_id - MQ_FAST_TOPIC_SLOTS;
         inner.overflow_topics.read().ok().and_then(
-            |vec: RwLockReadGuard<'_, Vec<Arc<TopicBroker>>>| vec.get(overflow_idx).cloned(),
+            |vec: RwLockReadGuard<'_, Vec<Option<Arc<TopicBroker>>>>| {
+                vec.get(overflow_idx).and_then(Clone::clone)
+            },
         )
     }
     fn get_or_create_topic(&self, topic: &str) -> Result<Arc<TopicBroker>, MqError> {
@@ -16886,10 +16989,9 @@ impl InMemoryBroker {
                 } else if let Ok(mut overflow) = inner.overflow_topics.write() {
                     let overflow_idx: usize = slot - MQ_FAST_TOPIC_SLOTS;
                     if overflow.len() <= overflow_idx {
-                        overflow.resize(overflow_idx + 1, Arc::clone(&broker));
-                    } else {
-                        overflow[overflow_idx] = Arc::clone(&broker);
+                        overflow.resize(overflow_idx + 1, None);
                     }
+                    overflow[overflow_idx] = Some(Arc::clone(&broker));
                 }
                 broker
             }));
@@ -16922,10 +17024,18 @@ impl InMemoryBroker {
         }
     }
     #[inline]
+    fn push_dlq_bounded(state: &mut TopicBrokerState, message: MqMessage, max_dlq_len: usize) {
+        if state.dlq.len() >= max_dlq_len {
+            let _: Option<MqMessage> = state.dlq.pop_front();
+        }
+        state.dlq.push_back(message);
+    }
+    #[inline]
     fn reclaim_one_entry(
         state: &mut TopicBrokerState,
         topic: &str,
         entry: InFlightEntry,
+        max_dlq_len: usize,
         epoch_cache: &mut Option<u64>,
     ) {
         let group_state: &mut GroupState = &mut state.groups[entry.group_idx];
@@ -16939,7 +17049,7 @@ impl InMemoryBroker {
         let max_attempts: u32 = entry.message.max_retries().max(1);
         let owned_msg: MqMessage = entry.message.into_owned_message(topic, entry.attempts);
         if entry.attempts >= max_attempts {
-            state.dlq.push_back(owned_msg);
+            Self::push_dlq_bounded(state, owned_msg, max_dlq_len);
         } else {
             group_state
                 .queue
@@ -16947,11 +17057,16 @@ impl InMemoryBroker {
         }
     }
     #[inline]
-    fn reclaim_expired_topic_leases(state: &mut TopicBrokerState, topic: &str, now_mono_ms: u64) {
+    fn reclaim_expired_topic_leases(
+        state: &mut TopicBrokerState,
+        topic: &str,
+        now_mono_ms: u64,
+        max_dlq_len: usize,
+    ) {
         let mut epoch_cache: Option<u64> = None;
         if let Some((fast_rid, fast_deadline, entry)) = state.fast_in_flight.take() {
             if fast_deadline <= now_mono_ms {
-                Self::reclaim_one_entry(state, topic, entry, &mut epoch_cache);
+                Self::reclaim_one_entry(state, topic, entry, max_dlq_len, &mut epoch_cache);
             } else {
                 state.fast_in_flight = Some((fast_rid, fast_deadline, entry));
             }
@@ -16968,7 +17083,7 @@ impl InMemoryBroker {
             let Some(entry) = state.in_flight.remove(&receipt_id) else {
                 continue;
             };
-            Self::reclaim_one_entry(state, topic, entry, &mut epoch_cache);
+            Self::reclaim_one_entry(state, topic, entry, max_dlq_len, &mut epoch_cache);
         }
     }
     #[inline(always)]
@@ -17092,7 +17207,13 @@ impl InMemoryBroker {
         let mut mono_cache: Option<u64> = None;
         if state.has_pending_deadlines() {
             let now_mono: u64 = *mono_cache.get_or_insert_with(|| self.monotonic_now_ms());
-            Self::reclaim_expired_topic_leases(&mut state, &topic_broker.topic, now_mono);
+            let max_dlq_len: usize = inner.config.get_max_queue_len();
+            Self::reclaim_expired_topic_leases(
+                &mut state,
+                &topic_broker.topic,
+                now_mono,
+                max_dlq_len,
+            );
         }
         let Some(group_idx) = Self::lookup_group_slot(&state, group) else {
             return Ok(None);
@@ -17266,7 +17387,8 @@ impl InMemoryBroker {
                 .queue
                 .push_back(QueuedMessage::Owned(owned_msg));
         } else {
-            state.dlq.push_back(owned_msg);
+            let max_dlq_len: usize = self.get_config().get_max_queue_len();
+            Self::push_dlq_bounded(&mut state, owned_msg, max_dlq_len);
         }
         Ok(())
     }
@@ -17290,7 +17412,13 @@ impl InMemoryBroker {
         };
         if state.has_pending_deadlines() {
             let now_mono: u64 = self.monotonic_now_ms();
-            Self::reclaim_expired_topic_leases(&mut state, &topic_broker.topic, now_mono);
+            let max_dlq_len: usize = inner.config.get_max_queue_len();
+            Self::reclaim_expired_topic_leases(
+                &mut state,
+                &topic_broker.topic,
+                now_mono,
+                max_dlq_len,
+            );
         }
         let (queued, in_flight, acked_total): (usize, usize, u64) =
             match Self::lookup_group_slot(&state, group) {
@@ -17534,7 +17662,7 @@ pub(crate) struct InMemoryBrokerInner {
     pub(crate) primary_topic: OnceLock<Arc<TopicBroker>>,
     pub(crate) topic_shards: Box<[TopicShard; MQ_SHARD_COUNT]>,
     pub(crate) fast_topics: Box<[OnceLock<Arc<TopicBroker>>; MQ_FAST_TOPIC_SLOTS]>,
-    pub(crate) overflow_topics: RwLock<Vec<Arc<TopicBroker>>>,
+    pub(crate) overflow_topics: RwLock<Vec<Option<Arc<TopicBroker>>>>,
 }
 #[derive(Clone)]
 pub struct InMemoryBroker {
@@ -18148,6 +18276,19 @@ async fn test_rate_limit_extractors_plugin_slots_and_hook_lifecycle() {
     let _: RateLimitDecision = cap_store.check("k2");
     cap_store.inner.purging.store(false, Ordering::Relaxed);
 }
+#[test]
+fn test_rate_limit_indexed_exempt_paths() {
+    let slot: OnceLock<RateLimitPlugin> = OnceLock::new();
+    let plugin: &RateLimitPlugin = RateLimitPlugin::init_in(
+        &slot,
+        RateLimitPolicy::new(5, 10_000).with_exempt_paths(["/h1", "/h2", "/h3", "/h4", "/h5"]),
+    );
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request().set_path("/h5".to_owned());
+    assert!(plugin.is_path_exempt(&ctx));
+    ctx.get_mut_request().set_path("/api".to_owned());
+    assert!(!plugin.is_path_exempt(&ctx));
+}
 ```
 # Path: hyperlane/plugin/rate_limit/tests/rate_limit/impl.rs
 ```rust
@@ -18227,6 +18368,7 @@ pub const DEFAULT_RATE_LIMIT_WINDOW_MS: u64 = 60_000;
 pub const DEFAULT_RATE_LIMIT_BURST: u64 = 100;
 pub const DEFAULT_RATE_LIMIT_MAX_KEYS: usize = 65_536;
 pub(crate) const RATE_LIMIT_SHARD_COUNT: usize = 64;
+pub(crate) const EXEMPT_PATH_SET_THRESHOLD: usize = 4;
 pub(crate) const NANOS_PER_MS: u64 = 1_000_000;
 pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
 pub(crate) const FALLBACK_CLIENT_KEY: &str = "anonymous";
@@ -18293,7 +18435,7 @@ pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 pub(crate) use {r#fn::*, r#static::*, r#type::*};
 use std::{
     array::from_fn,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::{self, Write},
     hash::{BuildHasherDefault, Hasher},
     net::{IpAddr, SocketAddr},
@@ -19141,6 +19283,9 @@ impl KeyExtractor for PathAndIpKeyExtractor {
     }
 }
 impl RateLimitPlugin {
+    fn build_exempt_path_set(paths: &[String]) -> Option<HashSet<String>> {
+        (paths.len() > EXEMPT_PATH_SET_THRESHOLD).then(|| paths.iter().cloned().collect())
+    }
     pub(crate) fn init_in(slot: &OnceLock<Self>, policy: RateLimitPolicy) -> &Self {
         let limiter: ShardedRateLimiter = ShardedRateLimiter::new(policy.clone());
         let store: Arc<dyn RateLimitStore> = Arc::new(limiter.clone());
@@ -19150,6 +19295,8 @@ impl RateLimitPlugin {
         };
         let preformatted_limit: String = expected_limit.to_string();
         let key_extractor: Arc<dyn KeyExtractor> = Arc::new(ClientIpKeyExtractor::new(false));
+        let exempt_path_set: Option<HashSet<String>> =
+            Self::build_exempt_path_set(policy.get_exempt_paths());
         slot.get_or_init(|| Self {
             policy,
             store,
@@ -19157,6 +19304,7 @@ impl RateLimitPlugin {
             preformatted_limit,
             expected_limit,
             key_extractor,
+            exempt_path_set,
         })
     }
     pub(crate) fn init_custom_in(
@@ -19170,6 +19318,8 @@ impl RateLimitPlugin {
             RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
         };
         let preformatted_limit: String = expected_limit.to_string();
+        let exempt_path_set: Option<HashSet<String>> =
+            Self::build_exempt_path_set(policy.get_exempt_paths());
         slot.get_or_init(|| Self {
             policy,
             store,
@@ -19177,6 +19327,7 @@ impl RateLimitPlugin {
             preformatted_limit,
             expected_limit,
             key_extractor,
+            exempt_path_set,
         })
     }
     pub fn init(policy: RateLimitPolicy) -> &'static Self {
@@ -19229,7 +19380,15 @@ impl RateLimitPlugin {
     }
     #[inline(always)]
     pub(crate) fn is_path_exempt(&self, ctx: &Context) -> bool {
-        let exempt_paths: &Vec<String> = self.get_policy().get_exempt_paths();
+        let Self {
+            policy,
+            exempt_path_set,
+            ..
+        } = self;
+        if let Some(set) = exempt_path_set {
+            return set.contains(ctx.get_request().get_path());
+        }
+        let exempt_paths: &Vec<String> = policy.get_exempt_paths();
         !exempt_paths.is_empty() && {
             let path: &str = ctx.get_request().get_path();
             exempt_paths.iter().any(|exempt: &String| exempt == path)
@@ -19244,6 +19403,7 @@ impl RateLimitPlugin {
             preformatted_limit,
             expected_limit,
             key_extractor,
+            ..
         } = self;
         let decision: RateLimitDecision = if let Some(limiter) = fast_store {
             let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
@@ -19411,6 +19571,7 @@ pub struct RateLimitPlugin {
     pub(crate) preformatted_limit: String,
     pub(crate) expected_limit: u64,
     pub(crate) key_extractor: Arc<dyn KeyExtractor>,
+    pub(crate) exempt_path_set: Option<HashSet<String>>,
 }
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-95)]
@@ -19428,6 +19589,1429 @@ pub trait RateLimitStore: Send + Sync + 'static {
         0
     }
 }
+```
+# Path: hyperlane/plugin/dedup/README.md
+<div align="center">
+# hyperlane-plugin-dedup
+**64-Way Sharded Singleflight HTTP Request Coalescing Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-dedup)](https://crates.io/crates/hyperlane-plugin-dedup)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-dedup/latest/)
+</div>
+# Path: hyperlane/plugin/dedup/tests/mod.rs
+```rust
+mod dedup;
+use super::*;
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use hyperlane::{
+    AUTHORIZATION, CONTENT_TYPE, COOKIE, Context, HttpStatus, HttpVersion, Method, Request,
+    RequestConfig, Server, ServerConfig, ServerControlHook, ServerHook, ServerProtocol, Status,
+    Stream,
+    tokio::{
+        self,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        spawn,
+        sync::Notify,
+        task::JoinHandle,
+        time::{error::Elapsed, sleep, timeout},
+    },
+};
+```
+# Path: hyperlane/plugin/dedup/tests/dedup/fn.rs
+```rust
+use super::*;
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+async fn read_wire_bytes(client: &mut TcpStream) -> Vec<u8> {
+    let mut buf: Vec<u8> = vec![0u8; 4096];
+    let n: usize = timeout(Duration::from_secs(2), client.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    buf.truncate(n);
+    buf
+}
+fn build_get_context(path: &str, version: HttpVersion) -> Context {
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request()
+        .set_method(Method::Get)
+        .set_version(version)
+        .set_path(path.to_owned());
+    ctx
+}
+#[test]
+fn test_dedup_config_status_display_and_key_derivation() {
+    assert_eq!(DedupStatus::Leader.to_string(), DEDUP_STATUS_LEADER);
+    assert_eq!(DedupStatus::Coalesced.to_string(), DEDUP_STATUS_COALESCED);
+    assert_eq!(DedupStatus::Bypass.to_string(), DEDUP_STATUS_BYPASS);
+    let cfg: DedupConfig = DedupConfig::default()
+        .with_max_inflight_flights(0)
+        .with_max_body_bytes(4096)
+        .with_wait_timeout_ms(250)
+        .with_include_query(true)
+        .with_bypass_authenticated(true)
+        .with_coalesce_error_statuses(false)
+        .with_emit_status_header(true)
+        .with_vary_headers(["Accept-Encoding", "  ", "X-Region"])
+        .with_bypass_paths(["/health", "/metrics", "/livez", "/readyz", "/status"])
+        .with_bypass_prefixes(["/admin/", "/internal", ""]);
+    assert_eq!(cfg.get_max_inflight_flights(), 1);
+    assert_eq!(cfg.get_max_body_bytes(), 4096);
+    assert_eq!(cfg.get_wait_timeout_ms(), 250);
+    assert!(cfg.get_include_query());
+    assert!(cfg.get_bypass_authenticated());
+    assert!(!cfg.get_coalesce_error_statuses());
+    assert!(cfg.get_emit_status_header());
+    let engine: DedupEngine = DedupEngine::new(cfg.clone());
+    assert_eq!(engine.get_config(), &cfg);
+    let mut req: Request = Request::default();
+    req.set_method(Method::Get).set_path("/items".to_owned());
+    req.get_mut_querys().insert(
+        "b".to_owned(),
+        VecDeque::from(["2".to_owned(), "3".to_owned()]),
+    );
+    req.get_mut_querys()
+        .insert("a".to_owned(), VecDeque::from(["1".to_owned()]));
+    req.get_mut_headers().insert(
+        "accept-encoding".to_owned(),
+        VecDeque::from(["br".to_owned(), "gzip".to_owned()]),
+    );
+    let key1: String = engine.derive_key(&req).unwrap();
+    assert!(key1.contains("/items"));
+    assert!(key1.contains("a=1&b=2,3"));
+    assert!(key1.contains("accept-encoding=br,gzip"));
+    let mut head_req: Request = Request::default();
+    head_req
+        .set_method(Method::Head)
+        .set_path("/items".to_owned());
+    let head_key: String = engine.derive_key(&head_req).unwrap();
+    assert_ne!(head_key, key1);
+    let mut post_req: Request = Request::default();
+    post_req
+        .set_method(Method::Post)
+        .set_path("/items".to_owned());
+    assert!(engine.derive_key(&post_req).is_none());
+    let mut auth_req: Request = Request::default();
+    auth_req
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    auth_req.get_mut_headers().insert(
+        AUTHORIZATION.to_owned(),
+        VecDeque::from(["Bearer tok".to_owned()]),
+    );
+    assert!(engine.derive_key(&auth_req).is_none());
+    let mut cookie_req: Request = Request::default();
+    cookie_req
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    cookie_req
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["sid=abc".to_owned()]));
+    assert!(engine.derive_key(&cookie_req).is_none());
+    let mut bypass_exact: Request = Request::default();
+    bypass_exact
+        .set_method(Method::Get)
+        .set_path("/health".to_owned());
+    assert!(engine.derive_key(&bypass_exact).is_none());
+    let mut bypass_pref: Request = Request::default();
+    bypass_pref
+        .set_method(Method::Get)
+        .set_path("/admin/users".to_owned());
+    assert!(engine.derive_key(&bypass_pref).is_none());
+    let mut bypass_pref_exact: Request = Request::default();
+    bypass_pref_exact
+        .set_method(Method::Get)
+        .set_path("/admin".to_owned());
+    assert!(engine.derive_key(&bypass_pref_exact).is_none());
+    let mut non_matching_prefix: Request = Request::default();
+    non_matching_prefix
+        .set_method(Method::Get)
+        .set_path("/administrator".to_owned());
+    assert!(engine.derive_key(&non_matching_prefix).is_some());
+    let small_engine: DedupEngine = DedupEngine::new(
+        DedupConfig::default()
+            .with_include_query(false)
+            .with_bypass_authenticated(false)
+            .with_bypass_paths(["/skip"]),
+    );
+    let mut auth_allowed: Request = Request::default();
+    auth_allowed
+        .set_method(Method::Get)
+        .set_path("/open".to_owned());
+    auth_allowed.get_mut_headers().insert(
+        AUTHORIZATION.to_owned(),
+        VecDeque::from(["Bearer ok".to_owned()]),
+    );
+    auth_allowed
+        .get_mut_querys()
+        .insert("k".to_owned(), VecDeque::from(["v".to_owned()]));
+    let open_key: String = small_engine.derive_key(&auth_allowed).unwrap();
+    assert!(!open_key.contains("k=v"));
+    let mut skip_req: Request = Request::default();
+    skip_req
+        .set_method(Method::Get)
+        .set_path("/skip".to_owned());
+    assert!(small_engine.derive_key(&skip_req).is_none());
+    let root_bypass_engine: DedupEngine =
+        DedupEngine::new(DedupConfig::default().with_bypass_prefixes(["/"]));
+    assert!(root_bypass_engine.derive_key(&req).is_none());
+}
+#[tokio::test]
+async fn test_dedup_thundering_herd_coalescing_and_prebuilt_wire() {
+    let engine: Arc<DedupEngine> = Arc::new(DedupEngine::new(DedupConfig::default()));
+    let (mut leader_stream, _leader_client): (Stream, TcpStream) = make_test_stream().await;
+    let mut leader_ctx: Context = build_get_context("/catalog", HttpVersion::Http1_1);
+    let leader_status: Status = engine
+        .handle_request(&mut leader_stream, &mut leader_ctx)
+        .await;
+    assert_eq!(leader_status, Status::Continue);
+    assert_eq!(engine.metrics().get_active_flights(), 1);
+    assert_eq!(engine.metrics().get_leaders_total(), 1);
+    let mut follower_handles: Vec<JoinHandle<(Status, Vec<u8>)>> = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let eng: Arc<DedupEngine> = Arc::clone(&engine);
+        follower_handles.push(spawn(async move {
+            let (mut f_stream, mut f_client): (Stream, TcpStream) = make_test_stream().await;
+            let version: HttpVersion = if idx < 2 {
+                HttpVersion::Http1_1
+            } else if idx == 2 {
+                HttpVersion::Http2
+            } else {
+                HttpVersion::Http3
+            };
+            let mut f_ctx: Context = build_get_context("/catalog", version);
+            let status: Status = eng.handle_request(&mut f_stream, &mut f_ctx).await;
+            let _: Result<(), ResponseError> = f_stream.try_flush().await;
+            let wire: Vec<u8> = read_wire_bytes(&mut f_client).await;
+            (status, wire)
+        }));
+    }
+    sleep(Duration::from_millis(25)).await;
+    leader_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_header(CONTENT_TYPE, "application/json")
+        .set_header(HEADER_X_DEDUP_STATUS, "stale")
+        .set_body(b"{\"items\":[1,2,3]}");
+    assert_eq!(engine.handle_response(&mut leader_ctx), Status::Continue);
+    assert_eq!(
+        leader_ctx
+            .get_response()
+            .try_get_header_front(HEADER_X_DEDUP_STATUS)
+            .as_deref(),
+        Some(DEDUP_STATUS_LEADER)
+    );
+    for handle in follower_handles {
+        let (st, wire): (Status, Vec<u8>) = handle.await.unwrap();
+        assert_eq!(st, Status::Reject);
+        let text: String = String::from_utf8_lossy(&wire).into_owned();
+        assert!(text.contains("200 OK"), "wire: {text}");
+        assert!(text.contains("COALESCED"), "wire: {text}");
+        assert!(text.contains("{\"items\":[1,2,3]}"), "wire: {text}");
+    }
+    let snap: DedupMetricsSnapshot = engine.metrics();
+    assert_eq!(snap.get_leaders_total(), 1);
+    assert_eq!(snap.get_coalesced_total(), 4);
+    assert_eq!(snap.get_active_flights(), 0);
+}
+#[tokio::test]
+async fn test_dedup_head_request_timeout_abort_body_cap_and_bounds() {
+    let engine: Arc<DedupEngine> = Arc::new(DedupEngine::new(
+        DedupConfig::default()
+            .with_max_inflight_flights(1)
+            .with_max_body_bytes(8)
+            .with_wait_timeout_ms(30),
+    ));
+    let (mut l_stream, _l_cl): (Stream, TcpStream) = make_test_stream().await;
+    let mut l_ctx: Context = build_get_context("/slow", HttpVersion::Http1_1);
+    assert_eq!(
+        engine.handle_request(&mut l_stream, &mut l_ctx).await,
+        Status::Continue
+    );
+    let (mut cap_stream, _cap_cl): (Stream, TcpStream) = make_test_stream().await;
+    let mut cap_ctx: Context = build_get_context("/other-over-cap", HttpVersion::Http1_1);
+    assert_eq!(
+        engine.handle_request(&mut cap_stream, &mut cap_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(engine.handle_response(&mut cap_ctx), Status::Continue);
+    assert_eq!(
+        cap_ctx
+            .get_response()
+            .try_get_header_front(HEADER_X_DEDUP_STATUS)
+            .as_deref(),
+        Some(DEDUP_STATUS_BYPASS)
+    );
+    let (mut t_stream, _t_cl): (Stream, TcpStream) = make_test_stream().await;
+    let mut t_ctx: Context = build_get_context("/slow", HttpVersion::Http1_1);
+    assert_eq!(
+        engine.handle_request(&mut t_stream, &mut t_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(engine.metrics().get_timed_out_total(), 1);
+    drop(l_ctx);
+    assert_eq!(engine.metrics().get_aborted_total(), 1);
+    assert_eq!(engine.metrics().get_active_flights(), 0);
+    let (mut big_l_stream, _big_l_cl): (Stream, TcpStream) = make_test_stream().await;
+    let mut big_l_ctx: Context = build_get_context("/big", HttpVersion::Http1_1);
+    assert_eq!(
+        engine
+            .handle_request(&mut big_l_stream, &mut big_l_ctx)
+            .await,
+        Status::Continue
+    );
+    let eng_abort: Arc<DedupEngine> = Arc::clone(&engine);
+    let follower_abort: JoinHandle<Status> = spawn(async move {
+        let (mut fs, _fc): (Stream, TcpStream) = make_test_stream().await;
+        let mut fc_ctx: Context = build_get_context("/big", HttpVersion::Http1_1);
+        eng_abort.handle_request(&mut fs, &mut fc_ctx).await
+    });
+    sleep(Duration::from_millis(10)).await;
+    big_l_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body(b"0123456789_too_large");
+    assert_eq!(engine.handle_response(&mut big_l_ctx), Status::Continue);
+    assert_eq!(follower_abort.await.unwrap(), Status::Continue);
+    let (mut err_l_stream, _err_l_cl): (Stream, TcpStream) = make_test_stream().await;
+    let mut err_l_ctx: Context = build_get_context("/err", HttpVersion::Http1_1);
+    assert_eq!(
+        engine
+            .handle_request(&mut err_l_stream, &mut err_l_ctx)
+            .await,
+        Status::Continue
+    );
+    err_l_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::InternalServerError.code())
+        .set_body(b"fail");
+    assert_eq!(engine.handle_response(&mut err_l_ctx), Status::Continue);
+    assert_eq!(engine.metrics().get_active_flights(), 0);
+    let head_engine: Arc<DedupEngine> = Arc::new(DedupEngine::new(
+        DedupConfig::default()
+            .with_wait_timeout_ms(0)
+            .with_coalesce_error_statuses(true)
+            .with_emit_status_header(false),
+    ));
+    let (mut h_leader_s, _h_leader_c): (Stream, TcpStream) = make_test_stream().await;
+    let mut h_leader_ctx: Context = Context::default();
+    h_leader_ctx
+        .get_mut_request()
+        .set_method(Method::Head)
+        .set_version(HttpVersion::Http1_1)
+        .set_path("/head-item".to_owned());
+    assert_eq!(
+        head_engine
+            .handle_request(&mut h_leader_s, &mut h_leader_ctx)
+            .await,
+        Status::Continue
+    );
+    let head_eng_clone: Arc<DedupEngine> = Arc::clone(&head_engine);
+    let head_follower: JoinHandle<(Status, Vec<u8>)> = spawn(async move {
+        let (mut fs, mut fc): (Stream, TcpStream) = make_test_stream().await;
+        let mut fctx: Context = Context::default();
+        fctx.get_mut_request()
+            .set_method(Method::Head)
+            .set_version(HttpVersion::Http1_1)
+            .set_path("/head-item".to_owned());
+        let st: Status = head_eng_clone.handle_request(&mut fs, &mut fctx).await;
+        let _: Result<(), ResponseError> = fs.try_flush().await;
+        let wire: Vec<u8> = read_wire_bytes(&mut fc).await;
+        (st, wire)
+    });
+    sleep(Duration::from_millis(15)).await;
+    h_leader_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::NotFound.code())
+        .set_body(b"not found");
+    assert_eq!(
+        head_engine.handle_response(&mut h_leader_ctx),
+        Status::Continue
+    );
+    assert!(
+        h_leader_ctx
+            .get_response()
+            .try_get_header_front(HEADER_X_DEDUP_STATUS)
+            .is_none()
+    );
+    let (h_st, h_wire): (Status, Vec<u8>) = head_follower.await.unwrap();
+    assert_eq!(h_st, Status::Reject);
+    let h_text: String = String::from_utf8_lossy(&h_wire).into_owned();
+    assert!(h_text.contains("404"));
+    assert!(!h_text.ends_with("not found"));
+    let mut post_bypass_ctx: Context = Context::default();
+    post_bypass_ctx
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_version(HttpVersion::Http1_1)
+        .set_path("/mutate".to_owned());
+    let (mut pb_s, _pb_c): (Stream, TcpStream) = make_test_stream().await;
+    assert_eq!(
+        head_engine
+            .handle_request(&mut pb_s, &mut post_bypass_ctx)
+            .await,
+        Status::Continue
+    );
+    assert_eq!(
+        head_engine.handle_response(&mut post_bypass_ctx),
+        Status::Continue
+    );
+    assert!(
+        post_bypass_ctx
+            .get_response()
+            .try_get_header_front(HEADER_X_DEDUP_STATUS)
+            .is_none()
+    );
+    let (mut no_hdr_l_s, _no_hdr_l_c): (Stream, TcpStream) = make_test_stream().await;
+    let mut no_hdr_l_ctx: Context = build_get_context("/no-hdr", HttpVersion::Http1_1);
+    assert_eq!(
+        head_engine
+            .handle_request(&mut no_hdr_l_s, &mut no_hdr_l_ctx)
+            .await,
+        Status::Continue
+    );
+    let no_hdr_eng: Arc<DedupEngine> = Arc::clone(&head_engine);
+    let no_hdr_f1: JoinHandle<(Status, Vec<u8>)> = spawn(async move {
+        let (mut fs, mut fc): (Stream, TcpStream) = make_test_stream().await;
+        let mut fctx: Context = build_get_context("/no-hdr", HttpVersion::Http1_1);
+        let st: Status = no_hdr_eng.handle_request(&mut fs, &mut fctx).await;
+        let _: Result<(), ResponseError> = fs.try_flush().await;
+        let wire: Vec<u8> = read_wire_bytes(&mut fc).await;
+        (st, wire)
+    });
+    let no_hdr_eng2: Arc<DedupEngine> = Arc::clone(&head_engine);
+    let no_hdr_f2: JoinHandle<(Status, Vec<u8>)> = spawn(async move {
+        let (mut fs, mut fc): (Stream, TcpStream) = make_test_stream().await;
+        let mut fctx: Context = build_get_context("/no-hdr", HttpVersion::Http1_1);
+        fctx.get_mut_response().set_header("x-pre-existing", "1");
+        let st: Status = no_hdr_eng2.handle_request(&mut fs, &mut fctx).await;
+        let _: Result<(), ResponseError> = fs.try_flush().await;
+        let wire: Vec<u8> = read_wire_bytes(&mut fc).await;
+        (st, wire)
+    });
+    sleep(Duration::from_millis(15)).await;
+    no_hdr_l_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body(b"clean");
+    assert_eq!(
+        head_engine.handle_response(&mut no_hdr_l_ctx),
+        Status::Continue
+    );
+    let (st1, w1): (Status, Vec<u8>) = no_hdr_f1.await.unwrap();
+    let (st2, w2): (Status, Vec<u8>) = no_hdr_f2.await.unwrap();
+    assert_eq!(st1, Status::Reject);
+    assert_eq!(st2, Status::Reject);
+    assert!(!String::from_utf8_lossy(&w1).contains("COALESCED"));
+    assert!(String::from_utf8_lossy(&w2).contains("x-pre-existing"));
+}
+#[tokio::test]
+async fn test_dedup_plugin_singleton_hooks_poison_and_end_to_end() {
+    let local_slot: OnceLock<DedupPlugin> = OnceLock::new();
+    let plugin: &DedupPlugin = DedupPlugin::init_in(&local_slot, DedupConfig::default());
+    let poison_key: &str = "GET\x1f/poison";
+    let shard_idx: usize = dedup_shard_index(poison_key);
+    let eng_clone: DedupEngine = plugin.get_engine().as_ref().clone();
+    let join_res: thread::Result<()> = thread::spawn(move || {
+        let _guard: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+            eng_clone.inner.shards[shard_idx].flights.lock().unwrap();
+        panic!("poison dedup shard");
+    })
+    .join();
+    assert!(join_res.is_err());
+    let (mut p_stream, _p_cl): (Stream, TcpStream) = make_test_stream().await;
+    let mut p_ctx: Context = build_get_context("/poison", HttpVersion::Http1_1);
+    assert_eq!(
+        plugin
+            .get_engine()
+            .handle_request(&mut p_stream, &mut p_ctx)
+            .await,
+        Status::Continue
+    );
+    assert_eq!(
+        plugin.get_engine().handle_response(&mut p_ctx),
+        Status::Continue
+    );
+    let mut non_matching_guard_ctx: Context = build_get_context("/replaced", HttpVersion::Http1_1);
+    let (mut r_stream, _r_cl): (Stream, TcpStream) = make_test_stream().await;
+    assert_eq!(
+        plugin
+            .get_engine()
+            .handle_request(&mut r_stream, &mut non_matching_guard_ctx)
+            .await,
+        Status::Continue
+    );
+    let rep_idx: usize = dedup_shard_index("GET\x1f/replaced");
+    {
+        let mut guard: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+            lock_shard(&plugin.get_engine().inner.shards[rep_idx]);
+        let _: Option<Arc<DedupFlight>> = guard.remove("GET\x1f/replaced");
+    }
+    assert_eq!(
+        plugin
+            .get_engine()
+            .handle_response(&mut non_matching_guard_ctx),
+        Status::Continue
+    );
+    let mut drop_replaced_ctx: Context = build_get_context("/drop-replaced", HttpVersion::Http1_1);
+    assert_eq!(
+        plugin
+            .get_engine()
+            .handle_request(&mut r_stream, &mut drop_replaced_ctx)
+            .await,
+        Status::Continue
+    );
+    let dr_idx: usize = dedup_shard_index("GET\x1f/drop-replaced");
+    {
+        let mut guard: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+            lock_shard(&plugin.get_engine().inner.shards[dr_idx]);
+        let _: Option<Arc<DedupFlight>> = guard.remove("GET\x1f/drop-replaced");
+    }
+    drop(drop_replaced_ctx);
+    assert!(DedupPlugin::get().is_none());
+    assert!(DedupPlugin::metrics().is_none());
+    let (mut s0, _c0): (Stream, TcpStream) = make_test_stream().await;
+    let mut ctx0: Context = build_get_context("/uninit", HttpVersion::Http1_1);
+    assert_eq!(
+        DedupRequestHook::try_handle_sync(&mut s0, &mut ctx0),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        DedupResponseHook::try_handle_sync(&mut s0, &mut ctx0),
+        Some(Status::Continue)
+    );
+    let req_hook0: DedupRequestHook = DedupRequestHook::new(&mut s0, &mut ctx0).await;
+    assert_eq!(req_hook0.handle(&mut s0, &mut ctx0).await, Status::Continue);
+    let resp_hook0: DedupResponseHook = DedupResponseHook::new(&mut s0, &mut ctx0).await;
+    assert_eq!(
+        resp_hook0.handle(&mut s0, &mut ctx0).await,
+        Status::Continue
+    );
+    let global: &'static DedupPlugin = DedupPlugin::init(DedupConfig::default());
+    assert!(DedupPlugin::get().is_some());
+    assert!(DedupPlugin::metrics().is_some());
+    assert_eq!(DedupRequestHook::try_handle_sync(&mut s0, &mut ctx0), None);
+    let req_hook1: DedupRequestHook = DedupRequestHook::new(&mut s0, &mut ctx0).await;
+    assert_eq!(req_hook1.handle(&mut s0, &mut ctx0).await, Status::Continue);
+    assert_eq!(
+        DedupResponseHook::try_handle_sync(&mut s0, &mut ctx0),
+        Some(Status::Continue)
+    );
+    let resp_hook1: DedupResponseHook = DedupResponseHook::new(&mut s0, &mut ctx0).await;
+    assert_eq!(
+        resp_hook1.handle(&mut s0, &mut ctx0).await,
+        Status::Continue
+    );
+    assert!(global.get_engine().metrics().get_leaders_total() >= 1);
+    BACKEND_CALLS.store(0, Ordering::SeqCst);
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut cfg: ServerConfig = ServerConfig::default();
+    cfg.set_address(addr.to_string())
+        .set_protocol(ServerProtocol::Http1);
+    let mut server: Server = Server::from(cfg);
+    server
+        .request_middleware::<DedupRequestHook>()
+        .route::<SlowBackendRoute>("/expensive")
+        .response_middleware::<DedupResponseHook>()
+        .response_middleware::<SendRespHook>();
+    let control: ServerControlHook = server.run().await.unwrap();
+    sleep(Duration::from_millis(30)).await;
+    let mut clients: Vec<JoinHandle<String>> = Vec::with_capacity(3);
+    for _ in 0..3usize {
+        clients.push(spawn(async move {
+            let mut tcp: TcpStream = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(
+                b"GET /expensive HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp: Vec<u8> = Vec::new();
+            let _: usize = timeout(Duration::from_secs(3), tcp.read_to_end(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        }));
+    }
+    sleep(Duration::from_millis(20)).await;
+    if let Some(gate) = BACKEND_GATE.get() {
+        gate.notify_waiters();
+    }
+    let mut leader_count: usize = 0;
+    let mut coalesced_count: usize = 0;
+    for handle in clients {
+        let raw: String = handle.await.unwrap();
+        assert!(raw.contains("200 OK"), "raw: {raw}");
+        assert!(raw.contains("singleflight-ok"), "raw: {raw}");
+        if raw.contains("LEADER") {
+            leader_count += 1;
+        }
+        if raw.contains("COALESCED") {
+            coalesced_count += 1;
+        }
+    }
+    assert_eq!(leader_count, 1);
+    assert_eq!(coalesced_count, 2);
+    assert_eq!(BACKEND_CALLS.load(Ordering::SeqCst), 1);
+    control.shutdown().await;
+}
+struct SlowBackendRoute;
+static BACKEND_CALLS: AtomicUsize = AtomicUsize::new(0);
+static BACKEND_GATE: OnceLock<Arc<Notify>> = OnceLock::new();
+impl ServerHook for SlowBackendRoute {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        BACKEND_CALLS.fetch_add(1, Ordering::SeqCst);
+        let gate: &Arc<Notify> = BACKEND_GATE.get_or_init(|| Arc::new(Notify::new()));
+        let _: Result<(), Elapsed> = timeout(Duration::from_millis(80), gate.notified()).await;
+        ctx.get_mut_response()
+            .set_status_code(HttpStatus::Ok.code())
+            .set_body(b"singleflight-ok");
+        Status::Continue
+    }
+}
+struct SendRespHook;
+impl ServerHook for SendRespHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/dedup/tests/dedup/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/dedup/src/const.rs
+```rust
+pub const HEADER_X_DEDUP_STATUS: &str = "x-dedup-status";
+pub const DEDUP_STATUS_LEADER: &str = "LEADER";
+pub const DEDUP_STATUS_COALESCED: &str = "COALESCED";
+pub const DEDUP_STATUS_BYPASS: &str = "BYPASS";
+pub const DEFAULT_MAX_INFLIGHT_FLIGHTS: usize = 16_384;
+pub const DEFAULT_MAX_COALESCED_BODY_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const DEDUP_SHARD_COUNT: usize = 64;
+pub(crate) const DEDUP_SHARD_MASK: usize = DEDUP_SHARD_COUNT - 1;
+pub(crate) const BYPASS_HASH_THRESHOLD: usize = 4;
+pub(crate) const ATTR_DEDUP_LEADER_GUARD: &str = "hyperlane.dedup.leader_guard";
+pub(crate) const ATTR_DEDUP_BYPASSED: &str = "hyperlane.dedup.bypassed";
+pub(crate) const PATH_SLASH: &str = "/";
+pub(crate) const PATH_SLASH_CHAR: char = '/';
+pub(crate) const PATH_SLASH_BYTE: u8 = b'/';
+pub(crate) const KEY_DELIM: char = '\x1f';
+pub(crate) const KEY_KV_SEP: char = '=';
+pub(crate) const QUERY_SEP: char = '?';
+pub(crate) const QUERY_PAIR_SEP: char = '&';
+pub(crate) const VALUE_JOIN_SEP: char = ',';
+```
+# Path: hyperlane/plugin/dedup/src/enum.rs
+```rust
+use super::*;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DedupStatus {
+    Leader,
+    Coalesced,
+    Bypass,
+}
+#[derive(Clone, Debug)]
+pub enum DedupOutcome {
+    Completed(Arc<CoalescedPayload>),
+    Aborted,
+}
+```
+# Path: hyperlane/plugin/dedup/src/static.rs
+```rust
+use super::*;
+pub(crate) static GLOBAL_DEDUP_PLUGIN: OnceLock<DedupPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/dedup/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#struct::*};
+pub(crate) use {r#fn::*, r#static::*};
+use std::{
+    array::from_fn,
+    collections::VecDeque,
+    fmt::{self, Display, Formatter},
+    hash::Hasher,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use {
+    hyperlane::{
+        AUTHORIZATION, ArcAnySendSync, COOKIE, Context, GET, HEAD, HashMapXxHash3_64,
+        HashMapXxHash3_64Factory, HashSetXxHash3_64, HashSetXxHash3_64Factory, Method, Request,
+        Response, ResponseError, ServerHook, Status, Stream, XxHash3_64,
+        tokio::{
+            sync::{Notify, futures::Notified},
+            time::timeout,
+        },
+    },
+    lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/dedup/src/fn.rs
+```rust
+use super::*;
+#[inline(always)]
+pub(crate) fn dedup_shard_index(key: &str) -> usize {
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(key.as_bytes());
+    (hasher.finish() as usize) & DEDUP_SHARD_MASK
+}
+#[inline(always)]
+pub(crate) fn lock_shard(
+    shard: &DedupShard,
+) -> MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> {
+    shard.flights.lock().unwrap_or_else(PoisonError::into_inner)
+}
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches(PATH_SLASH_CHAR);
+    if trimmed.is_empty() {
+        PATH_SLASH.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+#[inline(always)]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == PATH_SLASH {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
+}
+#[inline(always)]
+pub(crate) fn put_leader_guard(ctx: &mut Context, guard: DedupLeaderGuard) {
+    let boxed: ArcAnySendSync = Arc::new(Mutex::new(Some(guard)));
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_LEADER_GUARD.to_owned(), boxed);
+}
+#[inline(always)]
+pub(crate) fn take_leader_guard(ctx: &mut Context) -> Option<DedupLeaderGuard> {
+    let attr: ArcAnySendSync = ctx.get_mut_attributes().remove(ATTR_DEDUP_LEADER_GUARD)?;
+    let cell: &Mutex<Option<DedupLeaderGuard>> = attr.downcast_ref()?;
+    cell.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+#[inline(always)]
+pub(crate) fn mark_bypassed(ctx: &mut Context) {
+    let marker: ArcAnySendSync = Arc::new(true);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_BYPASSED.to_owned(), marker);
+}
+#[inline(always)]
+pub(crate) fn take_bypassed(ctx: &mut Context) -> bool {
+    ctx.get_mut_attributes()
+        .remove(ATTR_DEDUP_BYPASSED)
+        .is_some()
+}
+pub(crate) fn build_coalesced_h11_wire(resp: &CoalescedResponse, emit_header: bool) -> Vec<u8> {
+    let mut wire_resp: Response = Response::default();
+    wire_resp.set_status_code(resp.get_status_code());
+    for (name, value) in resp.get_headers() {
+        wire_resp.add_header(name, value);
+    }
+    if emit_header {
+        wire_resp.set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_COALESCED);
+    }
+    wire_resp.set_body(resp.get_body());
+    wire_resp.build()
+}
+pub(crate) async fn await_flight_outcome(flight: &DedupFlight) -> DedupOutcome {
+    loop {
+        let notified: Notified<'_> = flight.notify.notified();
+        if let Some(outcome) = flight.outcome.get() {
+            return outcome.clone();
+        }
+        notified.await;
+    }
+}
+```
+# Path: hyperlane/plugin/dedup/src/impl.rs
+```rust
+use super::*;
+impl Display for DedupStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let label: &str = match self {
+            Self::Leader => DEDUP_STATUS_LEADER,
+            Self::Coalesced => DEDUP_STATUS_COALESCED,
+            Self::Bypass => DEDUP_STATUS_BYPASS,
+        };
+        f.write_str(label)
+    }
+}
+impl Default for DedupConfig {
+    fn default() -> Self {
+        Self {
+            max_inflight_flights: DEFAULT_MAX_INFLIGHT_FLIGHTS,
+            max_body_bytes: DEFAULT_MAX_COALESCED_BODY_BYTES,
+            wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
+            include_query: true,
+            bypass_authenticated: true,
+            coalesce_error_statuses: false,
+            emit_status_header: true,
+            vary_headers: Vec::new(),
+            bypass_paths: Vec::new(),
+            bypass_prefixes: Vec::new(),
+        }
+    }
+}
+impl DedupConfig {
+    pub fn with_max_inflight_flights(mut self, max_flights: usize) -> Self {
+        self.set_max_inflight_flights(max_flights.max(1));
+        self
+    }
+    pub fn with_max_body_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_max_body_bytes(max_bytes);
+        self
+    }
+    pub fn with_wait_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.set_wait_timeout_ms(timeout_ms);
+        self
+    }
+    pub fn with_include_query(mut self, include_query: bool) -> Self {
+        self.set_include_query(include_query);
+        self
+    }
+    pub fn with_bypass_authenticated(mut self, bypass: bool) -> Self {
+        self.set_bypass_authenticated(bypass);
+        self
+    }
+    pub fn with_coalesce_error_statuses(mut self, coalesce_errors: bool) -> Self {
+        self.set_coalesce_error_statuses(coalesce_errors);
+        self
+    }
+    pub fn with_emit_status_header(mut self, emit: bool) -> Self {
+        self.set_emit_status_header(emit);
+        self
+    }
+    pub fn with_vary_headers<I, S>(mut self, headers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_vary_headers(headers.into_iter().map(Into::into).collect());
+        self
+    }
+    pub fn with_bypass_paths<I, S>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_bypass_paths(paths.into_iter().map(Into::into).collect());
+        self
+    }
+    pub fn with_bypass_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_bypass_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+}
+impl CoalescedPayload {
+    #[inline(always)]
+    pub fn get_response(&self) -> &CoalescedResponse {
+        let Self { response, .. } = self;
+        response
+    }
+    #[inline]
+    pub(crate) fn get_h11_wire(&self, emit_header: bool) -> &[u8] {
+        let Self { response, wire_h11 } = self;
+        wire_h11
+            .get_or_init(|| build_coalesced_h11_wire(response, emit_header))
+            .as_slice()
+    }
+}
+impl DedupLeaderGuard {
+    pub(crate) fn complete(mut self, outcome: DedupOutcome) {
+        let Self {
+            engine,
+            shard_idx,
+            key,
+            flight,
+            finished,
+        } = &mut self;
+        *finished = true;
+        let removed: bool = {
+            let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+                lock_shard(&engine.shards[*shard_idx]);
+            if map
+                .get(key.as_str())
+                .is_some_and(|cur: &Arc<DedupFlight>| Arc::ptr_eq(cur, flight))
+            {
+                let _: Option<Arc<DedupFlight>> = map.remove(key.as_str());
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            engine
+                .metrics
+                .active_flights
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+        if matches!(outcome, DedupOutcome::Aborted) {
+            engine.metrics.aborted_total.fetch_add(1, Ordering::Relaxed);
+        }
+        let _: Result<(), DedupOutcome> = flight.outcome.set(outcome);
+        flight.notify.notify_waiters();
+    }
+}
+impl Drop for DedupLeaderGuard {
+    fn drop(&mut self) {
+        let Self {
+            engine,
+            shard_idx,
+            key,
+            flight,
+            finished,
+        } = self;
+        if *finished {
+            return;
+        }
+        let removed: bool = {
+            let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+                lock_shard(&engine.shards[*shard_idx]);
+            if map
+                .get(key.as_str())
+                .is_some_and(|cur: &Arc<DedupFlight>| Arc::ptr_eq(cur, flight))
+            {
+                let _: Option<Arc<DedupFlight>> = map.remove(key.as_str());
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            engine
+                .metrics
+                .active_flights
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+        engine.metrics.aborted_total.fetch_add(1, Ordering::Relaxed);
+        let _: Result<(), DedupOutcome> = flight.outcome.set(DedupOutcome::Aborted);
+        flight.notify.notify_waiters();
+    }
+}
+impl DedupEngine {
+    pub fn new(config: DedupConfig) -> Self {
+        let vary_headers_lower: Box<[String]> = config
+            .get_vary_headers()
+            .iter()
+            .map(|name: &String| name.trim().to_ascii_lowercase())
+            .filter(|name: &String| !name.is_empty())
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let exact_list: Vec<String> = config
+            .get_bypass_paths()
+            .iter()
+            .map(|path: &String| path.trim().to_owned())
+            .filter(|path: &String| !path.is_empty())
+            .collect();
+        let (bypass_path_set, bypass_paths_small): (
+            Option<HashSetXxHash3_64<String>>,
+            Box<[String]>,
+        ) = if exact_list.len() > BYPASS_HASH_THRESHOLD {
+            let mut set: HashSetXxHash3_64<String> =
+                HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+            for item in exact_list {
+                let _: bool = set.insert(item);
+            }
+            (Some(set), Box::new([]))
+        } else {
+            (None, exact_list.into_boxed_slice())
+        };
+        let bypass_prefixes: Box<[String]> = config
+            .get_bypass_prefixes()
+            .iter()
+            .filter(|prefix: &&String| !prefix.trim().is_empty())
+            .map(|prefix: &String| normalize_prefix(prefix))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let has_path_bypasses: bool = bypass_path_set.is_some()
+            || !bypass_paths_small.is_empty()
+            || !bypass_prefixes.is_empty();
+        let shards: Box<[DedupShard; DEDUP_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| DedupShard {
+                flights: Mutex::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+            }));
+        Self {
+            inner: Arc::new(DedupEngineInner {
+                config,
+                vary_headers_lower,
+                bypass_path_set,
+                bypass_paths_small,
+                bypass_prefixes,
+                has_path_bypasses,
+                shards,
+                metrics: DedupMetrics::default(),
+            }),
+        }
+    }
+    #[inline(always)]
+    pub fn get_config(&self) -> &DedupConfig {
+        let Self { inner } = self;
+        &inner.config
+    }
+    #[inline]
+    pub fn metrics(&self) -> DedupMetricsSnapshot {
+        let Self { inner } = self;
+        let metrics: &DedupMetrics = &inner.metrics;
+        DedupMetricsSnapshot {
+            leaders_total: metrics.leaders_total.load(Ordering::Relaxed),
+            coalesced_total: metrics.coalesced_total.load(Ordering::Relaxed),
+            bypassed_total: metrics.bypassed_total.load(Ordering::Relaxed),
+            timed_out_total: metrics.timed_out_total.load(Ordering::Relaxed),
+            aborted_total: metrics.aborted_total.load(Ordering::Relaxed),
+            active_flights: metrics.active_flights.load(Ordering::Relaxed),
+        }
+    }
+    #[inline]
+    fn is_path_bypassed(&self, path: &str) -> bool {
+        let Self { inner } = self;
+        if !inner.has_path_bypasses {
+            return false;
+        }
+        if let Some(ref set) = inner.bypass_path_set {
+            if set.contains(path) {
+                return true;
+            }
+        } else if inner
+            .bypass_paths_small
+            .iter()
+            .any(|exact: &String| exact.as_str() == path)
+        {
+            return true;
+        }
+        inner
+            .bypass_prefixes
+            .iter()
+            .any(|prefix: &String| path_matches_prefix(path, prefix))
+    }
+    pub fn derive_key(&self, request: &Request) -> Option<String> {
+        let method: &Method = request.get_method();
+        if !method.is_get() && !method.is_head() {
+            return None;
+        }
+        let Self { inner } = self;
+        let config: &DedupConfig = &inner.config;
+        if config.get_bypass_authenticated()
+            && !request.get_headers().is_empty()
+            && (request.has_header(AUTHORIZATION) || request.has_header(COOKIE))
+        {
+            return None;
+        }
+        let path: &str = request.get_path().as_str();
+        if self.is_path_bypassed(path) {
+            return None;
+        }
+        let method_str: &str = if method.is_head() { HEAD } else { GET };
+        let mut key: String = String::with_capacity(method_str.len() + 1 + path.len() + 32);
+        key.push_str(method_str);
+        key.push(KEY_DELIM);
+        key.push_str(path);
+        if config.get_include_query() && !request.get_querys().is_empty() {
+            let mut pairs: Vec<(&String, &VecDeque<String>)> =
+                request.get_querys().iter().collect();
+            pairs.sort_unstable_by(
+                |a: &(&String, &VecDeque<String>), b: &(&String, &VecDeque<String>)| a.0.cmp(b.0),
+            );
+            key.push(QUERY_SEP);
+            for (idx, (qkey, qvals)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    key.push(QUERY_PAIR_SEP);
+                }
+                key.push_str(qkey);
+                key.push(KEY_KV_SEP);
+                for (v_idx, val) in qvals.iter().enumerate() {
+                    if v_idx > 0 {
+                        key.push(VALUE_JOIN_SEP);
+                    }
+                    key.push_str(val);
+                }
+            }
+        }
+        for header_name in inner.vary_headers_lower.iter() {
+            key.push(KEY_DELIM);
+            key.push_str(header_name);
+            key.push(KEY_KV_SEP);
+            if let Some(values) = request.get_headers().get(header_name.as_str()) {
+                for (v_idx, val) in values.iter().enumerate() {
+                    if v_idx > 0 {
+                        key.push(VALUE_JOIN_SEP);
+                    }
+                    key.push_str(val);
+                }
+            }
+        }
+        Some(key)
+    }
+    async fn send_coalesced_response(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        payload: &CoalescedPayload,
+    ) {
+        let Self { inner } = self;
+        let emit_header: bool = inner.config.get_emit_status_header();
+        let is_head: bool = ctx.get_request().get_method().is_head();
+        if !is_head
+            && ctx.get_request().get_version().is_http1_1()
+            && ctx.get_response().get_headers().is_empty()
+        {
+            let wire: &[u8] = payload.get_h11_wire(emit_header);
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return;
+        }
+        let captured: &CoalescedResponse = payload.get_response();
+        let resp: &mut Response = ctx.get_mut_response();
+        resp.set_status_code(captured.get_status_code());
+        for (name, value) in captured.get_headers() {
+            resp.add_header(name, value);
+        }
+        if emit_header {
+            resp.set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_COALESCED);
+        }
+        resp.set_body(captured.get_body());
+        if is_head {
+            let _: Result<(), ResponseError> =
+                stream.try_send_response_head(ctx.get_mut_response()).await;
+        } else {
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+        }
+    }
+    pub async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Self { inner } = self;
+        let Some(key) = self.derive_key(ctx.get_request()) else {
+            inner.metrics.bypassed_total.fetch_add(1, Ordering::Relaxed);
+            mark_bypassed(ctx);
+            return Status::Continue;
+        };
+        let shard_idx: usize = dedup_shard_index(&key);
+        let max_flights: usize = inner.config.get_max_inflight_flights();
+        let follower_flight: Option<Arc<DedupFlight>> = {
+            let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
+                lock_shard(&inner.shards[shard_idx]);
+            if let Some(existing) = map.get(key.as_str()) {
+                Some(Arc::clone(existing))
+            } else {
+                let current: usize = inner.metrics.active_flights.load(Ordering::Relaxed);
+                if current >= max_flights {
+                    drop(map);
+                    inner.metrics.bypassed_total.fetch_add(1, Ordering::Relaxed);
+                    mark_bypassed(ctx);
+                    return Status::Continue;
+                }
+                let created: Arc<DedupFlight> = Arc::new(DedupFlight {
+                    notify: Notify::new(),
+                    outcome: OnceLock::new(),
+                });
+                let _: Option<Arc<DedupFlight>> = map.insert(key.clone(), Arc::clone(&created));
+                inner.metrics.active_flights.fetch_add(1, Ordering::Relaxed);
+                inner.metrics.leaders_total.fetch_add(1, Ordering::Relaxed);
+                put_leader_guard(
+                    ctx,
+                    DedupLeaderGuard {
+                        engine: Arc::clone(inner),
+                        shard_idx,
+                        key,
+                        flight: created,
+                        finished: false,
+                    },
+                );
+                None
+            }
+        };
+        let Some(flight) = follower_flight else {
+            return Status::Continue;
+        };
+        let wait_ms: u64 = inner.config.get_wait_timeout_ms();
+        let outcome: Option<DedupOutcome> = if wait_ms == 0 {
+            Some(await_flight_outcome(&flight).await)
+        } else {
+            timeout(
+                Duration::from_millis(wait_ms),
+                await_flight_outcome(&flight),
+            )
+            .await
+            .ok()
+        };
+        match outcome {
+            Some(DedupOutcome::Completed(payload)) => {
+                inner
+                    .metrics
+                    .coalesced_total
+                    .fetch_add(1, Ordering::Relaxed);
+                self.send_coalesced_response(stream, ctx, &payload).await;
+                Status::Reject
+            }
+            Some(DedupOutcome::Aborted) => {
+                inner.metrics.bypassed_total.fetch_add(1, Ordering::Relaxed);
+                mark_bypassed(ctx);
+                Status::Continue
+            }
+            None => {
+                inner
+                    .metrics
+                    .timed_out_total
+                    .fetch_add(1, Ordering::Relaxed);
+                mark_bypassed(ctx);
+                Status::Continue
+            }
+        }
+    }
+    pub fn handle_response(&self, ctx: &mut Context) -> Status {
+        let Self { inner } = self;
+        let emit_header: bool = inner.config.get_emit_status_header();
+        if let Some(guard) = take_leader_guard(ctx) {
+            let resp: &Response = ctx.get_response();
+            let status_code: usize = resp.get_status_code();
+            let status_eligible: bool =
+                inner.config.get_coalesce_error_statuses() || (200..400).contains(&status_code);
+            let body_eligible: bool = resp.get_body().len() <= inner.config.get_max_body_bytes();
+            if status_eligible && body_eligible {
+                let mut headers: Vec<(String, String)> =
+                    Vec::with_capacity(resp.get_headers().len());
+                for (name, values) in resp.get_headers() {
+                    if !name.eq_ignore_ascii_case(HEADER_X_DEDUP_STATUS) {
+                        for val in values {
+                            headers.push((name.clone(), val.clone()));
+                        }
+                    }
+                }
+                let payload: Arc<CoalescedPayload> = Arc::new(CoalescedPayload {
+                    response: CoalescedResponse {
+                        status_code,
+                        headers,
+                        body: resp.get_body().clone(),
+                    },
+                    wire_h11: OnceLock::new(),
+                });
+                guard.complete(DedupOutcome::Completed(payload));
+            } else {
+                guard.complete(DedupOutcome::Aborted);
+            }
+            if emit_header {
+                ctx.get_mut_response()
+                    .set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_LEADER);
+            }
+            return Status::Continue;
+        }
+        if take_bypassed(ctx) && emit_header {
+            ctx.get_mut_response()
+                .set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_BYPASS);
+        }
+        Status::Continue
+    }
+}
+impl DedupPlugin {
+    pub fn init_in(slot: &OnceLock<Self>, config: DedupConfig) -> &Self {
+        slot.get_or_init(|| Self {
+            engine: Arc::new(DedupEngine::new(config)),
+        })
+    }
+    pub fn init(config: DedupConfig) -> &'static Self {
+        Self::init_in(&GLOBAL_DEDUP_PLUGIN, config)
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        GLOBAL_DEDUP_PLUGIN.get()
+    }
+    #[inline(always)]
+    pub fn get_engine(&self) -> &Arc<DedupEngine> {
+        let Self { engine } = self;
+        engine
+    }
+    #[inline]
+    pub fn metrics() -> Option<DedupMetricsSnapshot> {
+        Self::get().map(|plugin: &Self| plugin.get_engine().metrics())
+    }
+}
+impl ServerHook for DedupRequestHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, _: &mut Context) -> Option<Status> {
+        if DedupPlugin::get().is_none() {
+            return Some(Status::Continue);
+        }
+        None
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = DedupPlugin::get() else {
+            return Status::Continue;
+        };
+        plugin.get_engine().handle_request(stream, ctx).await
+    }
+}
+impl ServerHook for DedupResponseHook {
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = DedupPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        Some(plugin.get_engine().handle_response(ctx))
+    }
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = DedupPlugin::get() else {
+            return Status::Continue;
+        };
+        plugin.get_engine().handle_response(ctx)
+    }
+}
+```
+# Path: hyperlane/plugin/dedup/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct DedupConfig {
+    #[get(type(copy))]
+    pub(crate) max_inflight_flights: usize,
+    #[get(type(copy))]
+    pub(crate) max_body_bytes: usize,
+    #[get(type(copy))]
+    pub(crate) wait_timeout_ms: u64,
+    #[get(type(copy))]
+    pub(crate) include_query: bool,
+    #[get(type(copy))]
+    pub(crate) bypass_authenticated: bool,
+    #[get(type(copy))]
+    pub(crate) coalesce_error_statuses: bool,
+    #[get(type(copy))]
+    pub(crate) emit_status_header: bool,
+    pub(crate) vary_headers: Vec<String>,
+    pub(crate) bypass_paths: Vec<String>,
+    pub(crate) bypass_prefixes: Vec<String>,
+}
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct CoalescedResponse {
+    #[get(type(copy))]
+    pub(crate) status_code: usize,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+}
+#[derive(Debug)]
+pub struct CoalescedPayload {
+    pub(crate) response: CoalescedResponse,
+    pub(crate) wire_h11: OnceLock<Vec<u8>>,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, Getter, PartialEq)]
+pub struct DedupMetricsSnapshot {
+    #[get(type(copy))]
+    pub(crate) leaders_total: u64,
+    #[get(type(copy))]
+    pub(crate) coalesced_total: u64,
+    #[get(type(copy))]
+    pub(crate) bypassed_total: u64,
+    #[get(type(copy))]
+    pub(crate) timed_out_total: u64,
+    #[get(type(copy))]
+    pub(crate) aborted_total: u64,
+    #[get(type(copy))]
+    pub(crate) active_flights: usize,
+}
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct DedupMetrics {
+    pub(crate) leaders_total: AtomicU64,
+    pub(crate) coalesced_total: AtomicU64,
+    pub(crate) bypassed_total: AtomicU64,
+    pub(crate) timed_out_total: AtomicU64,
+    pub(crate) aborted_total: AtomicU64,
+    pub(crate) active_flights: AtomicUsize,
+}
+#[derive(Debug)]
+pub(crate) struct DedupFlight {
+    pub(crate) notify: Notify,
+    pub(crate) outcome: OnceLock<DedupOutcome>,
+}
+#[repr(align(128))]
+#[derive(Debug)]
+pub(crate) struct DedupShard {
+    pub(crate) flights: Mutex<HashMapXxHash3_64<String, Arc<DedupFlight>>>,
+}
+#[derive(Debug)]
+pub(crate) struct DedupEngineInner {
+    pub(crate) config: DedupConfig,
+    pub(crate) vary_headers_lower: Box<[String]>,
+    pub(crate) bypass_path_set: Option<HashSetXxHash3_64<String>>,
+    pub(crate) bypass_paths_small: Box<[String]>,
+    pub(crate) bypass_prefixes: Box<[String]>,
+    pub(crate) has_path_bypasses: bool,
+    pub(crate) shards: Box<[DedupShard; DEDUP_SHARD_COUNT]>,
+    pub(crate) metrics: DedupMetrics,
+}
+#[derive(Debug)]
+pub(crate) struct DedupLeaderGuard {
+    pub(crate) engine: Arc<DedupEngineInner>,
+    pub(crate) shard_idx: usize,
+    pub(crate) key: String,
+    pub(crate) flight: Arc<DedupFlight>,
+    pub(crate) finished: bool,
+}
+#[derive(Clone, Debug)]
+pub struct DedupEngine {
+    pub(crate) inner: Arc<DedupEngineInner>,
+}
+#[derive(Clone, Debug)]
+pub struct DedupPlugin {
+    pub(crate) engine: Arc<DedupEngine>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-79)]
+pub struct DedupRequestHook;
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(-64)]
+pub struct DedupResponseHook;
 ```
 # Path: hyperlane/plugin/websocket/README.md
 <div align="center">
@@ -20498,10 +22082,10 @@ fn receiver_count_tracks_every_subscriber_of_the_generated_key() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _first: Receiver<Vec<u8>> = web_socket
+    let _first: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
-    let _second: Receiver<Vec<u8>> = web_socket
+    let _second: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let count: usize = web_socket.receiver_count(broadcast_type);
@@ -20515,7 +22099,7 @@ fn both_point_to_point_orders_reach_the_same_channel() {
     let reverse: BroadcastType<String> =
         BroadcastType::PointToPoint(String::from("bob"), String::from("alice"));
     let key: String = BroadcastType::get_key(forward.clone());
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let forward_count: usize = web_socket.receiver_count(forward);
@@ -20530,14 +22114,14 @@ fn receiver_count_before_connected_reports_one_more_than_the_live_count() {
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
     let before_any: usize = web_socket.receiver_count_before_connected(broadcast_type.clone());
-    let _first: Receiver<Vec<u8>> = web_socket
+    let _first: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let after_one: usize = web_socket.receiver_count_before_connected(broadcast_type.clone());
-    let _second: Receiver<Vec<u8>> = web_socket
+    let _second: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
-    let _third: Receiver<Vec<u8>> = web_socket
+    let _third: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let after_three: usize = web_socket.receiver_count_before_connected(broadcast_type.clone());
@@ -20554,11 +22138,11 @@ fn receiver_count_after_closed_never_drops_below_zero() {
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
     let with_no_subscriber: usize = web_socket.receiver_count_after_closed(broadcast_type.clone());
-    let _first: Receiver<Vec<u8>> = web_socket
+    let _first: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let with_one_subscriber: usize = web_socket.receiver_count_after_closed(broadcast_type.clone());
-    let _second: Receiver<Vec<u8>> = web_socket
+    let _second: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let with_two_subscribers: usize = web_socket.receiver_count_after_closed(broadcast_type);
@@ -20584,10 +22168,10 @@ async fn try_send_delivers_the_payload_to_every_subscriber() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let mut first: Receiver<Vec<u8>> = web_socket
+    let mut first: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
-    let mut second: Receiver<Vec<u8>> = web_socket
+    let mut second: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let result: Result<Option<usize>, SendError<Vec<u8>>> =
@@ -20604,7 +22188,7 @@ async fn try_send_accepts_every_byte_vector_payload_shape() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let mut receiver: Receiver<Vec<u8>> = web_socket
+    let mut receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let from_str: Result<Option<usize>, SendError<Vec<u8>>> =
@@ -20628,7 +22212,7 @@ fn try_send_fails_and_hands_the_payload_back_when_no_subscriber_is_left() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let receiver: Receiver<Vec<u8>> = web_socket
+    let receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     drop(receiver);
@@ -20645,7 +22229,7 @@ fn send_returns_the_number_of_receivers() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let count: Option<usize> = web_socket.send(broadcast_type, "hello");
@@ -20666,7 +22250,7 @@ fn send_panics_when_the_channel_has_no_subscriber() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let receiver: Receiver<Vec<u8>> = web_socket
+    let receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     drop(receiver);
@@ -20678,7 +22262,7 @@ fn unsubscribing_a_key_removes_the_whole_channel() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let removed: Option<Broadcast<Vec<u8>>> = web_socket.get_broadcast_map().unsubscribe(&key);
@@ -20698,7 +22282,7 @@ fn a_cloned_web_socket_keeps_counting_the_subscribers_of_the_original() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let clone: WebSocket = web_socket.clone();
@@ -20711,7 +22295,7 @@ fn a_cloned_web_socket_does_not_share_later_map_insertions() {
     let clone: WebSocket = web_socket.clone();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _receiver: Receiver<Vec<u8>> = clone
+    let _receiver: BroadcastReceiver<Vec<u8>> = clone
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let clone_count: usize = clone.receiver_count(broadcast_type.clone());
@@ -20726,7 +22310,7 @@ fn debug_renders_the_inner_broadcast_map_without_panicking() {
     assert!(!empty.is_empty());
     let key: String =
         BroadcastType::<String>::get_key(BroadcastType::PointToGroup(String::from("room")));
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let populated: String = format!("{:?}", web_socket);
@@ -20802,7 +22386,8 @@ async fn sparse_websocket_run_interoperates_with_preexisting_legacy_broadcast_ch
     let ws: Arc<WebSocket> = Arc::new(WebSocket::new());
     let room: BroadcastType<String> = BroadcastType::PointToGroup(String::from("hybrid"));
     let key: String = BroadcastType::get_key(room.clone());
-    let mut external_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 16);
+    let mut external_rx: BroadcastReceiver<Vec<u8>> =
+        ws.get_broadcast_map().subscribe_or_insert(&key, 16);
     let (server_io, mut client_io): (DuplexStream, DuplexStream) = duplex(4096);
     let ws_task: Arc<WebSocket> = Arc::clone(&ws);
     let task: JoinHandle<()> = spawn(async move {
@@ -21063,7 +22648,7 @@ fn test_websocket_broadcast_map_accessors_and_send_merge() {
     let key: String = BroadcastType::get_key(room.clone());
     assert_eq!(ws.try_send(room.clone(), "nobody").unwrap(), None);
     let _sparse_sub: SparseWsSubscription = ws.sparse_hub.subscribe(&key, 4);
-    let dead_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
+    let dead_rx: BroadcastReceiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
     drop(dead_rx);
     assert_eq!(ws.try_send(room.clone(), "sparse-only").unwrap(), Some(1));
     assert_eq!(
@@ -21129,7 +22714,7 @@ async fn test_send_sparse_and_legacy_ws_frame_edge_cases() {
     let mut lstream: Stream =
         Stream::from_transport(TestWsTransport(ls_io), RequestConfig::low_security(), false);
     let bm: BroadcastMap<Vec<u8>> = BroadcastMap::default();
-    let mut lrx: Receiver<Vec<u8>> = bm.subscribe_or_insert("leg", 2);
+    let mut lrx: BroadcastReceiver<Vec<u8>> = bm.subscribe_or_insert("leg", 2);
     let big_raw: Vec<u8> = vec![b'y'; WS_COALESCE_MAX_BYTES];
     assert!(send_legacy_ws_frames(&mut lstream, &mut lrx, big_raw).await);
     let mut lread: usize = 0;
@@ -21143,7 +22728,7 @@ async fn test_send_sparse_and_legacy_ws_frame_edge_cases() {
     assert!(!send_legacy_ws_frames(&mut lstream, &mut lrx, b"first".to_vec()).await);
     let _: usize = lc_io.read(&mut drain_buf).await.unwrap();
     drop(lc_io);
-    let mut lrx2: Receiver<Vec<u8>> = bm.subscribe_or_insert("leg2", 2);
+    let mut lrx2: BroadcastReceiver<Vec<u8>> = bm.subscribe_or_insert("leg2", 2);
     assert!(!send_legacy_ws_frames(&mut lstream, &mut lrx2, b"x".to_vec()).await);
 }
 #[tokio::test]
@@ -21357,7 +22942,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
     {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String = BroadcastType::get_key(BroadcastType::PointToGroup("leg-rej".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, _c_io): (DuplexStream, DuplexStream) = duplex(256);
         let mut stream: Stream =
             Stream::from_transport(TestWsTransport(s_io), RequestConfig::low_security(), false);
@@ -21372,7 +22958,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String =
             BroadcastType::get_key(BroadcastType::PointToGroup("leg-flow".to_owned()));
-        let ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 8);
+        let ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 8);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -21409,7 +22996,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String =
             BroadcastType::get_key(BroadcastType::PointToGroup("leg-rrej".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -21436,7 +23024,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String =
             BroadcastType::get_key(BroadcastType::PointToGroup("leg-srej".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -21462,7 +23051,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
     {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String = BroadcastType::get_key(BroadcastType::PointToGroup("leg-err".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let key_t: String = key.clone();
@@ -21491,7 +23081,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
     {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String = BroadcastType::get_key(BroadcastType::PointToGroup("leg-lag".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 1);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 1);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -21536,7 +23127,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
     {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String = BroadcastType::get_key(BroadcastType::PointToGroup("leg-sf".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -21672,7 +23264,8 @@ impl ServerHook for TestWsBreakLegacySendHook {
             && let Some(key) = ctx.try_get_attribute::<String, _>("key")
         {
             let _: Option<Broadcast<Vec<u8>>> = ws.get_broadcast_map().unsubscribe(&key);
-            let dead_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
+            let dead_rx: BroadcastReceiver<Vec<u8>> =
+                ws.get_broadcast_map().subscribe_or_insert(&key, 4);
             drop(dead_rx);
         }
         ctx.get_mut_response().set_body(b"boom");
@@ -21698,7 +23291,8 @@ impl ServerHook for TestWsBreakSparseSendHook {
                     }
                 }
             }
-            let dead_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
+            let dead_rx: BroadcastReceiver<Vec<u8>> =
+                ws.get_broadcast_map().subscribe_or_insert(&key, 4);
             drop(dead_rx);
         }
         ctx.get_mut_response().set_body(b"boom");
@@ -21829,10 +23423,7 @@ use {
     hyperlane::{
         tokio::sync::{
             Notify,
-            broadcast::{
-                Receiver,
-                error::{RecvError, SendError, TryRecvError},
-            },
+            broadcast::error::{RecvError, SendError, TryRecvError},
             futures::Notified,
         },
         *,
@@ -22132,7 +23723,7 @@ pub(crate) async fn send_sparse_ws_frame(
 #[cold]
 pub(crate) async fn send_legacy_ws_frames(
     stream: &mut Stream,
-    legacy_rx: &mut Receiver<Vec<u8>>,
+    legacy_rx: &mut BroadcastReceiver<Vec<u8>>,
     first_raw: Vec<u8>,
 ) -> bool {
     let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
@@ -23637,7 +25228,7 @@ impl WebSocket {
         stream: &mut Stream,
         ctx: &mut Context,
         key: String,
-        mut legacy_rx: Receiver<Vec<u8>>,
+        mut legacy_rx: BroadcastReceiver<Vec<u8>>,
         connected_hook: ServerHookHandler,
         hooks: (ServerHookHandler, ServerHookHandler, ServerHookHandler),
     ) {
@@ -23778,7 +25369,7 @@ impl WebSocket {
             && let Some((legacy_key, legacy_rx)) = broadcast_type.with_key(|key: &str| {
                 broadcast_map
                     .subscribe(key)
-                    .map(|rx: Receiver<Vec<u8>>| (key.to_owned(), rx))
+                    .map(|rx: BroadcastReceiver<Vec<u8>>| (key.to_owned(), rx))
             })
         {
             drop(broadcast_type);
@@ -26686,6 +28277,1598 @@ pub struct EntityTag {
     pub(crate) len: u8,
 }
 ```
+# Path: hyperlane/plugin/csrf/README.md
+<div align="center">
+# hyperlane-plugin-csrf
+**Zero-Allocation Constant-Time CSRF Protection Middleware for Hyperlane**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-csrf)](https://crates.io/crates/hyperlane-plugin-csrf)
+[Plugin Ecosystem](../README.md) · [Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-csrf/latest/)
+</div>
+# Path: hyperlane/plugin/csrf/tests/mod.rs
+```rust
+mod csrf;
+use super::*;
+use std::{io, net::SocketAddr};
+use hyperlane::{
+    HttpVersion, RequestConfig,
+    tokio::{
+        self,
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+    },
+};
+```
+# Path: hyperlane/plugin/csrf/tests/csrf/fn.rs
+```rust
+use super::*;
+fn hex_of(bytes: &[u8]) -> String {
+    let mut out: String = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let pair: [u8; 2] = HEX_ENCODE_PAIRS[b as usize];
+        out.push(pair[0] as char);
+        out.push(pair[1] as char);
+    }
+    out
+}
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+fn req_with_headers(method: Method, path: &str, headers: &[(&str, &str)]) -> Request {
+    let mut req: Request = Request::default();
+    req.set_method(method);
+    req.set_path(path.to_owned());
+    for &(k, v) in headers {
+        let _: Option<VecDeque<String>> = req
+            .get_mut_headers()
+            .insert(k.to_owned(), VecDeque::from([v.to_owned()]));
+    }
+    req
+}
+#[test]
+fn test_csrf_crypto_fips180_rfc4231_rfc5869_and_constant_time() {
+    assert_eq!(
+        hex_of(&CsrfPlugin::sha256(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex_of(&CsrfPlugin::sha256(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let pad56: [u8; 56] = [b'a'; 56];
+    let pad64: [u8; 64] = [b'b'; 64];
+    let d56: [u8; 32] = CsrfPlugin::sha256(&pad56);
+    let mut scalar_state: [u32; 8] = SHA256_INIT;
+    let mut block0: [u8; 64] = [0u8; 64];
+    block0[..56].copy_from_slice(&pad56);
+    block0[56] = 0x80;
+    sha256_compress_scalar(&mut scalar_state, &block0);
+    let mut block1: [u8; 64] = [0u8; 64];
+    block1[56..64].copy_from_slice(&(56u64 * 8).to_be_bytes());
+    sha256_compress_scalar(&mut scalar_state, &block1);
+    assert_eq!(d56, sha256_state_to_bytes(&scalar_state));
+    let mut scalar_state2: [u32; 8] = SHA256_INIT;
+    sha256_compress_scalar(&mut scalar_state2, &pad64);
+    let mut simd_state2: [u32; 8] = SHA256_INIT;
+    sha256_compress(&mut simd_state2, &pad64);
+    assert_eq!(scalar_state2, simd_state2);
+    assert_eq!(
+        hex_of(&CsrfPlugin::hmac_sha256(&[0x0bu8; 20], b"Hi There")),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+    assert_eq!(
+        hex_of(&CsrfPlugin::hmac_sha256(
+            b"Jefe",
+            b"what do ya want for nothing?"
+        )),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    assert_eq!(
+        hex_of(&CsrfPlugin::hmac_sha256(
+            &[0xaau8; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First"
+        )),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    );
+    let ikm: [u8; 22] = [0x0bu8; 22];
+    let salt: [u8; 13] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+    ];
+    let info: [u8; 10] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+    assert_eq!(
+        hex_of(&CsrfPlugin::hkdf_sha256(&salt, &ikm, &info)),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+    );
+    let zero_salt_okm: [u8; 32] = CsrfPlugin::hkdf_sha256(&[], &ikm, &info);
+    let explicit_zero_okm: [u8; 32] = CsrfPlugin::hkdf_sha256(&[0u8; 32], &ikm, &info);
+    assert_eq!(zero_salt_okm, explicit_zero_okm);
+    assert!(CsrfPlugin::constant_time_eq(b"secret", b"secret"));
+    assert!(!CsrfPlugin::constant_time_eq(b"secret", b"secreT"));
+    assert!(!CsrfPlugin::constant_time_eq(b"secret", b"short"));
+    assert_eq!(decode_hex_nibble(b'0'), Some(0));
+    assert_eq!(decode_hex_nibble(b'9'), Some(9));
+    assert_eq!(decode_hex_nibble(b'a'), Some(10));
+    assert_eq!(decode_hex_nibble(b'f'), Some(15));
+    assert_eq!(decode_hex_nibble(b'A'), Some(10));
+    assert_eq!(decode_hex_nibble(b'F'), Some(15));
+    assert_eq!(decode_hex_nibble(b'g'), None);
+    assert!(decode_hex_32_stack(b"short").is_none());
+    let mut bad_hex: [u8; 64] = [b'a'; 64];
+    bad_hex[0] = b'z';
+    assert!(decode_hex_32_stack(&bad_hex).is_none());
+    bad_hex[0] = b'a';
+    bad_hex[1] = b'z';
+    assert!(decode_hex_32_stack(&bad_hex).is_none());
+}
+#[test]
+fn test_csrf_token_issuance_breach_masking_and_verification() {
+    let plugin: CsrfPlugin = CsrfPlugin::new(CsrfConfig::new(b"test-master-secret-key"));
+    let other_plugin: CsrfPlugin = CsrfPlugin::new(CsrfConfig::new(b"different-secret-key"));
+#[test]
+fn test_csrf_enums_config_builders_and_helpers() {
+    assert_eq!(CsrfSameSite::Strict.as_str(), COOKIE_SAME_SITE_STRICT);
+    assert_eq!(CsrfSameSite::Lax.as_str(), COOKIE_SAME_SITE_LAX);
+    assert_eq!(CsrfSameSite::None.as_str(), COOKIE_SAME_SITE_NONE);
+    for (outcome, allowed, label) in [
+        (CsrfOutcome::AllowSafe, true, OUTCOME_ALLOW_SAFE),
+        (CsrfOutcome::AllowExempt, true, OUTCOME_ALLOW_EXEMPT),
+        (CsrfOutcome::AllowToken, true, OUTCOME_ALLOW_TOKEN),
+        (CsrfOutcome::BlockedMissing, false, OUTCOME_BLOCKED_MISSING),
+        (
+            CsrfOutcome::BlockedMismatch,
+            false,
+            OUTCOME_BLOCKED_MISMATCH,
+        ),
+        (CsrfOutcome::BlockedOrigin, false, OUTCOME_BLOCKED_ORIGIN),
+    ] {
+        assert_eq!(outcome.is_allowed(), allowed);
+        assert_eq!(outcome.as_str(), label);
+        assert_eq!(outcome.to_string(), label);
+    }
+    for (m, expected) in [
+        (Method::Get, METHOD_BIT_GET),
+        (Method::Head, METHOD_BIT_HEAD),
+        (Method::Options, METHOD_BIT_OPTIONS),
+        (Method::Trace, METHOD_BIT_TRACE),
+        (Method::Post, METHOD_BIT_POST),
+        (Method::Put, METHOD_BIT_PUT),
+        (Method::Delete, METHOD_BIT_DELETE),
+        (Method::Patch, METHOD_BIT_PATCH),
+        (Method::Connect, METHOD_BIT_CONNECT),
+        (Method::Unknown("CUSTOM".to_owned()), 0),
+    ] {
+        assert_eq!(method_bit(&m), expected);
+    }
+    let cfg: CsrfConfig = CsrfConfig::new(b"builder-secret")
+        .with_mode(CsrfMode::Monitor)
+        .with_safe_methods([Method::Get, Method::Head])
+        .with_trusted_origins(["https://App.Example.Test", "  "])
+        .with_exempt_prefixes(["/webhooks", "/health/", "  "])
+        .with_cookie_name("csrf_tok")
+        .with_header_name("X-Custom-Csrf")
+        .with_form_field_name("csrf_field")
+        .with_check_fetch_metadata(false)
+        .with_allow_same_site(true)
+        .with_check_origin(false)
+        .with_check_form_body(false)
+#[test]
+fn test_csrf_evaluate_matrix_and_metrics() {
+    let plugin: CsrfPlugin =
+        CsrfPlugin::new(CsrfConfig::new(b"matrix-secret-key").with_exempt_prefixes(["/webhooks"]));
+#[tokio::test]
+async fn test_csrf_hooks_wire_h1_h2_head_monitor_and_auto_cookie() {
+    let (mut stream, mut client): (Stream, TcpStream) = make_test_stream().await;
+    let mut uninit_ctx: Context = Context::default();
+    assert!(CsrfPlugin::get().is_none());
+    assert_eq!(
+        CsrfRequestHook::try_handle_sync(&mut stream, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let uninit_req_hook: CsrfRequestHook = CsrfRequestHook::new(&mut stream, &mut uninit_ctx).await;
+    assert_eq!(
+        uninit_req_hook.handle(&mut stream, &mut uninit_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        CsrfResponseHook::try_handle_sync(&mut stream, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let uninit_resp_hook: CsrfResponseHook =
+        CsrfResponseHook::new(&mut stream, &mut uninit_ctx).await;
+    assert_eq!(
+        uninit_resp_hook.handle(&mut stream, &mut uninit_ctx).await,
+        Status::Continue
+    );
+    let plugin: &'static CsrfPlugin =
+        CsrfPlugin::init(CsrfConfig::new(b"hook-e2e-secret").with_exempt_prefixes(["/exempt"]));
+    assert!(CsrfPlugin::get().is_some());
+    let mut get_ctx: Context = Context::default();
+    get_ctx.get_mut_request().set_method(Method::Get);
+    get_ctx.get_mut_request().set_path("/home".to_owned());
+    assert_eq!(
+        CsrfRequestHook::try_handle_sync(&mut stream, &mut get_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        CsrfPlugin::get_outcome(&get_ctx),
+        Some(CsrfOutcome::AllowSafe)
+    );
+    assert_eq!(
+        CsrfResponseHook::try_handle_sync(&mut stream, &mut get_ctx),
+        Some(Status::Continue)
+    );
+    assert!(
+        get_ctx
+            .get_response()
+            .get_headers()
+            .contains_key(SET_COOKIE)
+    );
+```
+# Path: hyperlane/plugin/csrf/tests/csrf/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/csrf/src/const.rs
+```rust
+pub const DEFAULT_CSRF_COOKIE_NAME: &str = "__Host-csrf";
+pub const DEFAULT_CSRF_HEADER_NAME: &str = "x-csrf-token";
+pub const DEFAULT_CSRF_FORM_FIELD_NAME: &str = "_csrf";
+pub const DEFAULT_CSRF_COOKIE_PATH: &str = "/";
+pub const DEFAULT_CSRF_REJECT_STATUS: usize = 403;
+pub const DEFAULT_CSRF_REJECT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+pub const DEFAULT_CSRF_REJECT_BODY: &[u8] = b"CSRF validation failed";
+pub const ATTR_CSRF_OUTCOME: &str = "hyperlane.csrf.outcome";
+pub(crate) const ATTR_CSRF_REJECT_PENDING: &str = "hyperlane.csrf.reject_pending";
+pub(crate) const ATTR_CSRF_COOKIE_VALID: &str = "hyperlane.csrf.cookie_valid";
+pub(crate) const CSRF_HKDF_SALT: &[u8] = b"hyperlane-plugin-csrf-v1-salt";
+pub(crate) const CSRF_HKDF_INFO: &[u8] = b"hyperlane-csrf-token-hmac-sha256-v1";
+pub(crate) const FETCH_SITE_SAME_ORIGIN: &str = "same-origin";
+pub(crate) const FETCH_SITE_SAME_SITE: &str = "same-site";
+pub(crate) const FETCH_SITE_NONE: &str = "none";
+pub(crate) const FETCH_SITE_CROSS_SITE: &str = "cross-site";
+pub(crate) const FORM_URLENCODED_PREFIX: &str = "application/x-www-form-urlencoded";
+pub(crate) const SCHEME_SEPARATOR: &str = "://";
+pub(crate) const NULL_ORIGIN: &str = "null";
+pub(crate) const HTTP11_WIRE_PREFIX: &str = "HTTP/1.1 ";
+pub(crate) const WIRE_HEADER_CONTENT_TYPE: &str = "\r\ncontent-type: ";
+pub(crate) const WIRE_HEADER_CONTENT_LENGTH: &str = "\r\ncontent-length: ";
+pub(crate) const WIRE_HEADER_TAIL: &str = "\r\ncache-control: no-store\r\n\r\n";
+pub(crate) const COOKIE_ATTR_SEP: &str = "; ";
+pub(crate) const OUTCOME_ALLOW_SAFE: &str = "allow_safe";
+pub(crate) const OUTCOME_ALLOW_EXEMPT: &str = "allow_exempt";
+pub(crate) const OUTCOME_ALLOW_TOKEN: &str = "allow_token";
+pub(crate) const OUTCOME_BLOCKED_MISSING: &str = "blocked_missing";
+pub(crate) const OUTCOME_BLOCKED_MISMATCH: &str = "blocked_mismatch";
+pub(crate) const OUTCOME_BLOCKED_ORIGIN: &str = "blocked_origin";
+pub(crate) const METHOD_BIT_GET: u16 = 1 << 0;
+pub(crate) const METHOD_BIT_HEAD: u16 = 1 << 1;
+pub(crate) const METHOD_BIT_OPTIONS: u16 = 1 << 2;
+pub(crate) const METHOD_BIT_TRACE: u16 = 1 << 3;
+pub(crate) const METHOD_BIT_POST: u16 = 1 << 4;
+pub(crate) const METHOD_BIT_PUT: u16 = 1 << 5;
+pub(crate) const METHOD_BIT_DELETE: u16 = 1 << 6;
+pub(crate) const METHOD_BIT_PATCH: u16 = 1 << 7;
+pub(crate) const METHOD_BIT_CONNECT: u16 = 1 << 8;
+pub(crate) const STACK_LOWER_CAP: usize = 256;
+pub(crate) const STACK_HEADER_NAME_LEN: usize = 64;
+pub(crate) const MAX_FORM_SCAN_BYTES: usize = 64 * 1024;
+pub(crate) const UNMASKED_MAC_HEX_LEN: usize = 64;
+pub(crate) const MASKED_MAC_HEX_LEN: usize = 128;
+pub(crate) const COOKIE_PAIR_DELIMITER: char = ';';
+pub(crate) const COOKIE_KV_DELIMITER: char = '=';
+pub(crate) const BYTE_SEMICOLON: u8 = b';';
+pub(crate) const BYTE_EQUALS: u8 = b'=';
+pub(crate) const BYTE_AMPERSAND: u8 = b'&';
+pub(crate) const BYTE_SLASH: u8 = b'/';
+pub(crate) const BYTE_DOT: u8 = b'.';
+pub(crate) const BYTE_TAB: u8 = b'\t';
+pub(crate) const COOKIE_TOKEN_PUNCTUATION: &[u8] = b"!#$%&'*+-.^_`|~";
+pub(crate) const COOKIE_TOKEN_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        let ch: u8 = b as u8;
+        let mut ok: bool = ch.is_ascii_alphanumeric();
+        if !ok {
+            let mut j: usize = 0;
+            while j < COOKIE_TOKEN_PUNCTUATION.len() {
+                if COOKIE_TOKEN_PUNCTUATION[j] == ch {
+                    ok = true;
+                    break;
+                }
+                j += 1;
+            }
+        }
+        table[b] = ok;
+        b += 1;
+    }
+    table
+};
+pub(crate) const HEX_DIGITS_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
+    let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        table[b] = [HEX_DIGITS_LOWER[b >> 4], HEX_DIGITS_LOWER[b & 0x0f]];
+        b += 1;
+    }
+    table
+};
+pub(crate) const SHA256_INIT: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+pub(crate) const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+```
+# Path: hyperlane/plugin/csrf/src/enum.rs
+```rust
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CsrfMode {
+    #[default]
+    Block,
+    Monitor,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CsrfSameSite {
+    Strict,
+    #[default]
+    Lax,
+    None,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CsrfOutcome {
+    AllowSafe,
+    AllowExempt,
+    AllowToken,
+    BlockedMissing,
+    BlockedMismatch,
+    BlockedOrigin,
+}
+```
+# Path: hyperlane/plugin/csrf/src/static.rs
+```rust
+use super::*;
+pub(crate) static CSRF_PLUGIN: OnceLock<CsrfPlugin> = OnceLock::new();
+pub(crate) static CSRF_REJECT_MARKER: OnceLock<ArcAnySendSync> = OnceLock::new();
+pub(crate) static CSRF_COOKIE_VALID_MARKER: OnceLock<ArcAnySendSync> = OnceLock::new();
+pub(crate) static CSRF_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+```
+# Path: hyperlane/plugin/csrf/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#struct::*};
+pub(crate) use {r#fn::*, r#static::*};
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+use std::arch::aarch64::{
+    uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+};
+use std::{
+    collections::VecDeque,
+    fmt::{self, Display, Formatter},
+    str::{from_utf8, from_utf8_unchecked},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use {
+    hyperlane::{
+        ArcAnySendSync, CONTENT_TYPE, COOKIE, COOKIE_DOMAIN, COOKIE_HTTP_ONLY, COOKIE_MAX_AGE,
+        COOKIE_PATH, COOKIE_SAME_SITE, COOKIE_SAME_SITE_LAX, COOKIE_SAME_SITE_NONE,
+        COOKIE_SAME_SITE_STRICT, COOKIE_SECURE, Context, HOST, HashSetXxHash3_64,
+        HashSetXxHash3_64Factory, HttpStatus, Method, ORIGIN, REFERER, Request, ResponseError,
+        SEC_FETCH_SITE, SET_COOKIE, ServerHook, Status, Stream,
+    },
+    lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/csrf/src/fn.rs
+```rust
+use super::*;
+#[inline(always)]
+pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    out[0..4].copy_from_slice(&state[0].to_be_bytes());
+    out[4..8].copy_from_slice(&state[1].to_be_bytes());
+    out[8..12].copy_from_slice(&state[2].to_be_bytes());
+    out[12..16].copy_from_slice(&state[3].to_be_bytes());
+    out[16..20].copy_from_slice(&state[4].to_be_bytes());
+    out[20..24].copy_from_slice(&state[5].to_be_bytes());
+    out[24..28].copy_from_slice(&state[6].to_be_bytes());
+    out[28..32].copy_from_slice(&state[7].to_be_bytes());
+    out
+}
+#[inline]
+pub(crate) fn sha256_finalize_from_state(
+    mut state: [u32; 8],
+    data: &[u8],
+    prefix_bytes: u64,
+) -> [u8; 32] {
+    let bit_len: u64 = prefix_bytes.wrapping_add(data.len() as u64).wrapping_mul(8);
+    let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
+    }
+    let rem: usize = rem_slice.len();
+    let mut block: [u8; 64] = [0u8; 64];
+    block[..rem].copy_from_slice(rem_slice);
+    block[rem] = 0x80;
+    if rem < 56 {
+        block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut state, &block);
+    } else {
+        sha256_compress(&mut state, &block);
+        let mut last_block: [u8; 64] = [0u8; 64];
+        last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut state, &last_block);
+    }
+    sha256_state_to_bytes(&state)
+}
+#[inline(always)]
+pub(crate) fn sha256_finalize_32(
+    mut state: [u32; 8],
+    digest: &[u8; 32],
+    prefix_bytes: u64,
+) -> [u8; 32] {
+    let bit_len: u64 = prefix_bytes.wrapping_add(32).wrapping_mul(8);
+    let mut block: [u8; 64] = [0u8; 64];
+    block[..32].copy_from_slice(digest);
+    block[32] = 0x80;
+    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    sha256_compress(&mut state, &block);
+    sha256_state_to_bytes(&state)
+}
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let ptr: *const u8 = block.as_ptr();
+        let mut m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let mut m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        let mut m2: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
+        let mut m3: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
+        let k: *const u32 = SHA256_K.as_ptr();
+        let mut r: usize = 0;
+        while r < 48 {
+            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
+            let prev0: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t0);
+            efgh = vsha256h2q_u32(efgh, prev0, t0);
+            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
+            let prev1: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t1);
+            efgh = vsha256h2q_u32(efgh, prev1, t1);
+            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
+            let prev2: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t2);
+            efgh = vsha256h2q_u32(efgh, prev2, t2);
+            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
+            let prev3: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t3);
+            efgh = vsha256h2q_u32(efgh, prev3, t3);
+            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            r += 16;
+        }
+        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+#[inline(always)]
+fn sha256_round_at(s: &mut [u32; 8], base: usize, kw: u32) {
+    let a: u32 = s[base & 7];
+    let b: u32 = s[(base + 1) & 7];
+    let c: u32 = s[(base + 2) & 7];
+    let d: u32 = s[(base + 3) & 7];
+    let e: u32 = s[(base + 4) & 7];
+    let f: u32 = s[(base + 5) & 7];
+    let g: u32 = s[(base + 6) & 7];
+    let h: u32 = s[(base + 7) & 7];
+    let s1: u32 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let ch: u32 = (e & f) ^ ((!e) & g);
+    let temp1: u32 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(kw);
+    let s0: u32 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+    s[(base + 3) & 7] = d.wrapping_add(temp1);
+    s[(base + 7) & 7] = temp1.wrapping_add(s0.wrapping_add(maj));
+}
+pub(crate) fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w: [u32; 64] = [0u32; 64];
+    let (words, _): (&[[u8; 4]], &[u8]) = block.as_chunks::<4>();
+    for (slot, word) in w[..16].iter_mut().zip(words.iter()) {
+        *slot = u32::from_be_bytes(*word);
+    }
+    for i in 16..64usize {
+        let w15: u32 = w[i - 15];
+        let w2: u32 = w[i - 2];
+        let s0: u32 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1: u32 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let mut s: [u32; 8] = *state;
+    let (k_chunks, _): (&[[u32; 8]], &[u32]) = SHA256_K.as_chunks::<8>();
+    let (w_chunks, _): (&[[u32; 8]], &[u32]) = w.as_chunks::<8>();
+    for (k, w8) in k_chunks.iter().zip(w_chunks.iter()) {
+        sha256_round_at(&mut s, 0, k[0].wrapping_add(w8[0]));
+        sha256_round_at(&mut s, 7, k[1].wrapping_add(w8[1]));
+        sha256_round_at(&mut s, 6, k[2].wrapping_add(w8[2]));
+        sha256_round_at(&mut s, 5, k[3].wrapping_add(w8[3]));
+        sha256_round_at(&mut s, 4, k[4].wrapping_add(w8[4]));
+        sha256_round_at(&mut s, 3, k[5].wrapping_add(w8[5]));
+        sha256_round_at(&mut s, 2, k[6].wrapping_add(w8[6]));
+        sha256_round_at(&mut s, 1, k[7].wrapping_add(w8[7]));
+    }
+    for (dst, &delta) in state.iter_mut().zip(s.iter()) {
+        *dst = dst.wrapping_add(delta);
+    }
+}
+#[inline]
+pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let _: fn(&mut [u32; 8], &[u8; 64]) = sha256_compress_scalar;
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    sha256_compress_aarch64(state, block);
+    #[cfg(not(target_arch = "aarch64"))]
+    sha256_compress_scalar(state, block);
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_feature = "sha2"))]
+    sha256_compress_scalar(state, block);
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(not(target_endian = "little"))]
+    sha256_compress_scalar(state, block);
+}
+#[inline]
+pub(crate) fn precompute_hmac_sha256_key(key: &[u8]) -> HmacSha256Key {
+    let mut pad: [u8; 64] = [0x36u8; 64];
+    if key.len() > 64 {
+        let hashed: [u8; 32] = CsrfPlugin::sha256(key);
+        for (slot, &byte) in pad[..32].iter_mut().zip(hashed.iter()) {
+            *slot ^= byte;
+        }
+    } else {
+        for (slot, &byte) in pad[..key.len()].iter_mut().zip(key.iter()) {
+            *slot ^= byte;
+        }
+    }
+    let mut ipad_state: [u32; 8] = SHA256_INIT;
+    sha256_compress(&mut ipad_state, &pad);
+    for slot in &mut pad {
+        *slot ^= 0x6a;
+    }
+    let mut opad_state: [u32; 8] = SHA256_INIT;
+    sha256_compress(&mut opad_state, &pad);
+    HmacSha256Key {
+        ipad_state,
+        opad_state,
+    }
+}
+#[inline]
+pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32] {
+    let inner_hash: [u8; 32] = sha256_finalize_from_state(pre.ipad_state, data, 64);
+    sha256_finalize_32(pre.opad_state, &inner_hash, 64)
+}
+#[inline(always)]
+pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
+    let mut out: [u8; 64] = [0u8; 64];
+    for i in 0..32usize {
+        let pair: [u8; 2] = HEX_ENCODE_PAIRS[bytes[i] as usize];
+        out[i * 2] = pair[0];
+        out[i * 2 + 1] = pair[1];
+    }
+    out
+}
+#[inline(always)]
+pub(crate) fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+#[inline]
+pub(crate) fn decode_hex_32_stack(hex: &[u8]) -> Option<[u8; 32]> {
+    if hex.len() != UNMASKED_MAC_HEX_LEN {
+        return None;
+    }
+    let mut out: [u8; 32] = [0u8; 32];
+    for i in 0..32usize {
+        let hi: u8 = decode_hex_nibble(hex[i * 2])?;
+        let lo: u8 = decode_hex_nibble(hex[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+#[inline]
+pub(crate) fn parse_and_unmask_token(token: &str) -> Option<(&str, [u8; 32])> {
+    let (nonce, sig): (&str, &str) = token.split_once('.')?;
+    if nonce.is_empty() {
+        return None;
+    }
+    let sig_bytes: &[u8] = sig.as_bytes();
+    if sig_bytes.len() == UNMASKED_MAC_HEX_LEN {
+        let mac: [u8; 32] = decode_hex_32_stack(sig_bytes)?;
+        return Some((nonce, mac));
+    }
+    if sig_bytes.len() == MASKED_MAC_HEX_LEN {
+        let mask: [u8; 32] = decode_hex_32_stack(&sig_bytes[..UNMASKED_MAC_HEX_LEN])?;
+        let masked_mac: [u8; 32] = decode_hex_32_stack(&sig_bytes[UNMASKED_MAC_HEX_LEN..])?;
+        let mut unmasked: [u8; 32] = [0u8; 32];
+        for i in 0..32usize {
+            unmasked[i] = masked_mac[i] ^ mask[i];
+        }
+        return Some((nonce, unmasked));
+    }
+    None
+}
+#[inline(always)]
+pub(crate) fn method_bit(method: &Method) -> u16 {
+    match method {
+        Method::Get => METHOD_BIT_GET,
+        Method::Head => METHOD_BIT_HEAD,
+        Method::Options => METHOD_BIT_OPTIONS,
+        Method::Trace => METHOD_BIT_TRACE,
+        Method::Post => METHOD_BIT_POST,
+        Method::Put => METHOD_BIT_PUT,
+        Method::Delete => METHOD_BIT_DELETE,
+        Method::Patch => METHOD_BIT_PATCH,
+        Method::Connect => METHOD_BIT_CONNECT,
+        Method::Unknown(_) => 0,
+    }
+}
+#[inline(always)]
+pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b: u8| COOKIE_TOKEN_LUT[b as usize])
+}
+#[inline(always)]
+pub(crate) fn is_valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b: u8| b == BYTE_TAB || (b >= 0x20 && b != 0x7F))
+}
+#[inline]
+pub(crate) fn find_cookie_value<'a>(
+    raw_cookie: &'a str,
+    target_name: &str,
+    target_valid: bool,
+) -> Option<&'a str> {
+    if !target_valid || raw_cookie.is_empty() {
+        return None;
+    }
+    if raw_cookie.is_ascii() {
+        let bytes: &[u8] = raw_cookie.as_bytes();
+        let target: &[u8] = target_name.as_bytes();
+        let target_len: usize = target.len();
+        let len: usize = bytes.len();
+        let mut pos: usize = 0;
+        while pos < len {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len {
+                break;
+            }
+            let pair_start: usize = pos;
+            let mut pair_end: usize = pos;
+            while pair_end < len && bytes[pair_end] != BYTE_SEMICOLON {
+                pair_end += 1;
+            }
+            if pair_end - pair_start > target_len
+                && &bytes[pair_start..pair_start + target_len] == target
+            {
+                let mut eq_pos: usize = pair_start + target_len;
+                while eq_pos < pair_end && bytes[eq_pos].is_ascii_whitespace() {
+                    eq_pos += 1;
+                }
+                if eq_pos < pair_end && bytes[eq_pos] == BYTE_EQUALS {
+                    let mut val_start: usize = eq_pos + 1;
+                    while val_start < pair_end && bytes[val_start].is_ascii_whitespace() {
+                        val_start += 1;
+                    }
+                    let mut val_end: usize = pair_end;
+                    while val_end > val_start && bytes[val_end - 1].is_ascii_whitespace() {
+                        val_end -= 1;
+                    }
+                    let val_bytes: &[u8] = &bytes[val_start..val_end];
+                    if !val_bytes.iter().any(|&b: &u8| b <= 0x1F || b == 0x7F) {
+                        return Some(&raw_cookie[val_start..val_end]);
+                    }
+                }
+            }
+            pos = if pair_end < len { pair_end + 1 } else { len };
+        }
+        return None;
+    }
+    for part in raw_cookie.split(COOKIE_PAIR_DELIMITER) {
+        let trimmed: &'a str = part.trim();
+        if let Some((name, value)) = trimmed.split_once(COOKIE_KV_DELIMITER)
+            && name.trim() == target_name
+        {
+            let value: &'a str = value.trim();
+            if !value.bytes().any(|b: u8| b <= 0x1F || b == 0x7F) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+#[inline]
+pub(crate) fn get_request_header_back_ref<'a>(
+    request: &'a Request,
+    lower_name: &str,
+) -> Option<&'a str> {
+    if let Some(values) = request.get_headers().get(lower_name) {
+        return values.back().map(String::as_str);
+    }
+    if lower_name.len() <= STACK_HEADER_NAME_LEN
+        && lower_name.bytes().any(|b: u8| b.is_ascii_uppercase())
+    {
+        let mut stack_buf: [u8; STACK_HEADER_NAME_LEN] = [0u8; STACK_HEADER_NAME_LEN];
+        for (dst, &src) in stack_buf.iter_mut().zip(lower_name.as_bytes().iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower: &str = unsafe { from_utf8_unchecked(&stack_buf[..lower_name.len()]) };
+        return request
+            .get_headers()
+            .get(lower)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .map(String::as_str);
+    }
+    None
+}
+#[inline]
+pub(crate) fn extract_origin_from_referer(referer: &str) -> Option<&str> {
+    let trimmed: &str = referer.trim();
+    let sep_idx: usize = trimmed.find(SCHEME_SEPARATOR)?;
+    if sep_idx == 0 {
+        return None;
+    }
+    let after_scheme: usize = sep_idx + SCHEME_SEPARATOR.len();
+    let rest: &str = &trimmed[after_scheme..];
+    let end_rel: usize = rest
+        .bytes()
+        .position(|b: u8| b == BYTE_SLASH || b == b'?' || b == b'#')
+        .unwrap_or(rest.len());
+    if end_rel == 0 {
+        return None;
+    }
+    Some(&trimmed[..after_scheme + end_rel])
+}
+#[inline]
+pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some(sep_idx) = origin.find(SCHEME_SEPARATOR) else {
+        return false;
+    };
+    let authority: &str = &origin[sep_idx + SCHEME_SEPARATOR.len()..];
+    !authority.is_empty() && authority.eq_ignore_ascii_case(host.trim())
+}
+#[inline]
+pub(crate) fn is_trusted_origin(trusted_origins: &HashSetXxHash3_64<String>, origin: &str) -> bool {
+    if trusted_origins.is_empty() {
+        return false;
+    }
+    if trusted_origins.contains(origin) {
+        return true;
+    }
+    let bytes: &[u8] = origin.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
+        return false;
+    }
+    if bytes.len() <= STACK_LOWER_CAP {
+        let mut lower: [u8; STACK_LOWER_CAP] = [0u8; STACK_LOWER_CAP];
+        for (idx, &b) in bytes.iter().enumerate() {
+            lower[idx] = b.to_ascii_lowercase();
+        }
+        let lower_str: &str = unsafe { from_utf8_unchecked(&lower[..bytes.len()]) };
+        return trusted_origins.contains(lower_str);
+    }
+    trusted_origins.contains(&origin.to_ascii_lowercase())
+}
+#[inline]
+pub(crate) fn is_path_exempt(path: &str, prefixes: &[String]) -> bool {
+    let path_bytes: &[u8] = path.as_bytes();
+    for prefix in prefixes {
+        let pref_bytes: &[u8] = prefix.as_bytes();
+        if path_bytes.len() >= pref_bytes.len()
+            && &path_bytes[..pref_bytes.len()] == pref_bytes
+            && (path_bytes.len() == pref_bytes.len()
+                || pref_bytes.ends_with(&[BYTE_SLASH])
+                || path_bytes[pref_bytes.len()] == BYTE_SLASH)
+        {
+            return true;
+        }
+    }
+    false
+}
+#[inline]
+pub(crate) fn extract_form_csrf_token<'a>(body: &'a [u8], field_name: &str) -> Option<&'a str> {
+    if body.is_empty() || field_name.is_empty() || body.len() > MAX_FORM_SCAN_BYTES {
+        return None;
+    }
+    let target: &[u8] = field_name.as_bytes();
+    let target_len: usize = target.len();
+    let len: usize = body.len();
+    let mut pos: usize = 0;
+    while pos < len {
+        let mut end: usize = pos;
+        while end < len && body[end] != BYTE_AMPERSAND {
+            end += 1;
+        }
+        if end - pos > target_len
+            && &body[pos..pos + target_len] == target
+            && body[pos + target_len] == BYTE_EQUALS
+        {
+            let value_bytes: &[u8] = &body[pos + target_len + 1..end];
+            if !value_bytes.is_empty() {
+                return from_utf8(value_bytes).ok();
+            }
+        }
+        pos = if end < len { end + 1 } else { len };
+    }
+    None
+}
+#[inline]
+pub(crate) fn is_form_urlencoded_content_type(content_type: &str) -> bool {
+    let media: &str = content_type
+        .split(COOKIE_PAIR_DELIMITER)
+        .next()
+        .unwrap_or_default()
+        .trim();
+    media.eq_ignore_ascii_case(FORM_URLENCODED_PREFIX)
+}
+pub(crate) fn build_prebuilt_reject_wire(
+    status_code: usize,
+    content_type: &str,
+    body: &[u8],
+) -> Arc<[u8]> {
+    let reason: String = HttpStatus::phrase(status_code);
+    let safe_ct: &str = if is_valid_header_value(content_type) {
+        content_type
+    } else {
+        DEFAULT_CSRF_REJECT_CONTENT_TYPE
+    };
+    let head: String = format!(
+        "{HTTP11_WIRE_PREFIX}{status_code} {reason}{WIRE_HEADER_CONTENT_TYPE}{safe_ct}{WIRE_HEADER_CONTENT_LENGTH}{}{WIRE_HEADER_TAIL}",
+        body.len()
+    );
+    let mut wire: Vec<u8> = Vec::with_capacity(head.len() + body.len());
+    wire.extend_from_slice(head.as_bytes());
+    wire.extend_from_slice(body);
+    Arc::from(wire)
+}
+pub(crate) fn generate_nonce_hex(key: &HmacSha256Key) -> String {
+    let seq: u64 = CSRF_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos: u128 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d: Duration| d.as_nanos())
+        .unwrap_or(0);
+    let mut seed: [u8; 24] = [0u8; 24];
+    seed[0..8].copy_from_slice(&seq.to_le_bytes());
+    seed[8..24].copy_from_slice(&nanos.to_le_bytes());
+    let digest: [u8; 32] = hmac_sha256_with_key(key, &seed);
+    let hex: [u8; 64] = encode_hex_32_stack(&digest);
+    let nonce_str: &str = unsafe { from_utf8_unchecked(&hex[..32]) };
+    nonce_str.to_owned()
+}
+#[inline(always)]
+pub(crate) fn store_csrf_reject_pending(ctx: &mut Context) {
+    let marker: ArcAnySendSync =
+        Arc::clone(CSRF_REJECT_MARKER.get_or_init(|| Arc::new(CsrfRejectPending)));
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_CSRF_REJECT_PENDING.to_owned(), marker);
+}
+#[inline(always)]
+pub(crate) fn take_csrf_reject_pending(ctx: &mut Context) -> bool {
+    if ctx.get_attributes().is_empty() {
+        return false;
+    }
+    ctx.get_mut_attributes()
+        .remove(ATTR_CSRF_REJECT_PENDING)
+        .is_some()
+}
+#[inline(always)]
+pub(crate) fn mark_csrf_cookie_valid(ctx: &mut Context) {
+    let marker: ArcAnySendSync =
+        Arc::clone(CSRF_COOKIE_VALID_MARKER.get_or_init(|| Arc::new(CsrfCookieValidMarker)));
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_CSRF_COOKIE_VALID.to_owned(), marker);
+}
+#[inline(always)]
+pub(crate) fn has_csrf_cookie_valid(ctx: &Context) -> bool {
+    ctx.get_attributes().contains_key(ATTR_CSRF_COOKIE_VALID)
+}
+```
+# Path: hyperlane/plugin/csrf/src/impl.rs
+```rust
+use super::*;
+impl CsrfSameSite {
+    #[inline(always)]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Strict => COOKIE_SAME_SITE_STRICT,
+            Self::Lax => COOKIE_SAME_SITE_LAX,
+            Self::None => COOKIE_SAME_SITE_NONE,
+        }
+    }
+}
+impl CsrfOutcome {
+    #[inline(always)]
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::AllowSafe | Self::AllowExempt | Self::AllowToken)
+    }
+    #[inline(always)]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AllowSafe => OUTCOME_ALLOW_SAFE,
+            Self::AllowExempt => OUTCOME_ALLOW_EXEMPT,
+            Self::AllowToken => OUTCOME_ALLOW_TOKEN,
+            Self::BlockedMissing => OUTCOME_BLOCKED_MISSING,
+            Self::BlockedMismatch => OUTCOME_BLOCKED_MISMATCH,
+            Self::BlockedOrigin => OUTCOME_BLOCKED_ORIGIN,
+        }
+    }
+}
+impl Display for CsrfOutcome {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl CsrfMetrics {
+    #[inline(always)]
+    pub(crate) fn record(&self, outcome: CsrfOutcome) {
+        let Self {
+            allowed_safe,
+            allowed_token,
+            allowed_exempt,
+            blocked_missing,
+            blocked_mismatch,
+            blocked_origin,
+        } = self;
+        let counter: &AtomicU64 = match outcome {
+            CsrfOutcome::AllowSafe => &allowed_safe.value,
+            CsrfOutcome::AllowToken => &allowed_token.value,
+            CsrfOutcome::AllowExempt => &allowed_exempt.value,
+            CsrfOutcome::BlockedMissing => &blocked_missing.value,
+            CsrfOutcome::BlockedMismatch => &blocked_mismatch.value,
+            CsrfOutcome::BlockedOrigin => &blocked_origin.value,
+        };
+        let _: u64 = counter.fetch_add(1, Ordering::Relaxed);
+    }
+    #[inline]
+    pub(crate) fn snapshot(&self) -> CsrfMetricsSnapshot {
+        let Self {
+            allowed_safe,
+            allowed_token,
+            allowed_exempt,
+            blocked_missing,
+            blocked_mismatch,
+            blocked_origin,
+        } = self;
+        CsrfMetricsSnapshot {
+            allowed_safe: allowed_safe.value.load(Ordering::Relaxed),
+            allowed_token: allowed_token.value.load(Ordering::Relaxed),
+            allowed_exempt: allowed_exempt.value.load(Ordering::Relaxed),
+            blocked_missing: blocked_missing.value.load(Ordering::Relaxed),
+            blocked_mismatch: blocked_mismatch.value.load(Ordering::Relaxed),
+            blocked_origin: blocked_origin.value.load(Ordering::Relaxed),
+        }
+    }
+}
+impl Default for CsrfConfig {
+    fn default() -> Self {
+        Self {
+            secret: Vec::new(),
+            mode: CsrfMode::Block,
+            safe_methods: vec![Method::Get, Method::Head, Method::Options, Method::Trace],
+            trusted_origins: Vec::new(),
+            exempt_prefixes: Vec::new(),
+            cookie_name: DEFAULT_CSRF_COOKIE_NAME.to_owned(),
+            header_name: DEFAULT_CSRF_HEADER_NAME.to_owned(),
+            form_field_name: DEFAULT_CSRF_FORM_FIELD_NAME.to_owned(),
+            check_fetch_metadata: true,
+            allow_same_site: false,
+            check_origin: true,
+            check_form_body: true,
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        CSRF_PLUGIN.get()
+    }
+    pub fn new(config: CsrfConfig) -> Self {
+        let derived_key: [u8; 32] =
+            Self::hkdf_sha256(CSRF_HKDF_SALT, config.get_secret(), CSRF_HKDF_INFO);
+        let signing_key: HmacSha256Key = precompute_hmac_sha256_key(&derived_key);
+        let mut safe_methods_mask: u16 = 0;
+        for method in config.get_safe_methods() {
+            safe_methods_mask |= method_bit(method);
+        }
+        let mut trusted_origins_set: HashSetXxHash3_64<String> =
+            HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+        for origin in config.get_trusted_origins() {
+            let trimmed: &str = origin.trim();
+            if !trimmed.is_empty() {
+                let _: bool = trusted_origins_set.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+        let mut exempt_prefixes: Vec<String> = config
+            .get_exempt_prefixes()
+            .iter()
+            .map(|p: &String| p.trim().to_owned())
+            .filter(|p: &String| !p.is_empty())
+            .collect();
+        exempt_prefixes.sort();
+        exempt_prefixes.dedup();
+        let header_lower: String = config.get_header_name().trim().to_ascii_lowercase();
+        let cookie_name_valid: bool = is_valid_cookie_name(config.get_cookie_name());
+        let mut set_cookie_suffix: String = String::new();
+        let cookie_path: &str = config.get_cookie_path();
+        if !cookie_path.is_empty() && is_valid_header_value(cookie_path) {
+            set_cookie_suffix.push_str(COOKIE_ATTR_SEP);
+            set_cookie_suffix.push_str(COOKIE_PATH);
+            set_cookie_suffix.push(COOKIE_KV_DELIMITER);
+            set_cookie_suffix.push_str(cookie_path);
+        }
+        if let Some(domain) = config.get_cookie_domain()
+            && !domain.is_empty()
+            && is_valid_header_value(&domain)
+        {
+            set_cookie_suffix.push_str(COOKIE_ATTR_SEP);
+            set_cookie_suffix.push_str(COOKIE_DOMAIN);
+            set_cookie_suffix.push(COOKIE_KV_DELIMITER);
+            set_cookie_suffix.push_str(&domain);
+        }
+        if let Some(max_age) = config.get_cookie_max_age_secs() {
+            set_cookie_suffix.push_str(COOKIE_ATTR_SEP);
+            set_cookie_suffix.push_str(COOKIE_MAX_AGE);
+            set_cookie_suffix.push(COOKIE_KV_DELIMITER);
+            set_cookie_suffix.push_str(&max_age.to_string());
+        }
+        if config.get_cookie_secure() {
+            set_cookie_suffix.push_str(COOKIE_ATTR_SEP);
+            set_cookie_suffix.push_str(COOKIE_SECURE);
+        }
+        if config.get_cookie_http_only() {
+            set_cookie_suffix.push_str(COOKIE_ATTR_SEP);
+            set_cookie_suffix.push_str(COOKIE_HTTP_ONLY);
+        }
+        set_cookie_suffix.push_str(COOKIE_ATTR_SEP);
+        set_cookie_suffix.push_str(COOKIE_SAME_SITE);
+        set_cookie_suffix.push(COOKIE_KV_DELIMITER);
+        set_cookie_suffix.push_str(config.get_cookie_same_site().as_str());
+        let prebuilt_reject_wire: Arc<[u8]> = build_prebuilt_reject_wire(
+            config.get_reject_status(),
+            config.get_reject_content_type(),
+            config.get_reject_body(),
+        );
+        Self {
+            config,
+            signing_key,
+            safe_methods_mask,
+            trusted_origins_set,
+            exempt_prefixes: Arc::from(exempt_prefixes),
+            header_lower,
+            cookie_name_valid,
+            set_cookie_suffix,
+            prebuilt_reject_wire,
+            metrics: Arc::new(CsrfMetrics::default()),
+        }
+    }
+    #[inline(always)]
+    pub fn get_config(&self) -> &CsrfConfig {
+        let Self { config, .. } = self;
+        config
+    }
+    #[inline]
+    pub fn sha256(data: &[u8]) -> [u8; 32] {
+        sha256_finalize_from_state(SHA256_INIT, data, 0)
+    }
+    #[inline]
+    pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        let pre: HmacSha256Key = precompute_hmac_sha256_key(key);
+        hmac_sha256_with_key(&pre, data)
+    }
+    pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
+        let prk: [u8; 32] = if salt.is_empty() {
+            let zero_salt: [u8; 32] = [0u8; 32];
+            Self::hmac_sha256(&zero_salt, ikm)
+        } else {
+            Self::hmac_sha256(salt, ikm)
+        };
+        let mut expand_input: Vec<u8> = Vec::with_capacity(info.len() + 1);
+        expand_input.extend_from_slice(info);
+        expand_input.push(1u8);
+        Self::hmac_sha256(&prk, &expand_input)
+    }
+    #[inline]
+    pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff: u8 = 0;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+    #[inline]
+    pub fn verify_token(&self, token: &str) -> bool {
+        let Self { signing_key, .. } = self;
+        let Some((nonce, mac)) = parse_and_unmask_token(token) else {
+            return false;
+        };
+        let expected: [u8; 32] = hmac_sha256_with_key(signing_key, nonce.as_bytes());
+        Self::constant_time_eq(&mac, &expected)
+    }
+    #[inline]
+    pub fn tokens_match(&self, cookie_token: &str, submitted_token: &str) -> bool {
+        let Self { signing_key, .. } = self;
+        let Some((cookie_nonce, cookie_mac)) = parse_and_unmask_token(cookie_token) else {
+            return false;
+        };
+        let Some((submitted_nonce, submitted_mac)) = parse_and_unmask_token(submitted_token) else {
+            return false;
+        };
+        if !Self::constant_time_eq(cookie_nonce.as_bytes(), submitted_nonce.as_bytes()) {
+            return false;
+        }
+        if !Self::constant_time_eq(&cookie_mac, &submitted_mac) {
+            return false;
+        }
+        let expected: [u8; 32] = hmac_sha256_with_key(signing_key, cookie_nonce.as_bytes());
+        Self::constant_time_eq(&cookie_mac, &expected)
+    }
+    pub fn build_set_cookie_header(&self, token: &str) -> String {
+        let Self {
+            config,
+            set_cookie_suffix,
+            ..
+        } = self;
+        let cookie_name: &str = config.get_cookie_name();
+        let mut out: String =
+            String::with_capacity(cookie_name.len() + 1 + token.len() + set_cookie_suffix.len());
+        out.push_str(cookie_name);
+        out.push(COOKIE_KV_DELIMITER);
+        out.push_str(token);
+        out.push_str(set_cookie_suffix);
+        out
+    }
+    #[inline]
+    pub fn metrics_snapshot(&self) -> CsrfMetricsSnapshot {
+        let Self { metrics, .. } = self;
+        metrics.snapshot()
+    }
+    #[inline]
+    pub fn put_outcome(ctx: &mut Context, outcome: CsrfOutcome) {
+        let _: Option<ArcAnySendSync> = ctx
+            .get_mut_attributes()
+            .insert(ATTR_CSRF_OUTCOME.to_owned(), Arc::new(outcome));
+    }
+    #[inline]
+    pub fn get_outcome(ctx: &Context) -> Option<CsrfOutcome> {
+        ctx.get_attributes()
+            .get(ATTR_CSRF_OUTCOME)
+            .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<CsrfOutcome>().copied())
+    }
+    fn verify_origin_and_fetch_metadata(&self, request: &Request) -> bool {
+        let Self {
+            config,
+            trusted_origins_set,
+            ..
+        } = self;
+        let origin_header: Option<&str> = get_request_header_back_ref(request, ORIGIN)
+            .map(str::trim)
+            .filter(|v: &&str| !v.is_empty());
+        if config.get_check_fetch_metadata()
+            && let Some(site) = get_request_header_back_ref(request, SEC_FETCH_SITE)
+        {
+            let site_trimmed: &str = site.trim();
+            if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_SAME_ORIGIN)
+                || site_trimmed.eq_ignore_ascii_case(FETCH_SITE_NONE)
+            {
+            } else if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_SAME_SITE) {
+                if !config.get_allow_same_site()
+                    && !origin_header
+                        .is_some_and(|o: &str| is_trusted_origin(trusted_origins_set, o))
+                {
+                    return false;
+                }
+            } else if site_trimmed.eq_ignore_ascii_case(FETCH_SITE_CROSS_SITE) {
+                if !origin_header.is_some_and(|o: &str| is_trusted_origin(trusted_origins_set, o)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if config.get_check_origin() {
+            let candidate_origin: Option<&str> = match origin_header {
+                Some(origin) => Some(origin),
+                None => get_request_header_back_ref(request, REFERER)
+                    .and_then(extract_origin_from_referer),
+            };
+            if let Some(origin) = candidate_origin {
+                if origin.eq_ignore_ascii_case(NULL_ORIGIN) {
+                    return false;
+                }
+                if !trusted_origins_set.is_empty() {
+                    if !is_trusted_origin(trusted_origins_set, origin) {
+                        return false;
+                    }
+                } else {
+                    let host_ok: bool = get_request_header_back_ref(request, HOST)
+                        .is_some_and(|host: &str| origin_matches_host(origin, host));
+                    if !host_ok {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    #[inline]
+    pub(crate) fn request_has_valid_cookie(&self, request: &Request) -> bool {
+        let Self {
+            config,
+            cookie_name_valid,
+            ..
+        } = self;
+        get_request_header_back_ref(request, COOKIE)
+            .and_then(|raw: &str| {
+                find_cookie_value(raw, config.get_cookie_name(), *cookie_name_valid)
+            })
+            .is_some_and(|token: &str| self.verify_token(token))
+    }
+    pub fn evaluate(&self, request: &Request) -> CsrfOutcome {
+        let Self { metrics, .. } = self;
+        let outcome: CsrfOutcome = self.evaluate_inner(request);
+        metrics.record(outcome);
+        outcome
+    }
+    fn evaluate_inner(&self, request: &Request) -> CsrfOutcome {
+        let Self {
+            config,
+            safe_methods_mask,
+            exempt_prefixes,
+            header_lower,
+            cookie_name_valid,
+            ..
+        } = self;
+        if (*safe_methods_mask & method_bit(request.get_method())) != 0 {
+            return CsrfOutcome::AllowSafe;
+        }
+        if !exempt_prefixes.is_empty() && is_path_exempt(request.get_path(), exempt_prefixes) {
+            return CsrfOutcome::AllowExempt;
+        }
+        if !self.verify_origin_and_fetch_metadata(request) {
+            return CsrfOutcome::BlockedOrigin;
+        }
+        let Some(raw_cookie) = get_request_header_back_ref(request, COOKIE) else {
+            return CsrfOutcome::BlockedMissing;
+        };
+        let Some(cookie_token) =
+            find_cookie_value(raw_cookie, config.get_cookie_name(), *cookie_name_valid)
+        else {
+            return CsrfOutcome::BlockedMissing;
+        };
+        let submitted_token: Option<&str> = get_request_header_back_ref(request, header_lower)
+            .map(str::trim)
+            .filter(|v: &&str| !v.is_empty())
+            .or_else(|| {
+                if !config.get_check_form_body() {
+                    return None;
+                }
+                let ct: &str = get_request_header_back_ref(request, CONTENT_TYPE)?;
+                if !is_form_urlencoded_content_type(ct) {
+                    return None;
+                }
+                extract_form_csrf_token(request.get_body(), config.get_form_field_name())
+            });
+        let Some(submitted) = submitted_token else {
+            return CsrfOutcome::BlockedMissing;
+        };
+        if self.tokens_match(cookie_token, submitted) {
+            CsrfOutcome::AllowToken
+        } else {
+            CsrfOutcome::BlockedMismatch
+        }
+    }
+    pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
+        let Self {
+            config,
+            prebuilt_reject_wire,
+            ..
+        } = self;
+        if ctx.get_request().get_version().is_http1_1() && !ctx.get_request().get_method().is_head()
+        {
+            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire).await;
+            return;
+        }
+        ctx.get_mut_response()
+            .set_status_code(config.get_reject_status())
+            .set_header(CONTENT_TYPE, config.get_reject_content_type())
+            .set_body(config.get_reject_body().clone());
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
+    #[inline(always)]
+    pub(crate) fn handle_request_sync(&self, ctx: &mut Context) -> Option<Status> {
+        let Self { config, .. } = self;
+        let outcome: CsrfOutcome = self.evaluate(ctx.get_request());
+        Self::put_outcome(ctx, outcome);
+        if outcome == CsrfOutcome::AllowToken {
+            mark_csrf_cookie_valid(ctx);
+            return Some(Status::Continue);
+        }
+        if outcome.is_allowed() || config.get_mode() == CsrfMode::Monitor {
+            return Some(Status::Continue);
+        }
+        store_csrf_reject_pending(ctx);
+        None
+    }
+    pub(crate) async fn handle_request_async(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> Status {
+        let Self { config, .. } = self;
+        if take_csrf_reject_pending(ctx) {
+            self.send_reject(stream, ctx).await;
+            return Status::Reject;
+        }
+        let outcome: CsrfOutcome = self.evaluate(ctx.get_request());
+        Self::put_outcome(ctx, outcome);
+        if outcome == CsrfOutcome::AllowToken {
+            mark_csrf_cookie_valid(ctx);
+            return Status::Continue;
+        }
+        if outcome.is_allowed() || config.get_mode() == CsrfMode::Monitor {
+            return Status::Continue;
+        }
+        self.send_reject(stream, ctx).await;
+        Status::Reject
+    }
+}
+impl ServerHook for CsrfRequestHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CsrfPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        plugin.handle_request_sync(ctx)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CsrfPlugin::get() else {
+            return Status::Continue;
+        };
+        plugin.handle_request_async(stream, ctx).await
+    }
+}
+impl ServerHook for CsrfResponseHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if let Some(plugin) = CsrfPlugin::get() {
+```
+# Path: hyperlane/plugin/csrf/src/struct.rs
+```rust
+use super::*;
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct AlignedAtomicU64 {
+    pub(crate) value: AtomicU64,
+}
+#[derive(Debug, Default)]
+pub(crate) struct CsrfMetrics {
+    pub(crate) allowed_safe: AlignedAtomicU64,
+    pub(crate) allowed_token: AlignedAtomicU64,
+    pub(crate) allowed_exempt: AlignedAtomicU64,
+    pub(crate) blocked_missing: AlignedAtomicU64,
+    pub(crate) blocked_mismatch: AlignedAtomicU64,
+    pub(crate) blocked_origin: AlignedAtomicU64,
+}
+#[derive(Clone, Copy, Data, Debug, Default, Eq, PartialEq)]
+pub struct CsrfMetricsSnapshot {
+    #[get(type(copy))]
+    pub(crate) allowed_safe: u64,
+    #[get(type(copy))]
+    pub(crate) allowed_token: u64,
+    #[get(type(copy))]
+    pub(crate) allowed_exempt: u64,
+    #[get(type(copy))]
+    pub(crate) blocked_missing: u64,
+    #[get(type(copy))]
+    pub(crate) blocked_mismatch: u64,
+    #[get(type(copy))]
+    pub(crate) blocked_origin: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HmacSha256Key {
+    pub(crate) ipad_state: [u32; 8],
+    pub(crate) opad_state: [u32; 8],
+}
+pub(crate) struct CsrfRejectPending;
+pub(crate) struct CsrfCookieValidMarker;
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct CsrfConfig {
+    pub(crate) secret: Vec<u8>,
+    #[get(type(copy))]
+    pub(crate) mode: CsrfMode,
+    pub(crate) safe_methods: Vec<Method>,
+    pub(crate) trusted_origins: Vec<String>,
+    pub(crate) exempt_prefixes: Vec<String>,
+    pub(crate) cookie_name: String,
+    pub(crate) header_name: String,
+    pub(crate) form_field_name: String,
+    #[get(type(copy))]
+    pub(crate) check_fetch_metadata: bool,
+    #[get(type(copy))]
+    pub(crate) allow_same_site: bool,
+    #[get(type(copy))]
+    pub(crate) check_origin: bool,
+    #[get(type(copy))]
+    pub(crate) check_form_body: bool,
+    #[get(type(copy))]
+    #[get(type(copy))]
+    pub(crate) cookie_secure: bool,
+    #[get(type(copy))]
+    pub(crate) cookie_http_only: bool,
+    #[get(type(copy))]
+    pub(crate) cookie_same_site: CsrfSameSite,
+    #[get(type(clone))]
+    pub(crate) cookie_domain: Option<String>,
+    #[get(type(copy))]
+    pub(crate) cookie_max_age_secs: Option<u64>,
+    #[get(type(copy))]
+    pub(crate) reject_status: usize,
+    pub(crate) reject_content_type: String,
+    pub(crate) reject_body: Vec<u8>,
+}
+#[derive(Clone)]
+pub struct CsrfPlugin {
+    pub(crate) config: CsrfConfig,
+    pub(crate) signing_key: HmacSha256Key,
+    pub(crate) safe_methods_mask: u16,
+    pub(crate) trusted_origins_set: HashSetXxHash3_64<String>,
+    pub(crate) exempt_prefixes: Arc<[String]>,
+    pub(crate) header_lower: String,
+    pub(crate) cookie_name_valid: bool,
+    pub(crate) set_cookie_suffix: String,
+    pub(crate) prebuilt_reject_wire: Arc<[u8]>,
+    pub(crate) metrics: Arc<CsrfMetrics>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-99)]
+pub struct CsrfRequestHook;
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(-74)]
+pub struct CsrfResponseHook;
+```
 # Path: hyperlane/plugin/auth/README.md
 <div align="center">
 # hyperlane-plugin-auth
@@ -26703,7 +29886,7 @@ use std::{
 };
 use {
     hyperlane::{
-        RequestConfig,
+        HttpVersion, RequestConfig,
         tokio::{
             self,
             net::{TcpListener, TcpStream},
@@ -28746,6 +31929,7 @@ impl ApiKeyAuthenticator {
         Self {
             header_name: header_name.into().to_ascii_lowercase(),
             entries: Vec::new(),
+            key_index: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
         }
     }
     pub fn with_key<K, S, I, R>(mut self, api_key: K, subject: S, roles: I) -> Self
@@ -28755,9 +31939,15 @@ impl ApiKeyAuthenticator {
         I: IntoIterator<Item = R>,
         R: Into<String>,
     {
-        let Self { entries, .. } = &mut self;
+        let Self {
+            entries, key_index, ..
+        } = &mut self;
+        let key_bytes: Vec<u8> = api_key.into().into_bytes();
+        let idx: usize = entries.len();
+        let digest: [u8; 32] = JwtCodec::sha256(&key_bytes);
+        key_index.insert(digest, idx);
         entries.push((
-            api_key.into().into_bytes(),
+            key_bytes,
             subject.into(),
             roles.into_iter().map(Into::into).collect(),
         ));
@@ -28780,17 +31970,24 @@ impl ApiKeyAuthenticator {
         let Self {
             header_name,
             entries,
+            key_index,
         } = self;
         match request_header_back(ctx.get_request(), header_name) {
             None => Err(AuthError::MissingCredentials),
             Some(candidate) => {
                 let candidate_bytes: &[u8] = candidate.trim().as_bytes();
-                let mut matched_idx: Option<usize> = None;
-                for (idx, (secret, _, _)) in entries.iter().enumerate() {
-                    if JwtCodec::constant_time_eq(candidate_bytes, secret) {
-                        matched_idx = Some(idx);
+                let matched_idx: Option<usize> = if entries.len() > API_KEY_INDEX_THRESHOLD {
+                    let digest: [u8; 32] = JwtCodec::sha256(candidate_bytes);
+                    key_index.get(&digest).copied()
+                } else {
+                    let mut found: Option<usize> = None;
+                    for (idx, (secret, _, _)) in entries.iter().enumerate() {
+                        if JwtCodec::constant_time_eq(candidate_bytes, secret) {
+                            found = Some(idx);
+                        }
                     }
-                }
+                    found
+                };
                 match matched_idx {
                     Some(idx) => {
                         let (_, subject, roles): &(Vec<u8>, String, Vec<String>) = &entries[idx];
@@ -29095,6 +32292,40 @@ impl AuthPlugin {
             .remove(ATTR_AUTH_REJECT_MAP_KEY)
             .and_then(|raw: ArcAnySendSync| raw.downcast_ref::<AuthRejectKind>().copied())
     }
+    pub(crate) async fn send_reject(
+        &self,
+        kind: AuthRejectKind,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) {
+        let Self {
+            config,
+            prebuilt_401_wire,
+            prebuilt_403_wire,
+            ..
+        } = self;
+        if ctx.get_request().get_version().is_http1_1() {
+            let wire: &[u8] = match kind {
+                AuthRejectKind::Forbidden => prebuilt_403_wire,
+                AuthRejectKind::Unauthorized => prebuilt_401_wire,
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return;
+        }
+        let resp: &mut Response = ctx.get_mut_response();
+        match kind {
+            AuthRejectKind::Forbidden => {
+                resp.set_status_code(HttpStatus::Forbidden.code())
+                    .set_body(Vec::new());
+            }
+            AuthRejectKind::Unauthorized => {
+                resp.set_status_code(HttpStatus::Unauthorized.code())
+                    .set_header(WWW_AUTHENTICATE, config.get_www_authenticate())
+                    .set_body(Vec::new());
+            }
+        }
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
 }
 impl AuthHook {
     #[inline(always)]
@@ -29129,11 +32360,7 @@ impl AuthHook {
         ctx: &mut Context,
     ) -> Status {
         if let Some(reject_kind) = AuthPlugin::take_stashed_reject(ctx) {
-            let wire: &[u8] = match reject_kind {
-                AuthRejectKind::Forbidden => &plugin.prebuilt_403_wire,
-                AuthRejectKind::Unauthorized => &plugin.prebuilt_401_wire,
-            };
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            plugin.send_reject(reject_kind, stream, ctx).await;
             return Status::Reject;
         }
         let path: &str = ctx.get_request().get_path();
@@ -29149,19 +32376,24 @@ impl AuthHook {
         match auth_result {
             Ok(principal) => {
                 if !plugin.is_authorized(&principal) {
-                    let _: Result<(), ResponseError> =
-                        stream.try_send(&plugin.prebuilt_403_wire).await;
+                    plugin
+                        .send_reject(AuthRejectKind::Forbidden, stream, ctx)
+                        .await;
                     return Status::Reject;
                 }
                 AuthPlugin::put_principal(ctx, principal);
                 Status::Continue
             }
             Err(AuthError::Forbidden) => {
-                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_403_wire).await;
+                plugin
+                    .send_reject(AuthRejectKind::Forbidden, stream, ctx)
+                    .await;
                 Status::Reject
             }
             Err(_) => {
-                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_401_wire).await;
+                plugin
+                    .send_reject(AuthRejectKind::Unauthorized, stream, ctx)
+                    .await;
                 Status::Reject
             }
         }
@@ -29270,6 +32502,7 @@ pub struct JwtAuthenticator {
 pub struct ApiKeyAuthenticator {
     pub(crate) header_name: String,
     pub(crate) entries: Vec<(Vec<u8>, String, Vec<String>)>,
+    pub(crate) key_index: HashMapXxHash3_64<[u8; 32], usize>,
 }
 #[derive(Clone, Debug)]
 pub struct BasicAuthenticator {
@@ -36556,7 +39789,7 @@ mod openapi;
 use super::*;
 use std::{collections::VecDeque, io, net::SocketAddr};
 use hyperlane::{
-    OpenApiParamMeta, OpenApiResponseMeta, RequestConfig, inventory,
+    HttpVersion, OpenApiParamMeta, OpenApiResponseMeta, RequestConfig, inventory,
     tokio::{
         self,
         io::AsyncReadExt,
@@ -36965,6 +40198,75 @@ async fn test_openapi_plugin_request_paths_and_global_hook() {
             .await,
         Status::Continue
     );
+    let mut head_spec_ctx: Context = Context::default();
+    head_spec_ctx.get_mut_request().set_method(Method::Head);
+    head_spec_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    assert_eq!(
+        global.handle_request(&mut stream, &mut head_spec_ctx).await,
+        Status::Reject
+    );
+    let head_spec_resp: String = read_available(&mut client).await;
+    assert!(head_spec_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(head_spec_resp.ends_with("\r\n\r\n"));
+    let mut head_docs_ctx: Context = Context::default();
+    head_docs_ctx.get_mut_request().set_method(Method::Head);
+    head_docs_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_DOCS_PATH.to_owned());
+    assert_eq!(
+        global.handle_request(&mut stream, &mut head_docs_ctx).await,
+        Status::Reject
+    );
+    let head_docs_resp: String = read_available(&mut client).await;
+    assert!(head_docs_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(head_docs_resp.ends_with("\r\n\r\n"));
+    let mut h2_spec_200_ctx: Context = Context::default();
+    h2_spec_200_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http2)
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    assert_eq!(
+        global
+            .handle_request(&mut stream, &mut h2_spec_200_ctx)
+            .await,
+        Status::Reject
+    );
+    let h2_spec_200_resp: String = read_available(&mut client).await;
+    assert!(h2_spec_200_resp.contains("3.1.0"));
+    let mut h2_spec_304_ctx: Context = Context::default();
+    h2_spec_304_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http2)
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    set_req_headers(
+        h2_spec_304_ctx.get_mut_request(),
+        IF_NONE_MATCH,
+        &[global.get_spec_etag()],
+    );
+    assert_eq!(
+        global
+            .handle_request(&mut stream, &mut h2_spec_304_ctx)
+            .await,
+        Status::Reject
+    );
+    let h2_spec_304_resp: String = read_available(&mut client).await;
+    assert!(h2_spec_304_resp.starts_with("HTTP/1.1 304 Not Modified"));
+    let mut h2_docs_ctx: Context = Context::default();
+    h2_docs_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http2)
+        .set_path(DEFAULT_DOCS_PATH.to_owned());
+    assert_eq!(
+        global.handle_request(&mut stream, &mut h2_docs_ctx).await,
+        Status::Reject
+    );
+    let h2_docs_resp: String = read_available(&mut client).await;
+    assert!(h2_docs_resp.contains("text/html"));
 }
 ```
 # Path: hyperlane/plugin/openapi/tests/openapi/impl.rs
@@ -37472,7 +40774,7 @@ impl OpenApiPlugin {
             .set_header(CONTENT_TYPE, CONTENT_TYPE_JSON)
             .set_header(ETAG, spec_etag.clone())
             .set_header(CACHE_CONTROL, config.get_cache_control())
-            .set_body(spec_json);
+            .set_body(spec_json.clone());
         let spec_wire: Vec<u8> = spec_resp.build();
         let mut not_mod_resp: Response = Response::default();
         not_mod_resp
@@ -37480,21 +40782,24 @@ impl OpenApiPlugin {
             .set_header(ETAG, spec_etag.clone())
             .set_header(CACHE_CONTROL, config.get_cache_control());
         let spec_not_modified_wire: Vec<u8> = not_mod_resp.build();
-        let docs_html: String = render_docs_html(
+        let docs_html: Vec<u8> = render_docs_html(
             config.get_spec().get_info().get_title(),
             config.get_spec().get_info().get_version(),
             config.get_spec_path(),
-        );
+        )
+        .into_bytes();
         let mut docs_resp: Response = Response::default();
         docs_resp
             .set_status_code(HttpStatus::Ok.code())
             .set_header(CONTENT_TYPE, CONTENT_TYPE_HTML)
             .set_header(CACHE_CONTROL, config.get_cache_control())
-            .set_body(docs_html.into_bytes());
+            .set_body(docs_html.clone());
         let docs_wire: Vec<u8> = docs_resp.build();
         Self {
             config,
             spec_etag,
+            spec_json,
+            docs_html,
             spec_wire,
             spec_not_modified_wire,
             docs_wire,
@@ -37521,6 +40826,51 @@ impl OpenApiPlugin {
     pub fn get_docs_wire(&self) -> &[u8] {
         let Self { docs_wire, .. } = self;
         docs_wire
+    }
+    async fn send_wire_kind(&self, stream: &mut Stream, ctx: &mut Context, wire_kind: u8) {
+        let Self {
+            config,
+            spec_etag,
+            spec_json,
+            docs_html,
+            spec_wire,
+            spec_not_modified_wire,
+            docs_wire,
+        } = self;
+        let is_head: bool = ctx.get_request().get_method().is_head();
+        if ctx.get_request().get_version().is_http1_1()
+            && (!is_head || wire_kind == OPENAPI_WIRE_SPEC_304)
+        {
+            let wire: &[u8] = match wire_kind {
+                OPENAPI_WIRE_SPEC_304 => spec_not_modified_wire,
+                OPENAPI_WIRE_DOCS_200 => docs_wire,
+                _ => spec_wire,
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return;
+        }
+        let resp: &mut Response = ctx.get_mut_response();
+        match wire_kind {
+            OPENAPI_WIRE_SPEC_304 => {
+                resp.set_status_code(HttpStatus::NotModified.code())
+                    .set_header(ETAG, spec_etag.clone())
+                    .set_header(CACHE_CONTROL, config.get_cache_control());
+            }
+            OPENAPI_WIRE_DOCS_200 => {
+                resp.set_status_code(HttpStatus::Ok.code())
+                    .set_header(CONTENT_TYPE, CONTENT_TYPE_HTML)
+                    .set_header(CACHE_CONTROL, config.get_cache_control())
+                    .set_body(docs_html.clone());
+            }
+            _ => {
+                resp.set_status_code(HttpStatus::Ok.code())
+                    .set_header(CONTENT_TYPE, CONTENT_TYPE_JSON)
+                    .set_header(ETAG, spec_etag.clone())
+                    .set_header(CACHE_CONTROL, config.get_cache_control())
+                    .set_body(spec_json.clone());
+            }
+        }
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
     }
     #[inline(always)]
     pub(crate) fn try_handle_sync_request(&self, ctx: &mut Context) -> Option<Status> {
@@ -37551,41 +40901,32 @@ impl OpenApiPlugin {
     }
     #[inline(always)]
     pub(crate) async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        let Self {
-            config,
-            spec_etag,
-            spec_wire,
-            spec_not_modified_wire,
-            docs_wire,
-            ..
-        } = self;
         if let Some(wire_kind) = take_openapi_wire_kind(ctx) {
-            let wire: &[u8] = match wire_kind {
-                OPENAPI_WIRE_SPEC_304 => spec_not_modified_wire,
-                OPENAPI_WIRE_DOCS_200 => docs_wire,
-                _ => spec_wire,
-            };
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            self.send_wire_kind(stream, ctx, wire_kind).await;
             return Status::Reject;
         }
+        let Self {
+            config, spec_etag, ..
+        } = self;
         let method: &Method = ctx.get_request().get_method();
         if !method.is_get() && !method.is_head() {
             return Status::Continue;
         }
         let path: &str = ctx.get_request().get_path();
         if path == config.get_spec_path().as_str() {
-            let wire: &[u8] = if matches_spec_etag(ctx.get_request(), spec_etag) {
-                spec_not_modified_wire
+            let wire_kind: u8 = if matches_spec_etag(ctx.get_request(), spec_etag) {
+                OPENAPI_WIRE_SPEC_304
             } else {
-                spec_wire
+                OPENAPI_WIRE_SPEC_200
             };
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            self.send_wire_kind(stream, ctx, wire_kind).await;
             return Status::Reject;
         }
         if let Some(docs_path) = config.try_get_docs_path()
             && path == docs_path.as_str()
         {
-            let _: Result<(), ResponseError> = stream.try_send(docs_wire).await;
+            self.send_wire_kind(stream, ctx, OPENAPI_WIRE_DOCS_200)
+                .await;
             return Status::Reject;
         }
         Status::Continue
@@ -37681,6 +41022,8 @@ pub struct OpenApiConfig {
 pub struct OpenApiPlugin {
     pub(crate) config: OpenApiConfig,
     pub(crate) spec_etag: String,
+    pub(crate) spec_json: Vec<u8>,
+    pub(crate) docs_html: Vec<u8>,
     pub(crate) spec_wire: Vec<u8>,
     pub(crate) spec_not_modified_wire: Vec<u8>,
     pub(crate) docs_wire: Vec<u8>,
@@ -39669,6 +43012,1408 @@ pub struct ConcurrencyRequestHook;
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::response_middleware(85)]
 pub struct ConcurrencyResponseHook;
+```
+# Path: hyperlane/plugin/waf/README.md
+<div align="center">
+# hyperlane-plugin-waf
+**Zero-Allocation Compiled Aho-Corasick DFA Web Application Firewall Plugin**
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-waf)](https://crates.io/crates/hyperlane-plugin-waf)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-waf/latest/)
+</div>
+# Path: hyperlane/plugin/waf/tests/mod.rs
+```rust
+mod waf;
+use super::*;
+use std::{net::SocketAddr, time::Duration};
+use hyperlane::{
+    HttpVersion, RequestConfig, Server, ServerConfig, ServerControlHook, ServerProtocol,
+    tokio::{
+        self,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    },
+};
+```
+# Path: hyperlane/plugin/waf/tests/waf/fn.rs
+```rust
+use super::*;
+struct OkRoute;
+impl ServerHook for OkRoute {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        ctx.get_mut_response()
+            .set_status_code(HttpStatus::Ok.code())
+            .set_body(b"ok".as_slice());
+        Status::Continue
+    }
+}
+struct SendResp;
+impl ServerHook for SendResp {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+        Status::Continue
+    }
+}
+async fn make_connected_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (server_sock, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let stream: Stream = Stream::new(server_sock, RequestConfig::default(), false);
+    (stream, client)
+}
+async fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> String {
+    let mut sock: TcpStream = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(raw).await.unwrap();
+    sock.shutdown().await.unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    let _: usize = timeout(Duration::from_secs(5), sock.read_to_end(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}
+#[test]
+fn test_waf_helpers_display_and_dfa_edge_cases() {
+    assert_eq!(hex_nibble(b'0'), Some(0));
+    assert_eq!(hex_nibble(b'9'), Some(9));
+    assert_eq!(hex_nibble(b'a'), Some(10));
+    assert_eq!(hex_nibble(b'f'), Some(15));
+    assert_eq!(hex_nibble(b'A'), Some(10));
+    assert_eq!(hex_nibble(b'F'), Some(15));
+    assert_eq!(hex_nibble(b'g'), None);
+    assert_eq!(normalize_prefix(""), "/");
+    assert_eq!(normalize_prefix("/"), "/");
+    assert_eq!(normalize_prefix("api/v1/"), "/api/v1");
+    assert_eq!(normalize_prefix("/health/"), "/health");
+    assert!(prefix_matches("/anything", "/"));
+    assert!(!prefix_matches("relative", "/"));
+    assert!(prefix_matches("/api", "/api"));
+    assert!(prefix_matches("/api/v1", "/api"));
+    assert!(!prefix_matches("/apiv2", "/api"));
+    assert!(!prefix_matches("/other", "/api"));
+    assert_eq!(format!("{}", WafCategory::SqlInjection), "sqli");
+    assert_eq!(format!("{}", WafCategory::CrossSiteScripting), "xss");
+    assert_eq!(format!("{}", WafCategory::PathTraversal), "path-traversal");
+    assert_eq!(format!("{}", WafCategory::CommandInjection), "cmdi");
+    assert_eq!(format!("{}", WafCategory::SsrfOrXxe), "ssrf-xxe");
+    assert_eq!(format!("{}", WafCategory::ScannerUserAgent), "scanner-ua");
+    assert_eq!(format!("{}", WafCategory::Custom), "custom");
+    assert_eq!(format!("{}", WafLocation::Path), "path");
+    assert_eq!(format!("{}", WafLocation::Query), "query");
+    assert_eq!(format!("{}", WafLocation::Header), "header");
+    assert_eq!(format!("{}", WafLocation::UserAgent), "user-agent");
+    assert_eq!(format!("{}", WafLocation::Body), "body");
+    let empty_dfa: AhoCorasickDfa =
+        AhoCorasickDfa::compile(&[("empty".to_owned(), String::new(), WafCategory::Custom)]);
+    assert!(empty_dfa.is_empty());
+    assert_eq!(empty_dfa.rule_count(), 0);
+    assert_eq!(empty_dfa.state_count(), 1);
+    assert!(empty_dfa.find_raw(b"abc").is_none());
+    assert!(empty_dfa.find_decoded(b"abc", true).is_none());
+    let dfa: AhoCorasickDfa = AhoCorasickDfa::compile(&[
+        ("r-long".to_owned(), "abcd".to_owned(), WafCategory::Custom),
+        ("r-dup".to_owned(), "abcd".to_owned(), WafCategory::Custom),
+        ("r-suf".to_owned(), "bc".to_owned(), WafCategory::Custom),
+        ("r-pct".to_owned(), "%zz".to_owned(), WafCategory::Custom),
+    ]);
+    assert_eq!(dfa.rule_count(), 4);
+    assert!(dfa.state_count() > 1);
+    assert!(dfa.find_raw(b"").is_none());
+    assert!(dfa.find_decoded(b"", false).is_none());
+    assert_eq!(dfa.find_raw(b"xxABCD").unwrap().id, "r-suf");
+    assert_eq!(dfa.find_decoded(b"a%62%43", false).unwrap().id, "r-suf");
+    assert_eq!(dfa.find_decoded(b"x%zz!", false).unwrap().id, "r-pct");
+    assert!(dfa.find_decoded(b"tail%", false).is_none());
+    assert!(dfa.find_decoded(b"tail%2", false).is_none());
+    assert!(dfa.find_decoded(b"a+b", true).is_none());
+}
+#[test]
+fn test_waf_engine_categories_locations_exemptions_and_modes() {
+    let default_engine: WafEngine = WafEngine::new(WafConfig::default());
+    assert!(default_engine.rule_count() >= 40);
+    assert!(default_engine.state_count() > default_engine.rule_count());
+    assert_eq!(default_engine.get_config().get_mode(), WafMode::Block);
+    assert!(!default_engine.is_path_exempt("/normal"));
+    let mut clean_req: Request = Request::default();
+    clean_req.set_path("/api/items".to_owned());
+    clean_req
+        .get_mut_querys()
+        .insert("page".to_owned(), VecDeque::from(vec!["1".to_owned()]));
+    clean_req.get_mut_headers().insert(
+        USER_AGENT.to_owned(),
+        VecDeque::from(vec!["Mozilla/5.0".to_owned()]),
+    );
+    clean_req.set_body(b"{\"name\":\"hyperlane\"}".to_vec());
+    let clean_dec: WafDecision = default_engine.evaluate(&clean_req);
+    assert_eq!(clean_dec.get_action(), WafAction::Allow);
+    assert!(clean_dec.try_get_matched().is_none());
+    let mut path_req: Request = Request::default();
+    path_req.set_path("/files/..%2fetc/passwd".to_owned());
+    let path_dec: WafDecision = default_engine.evaluate(&path_req);
+    assert_eq!(path_dec.get_action(), WafAction::Block);
+    let path_hit: WafMatch = path_dec.get_matched();
+    assert_eq!(path_hit.get_category(), WafCategory::PathTraversal);
+    assert_eq!(path_hit.get_location(), WafLocation::Path);
+    assert!(!path_hit.get_rule_id().is_empty());
+    let mut qkey_req: Request = Request::default();
+    qkey_req.set_path("/search".to_owned());
+    qkey_req.get_mut_querys().insert(
+        "union+select".to_owned(),
+        VecDeque::from(vec!["1".to_owned()]),
+    );
+    let qkey_dec: WafDecision = default_engine.evaluate(&qkey_req);
+    assert_eq!(qkey_dec.get_action(), WafAction::Block);
+    assert_eq!(qkey_dec.get_matched().get_location(), WafLocation::Query);
+    assert_eq!(
+        qkey_dec.get_matched().get_category(),
+        WafCategory::SqlInjection
+    );
+    let mut qval_req: Request = Request::default();
+    qval_req.set_path("/search".to_owned());
+    qval_req.get_mut_querys().insert(
+        "q".to_owned(),
+        VecDeque::from(vec!["%3cScRiPt%3ealert(1)".to_owned()]),
+    );
+    let qval_dec: WafDecision = default_engine.evaluate(&qval_req);
+    assert_eq!(qval_dec.get_action(), WafAction::Block);
+    assert_eq!(
+        qval_dec.get_matched().get_category(),
+        WafCategory::CrossSiteScripting
+    );
+    assert_eq!(qval_dec.get_matched().get_location(), WafLocation::Query);
+    let mut ua_req: Request = Request::default();
+    ua_req.set_path("/".to_owned());
+    ua_req.get_mut_headers().insert(
+        USER_AGENT.to_owned(),
+        VecDeque::from(vec!["sqlmap/1.7".to_owned()]),
+    );
+    let ua_dec: WafDecision = default_engine.evaluate(&ua_req);
+    assert_eq!(ua_dec.get_action(), WafAction::Block);
+    assert_eq!(
+        ua_dec.get_matched().get_category(),
+        WafCategory::ScannerUserAgent
+    );
+    assert_eq!(ua_dec.get_matched().get_location(), WafLocation::UserAgent);
+    let mut hdr_req: Request = Request::default();
+    hdr_req.set_path("/".to_owned());
+    hdr_req.get_mut_headers().insert(
+        "x-forwarded-for".to_owned(),
+        VecDeque::from(vec!["${jndi:ldap://evil/a}".to_owned()]),
+    );
+    let hdr_dec: WafDecision = default_engine.evaluate(&hdr_req);
+    assert_eq!(hdr_dec.get_action(), WafAction::Block);
+    assert_eq!(hdr_dec.get_matched().get_category(), WafCategory::SsrfOrXxe);
+    assert_eq!(hdr_dec.get_matched().get_location(), WafLocation::Header);
+    let mut body_req: Request = Request::default();
+    body_req.set_path("/submit".to_owned());
+    body_req.set_body(b"cmd=ok; bash -i".to_vec());
+    let body_dec: WafDecision = default_engine.evaluate(&body_req);
+    assert_eq!(body_dec.get_action(), WafAction::Block);
+    assert_eq!(
+        body_dec.get_matched().get_category(),
+        WafCategory::CommandInjection
+    );
+    assert_eq!(body_dec.get_matched().get_location(), WafLocation::Body);
+    let snap: WafMetricsSnapshot = default_engine.metrics();
+    assert_eq!(snap.get_inspected_total(), 7);
+    assert_eq!(snap.get_blocked_total(), 6);
+    assert_eq!(snap.get_monitored_total(), 0);
+    assert_eq!(snap.get_exempt_total(), 0);
+    let cfg_custom: WafConfig = WafConfig::default()
+        .with_mode(WafMode::Monitor)
+        .with_sqli(false)
+        .with_xss(false)
+        .with_path_traversal(false)
+        .with_cmd_injection(false)
+        .with_ssrf_xxe(false)
+        .with_scanner_ua(false)
+        .with_inspect_path(false)
+        .with_inspect_query(false)
+        .with_inspect_headers(false)
+        .with_inspect_body(true)
+        .with_max_body_inspect_bytes(16)
+        .with_exempt_path("/p1")
+        .with_exempt_path("/p2")
+        .with_exempt_path("/p3")
+        .with_exempt_path("/p4")
+        .with_exempt_path("/p5")
+        .with_exempt_prefix("/internal/")
+        .with_custom_rule(WafRule::new(
+            "custom-secret",
+            "forbidden-token",
+            WafCategory::Custom,
+        ))
+        .with_reject_response(
+            HttpStatus::Forbidden,
+            "application/json",
+            b"{\"blocked\":true}".to_vec(),
+        );
+    let mon_engine: WafEngine = WafEngine::new(cfg_custom);
+    assert_eq!(mon_engine.rule_count(), 1);
+    let mut ex1: Request = Request::default();
+    ex1.set_path("/p5".to_owned());
+    assert_eq!(mon_engine.evaluate(&ex1).get_action(), WafAction::Exempt);
+    let mut ex2: Request = Request::default();
+    ex2.set_path("/internal/status".to_owned());
+    assert_eq!(mon_engine.evaluate(&ex2).get_action(), WafAction::Exempt);
+    let mut trunc_req: Request = Request::default();
+    trunc_req.set_path("/other".to_owned());
+    trunc_req.set_body(b"0123456789abcdef_forbidden-token".to_vec());
+    assert_eq!(
+        mon_engine.evaluate(&trunc_req).get_action(),
+        WafAction::Allow
+    );
+    let mut mon_hit_req: Request = Request::default();
+    mon_hit_req.set_path("/other".to_owned());
+    mon_hit_req.set_body(b"forbidden-token".to_vec());
+    let mon_dec: WafDecision = mon_engine.evaluate(&mon_hit_req);
+    assert_eq!(mon_dec.get_action(), WafAction::Monitor);
+    assert_eq!(mon_dec.get_matched().get_rule_id(), "custom-secret");
+    let mon_snap: WafMetricsSnapshot = mon_engine.metrics();
+    assert_eq!(mon_snap.get_exempt_total(), 2);
+    assert_eq!(mon_snap.get_monitored_total(), 1);
+    assert_eq!(mon_snap.get_inspected_total(), 2);
+    let small_ex_engine: WafEngine = WafEngine::new(
+        WafConfig::default()
+            .with_inspect_body(false)
+            .with_max_body_inspect_bytes(0)
+            .with_exempt_path("/healthz"),
+    );
+    assert!(small_ex_engine.is_path_exempt("/healthz"));
+    assert!(!small_ex_engine.is_path_exempt("/api"));
+    let mut no_body_req: Request = Request::default();
+    no_body_req.set_path("/ok".to_owned());
+    no_body_req.set_body(b"union select * from users".to_vec());
+    assert_eq!(
+        small_ex_engine.evaluate(&no_body_req).get_action(),
+        WafAction::Allow
+    );
+    let unbounded_engine: WafEngine =
+        WafEngine::new(WafConfig::default().with_max_body_inspect_bytes(0));
+    assert_eq!(
+        unbounded_engine.evaluate(&no_body_req).get_action(),
+        WafAction::Block
+    );
+    let local_slot: OnceLock<WafPlugin> = OnceLock::new();
+    let local_plugin: &WafPlugin = WafPlugin::init_in(&local_slot, WafConfig::default());
+    assert!(local_plugin.get_engine().rule_count() > 0);
+}
+#[tokio::test]
+async fn test_waf_hook_lifecycle_and_end_to_end_server() {
+    let (mut stream, mut client): (Stream, TcpStream) = make_connected_stream().await;
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request().set_path("/clean".to_owned());
+    assert!(WafPlugin::get().is_none());
+    assert!(WafPlugin::metrics().is_none());
+    assert_eq!(
+        WafHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let uninit_hook: WafHook = WafHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        uninit_hook.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let _: &'static WafPlugin = WafPlugin::init(WafConfig::default().with_exempt_path("/bypass"));
+    assert!(WafPlugin::get().is_some());
+    assert!(WafPlugin::metrics().is_some());
+    assert_eq!(
+        WafHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    assert!(WafEngine::get_match(&ctx).is_none());
+    let direct_clean_hook: WafHook = WafHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        direct_clean_hook.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let mut bad_ctx: Context = Context::default();
+    bad_ctx
+        .get_mut_request()
+        .set_path("/items".to_owned())
+        .set_body(b"<script>alert(1)</script>".to_vec());
+    assert_eq!(WafHook::try_handle_sync(&mut stream, &mut bad_ctx), None);
+    let stashed_match: WafMatch = WafEngine::get_match(&bad_ctx).unwrap();
+    assert_eq!(
+        stashed_match.get_category(),
+        WafCategory::CrossSiteScripting
+    );
+    let reject_hook: WafHook = WafHook::new(&mut stream, &mut bad_ctx).await;
+    assert_eq!(
+        reject_hook.handle(&mut stream, &mut bad_ctx).await,
+        Status::Reject
+    );
+    let mut h1_buf: [u8; 512] = [0u8; 512];
+    let n: usize = client.read(&mut h1_buf).await.unwrap();
+    let h1_text: String = String::from_utf8_lossy(&h1_buf[..n]).into_owned();
+    assert!(h1_text.starts_with("HTTP/1.1 403 Forbidden"));
+    let mut direct_bad_h2_ctx: Context = Context::default();
+    direct_bad_h2_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_path("/items".to_owned())
+        .set_body(b"1 union select password".to_vec());
+    let h2_hook: WafHook = WafHook::new(&mut stream, &mut direct_bad_h2_ctx).await;
+    assert_eq!(
+        h2_hook.handle(&mut stream, &mut direct_bad_h2_ctx).await,
+        Status::Reject
+    );
+    assert_eq!(
+        direct_bad_h2_ctx.get_response().get_status_code(),
+        HttpStatus::Forbidden.code()
+    );
+    assert!(WafEngine::get_match(&direct_bad_h2_ctx).is_some());
+    let probe_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+    let mut server: Server = Server::default();
+    let mut server_cfg: ServerConfig = ServerConfig::default();
+    server_cfg
+        .set_address(addr.to_string())
+        .set_protocol(ServerProtocol::Http1);
+    server
+        .server_config(server_cfg)
+        .request_middleware::<WafHook>()
+        .route::<OkRoute>("/api/test")
+        .route::<OkRoute>("/bypass")
+        .response_middleware::<SendResp>();
+    let control: ServerControlHook = server.run().await.unwrap();
+    let ok_resp: String = send_raw_http(
+        addr,
+        b"GET /api/test?name=alice HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(ok_resp.ends_with("ok"));
+    let blocked_resp: String = send_raw_http(
+        addr,
+        b"GET /api/test?q=1%27%20or%20%271%27=%271 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(blocked_resp.starts_with("HTTP/1.1 403 Forbidden"));
+    let exempt_resp: String = send_raw_http(
+        addr,
+        b"GET /bypass?q=%3cscript%3e HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(exempt_resp.starts_with("HTTP/1.1 200 OK"));
+    control.shutdown().await;
+    control.wait().await;
+}
+```
+# Path: hyperlane/plugin/waf/tests/waf/mod.rs
+```rust
+mod r#fn;
+use super::*;
+```
+# Path: hyperlane/plugin/waf/src/const.rs
+```rust
+pub const ATTR_WAF_MATCH: &str = "hyperlane.waf.match";
+pub const DEFAULT_MAX_BODY_INSPECT_BYTES: usize = 65_536;
+pub const DEFAULT_WAF_REJECT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+pub const DEFAULT_WAF_REJECT_BODY: &[u8] = b"Forbidden";
+pub(crate) const ATTR_WAF_REJECTED_MARKER: &str = "hyperlane.waf.rejected";
+pub(crate) const PATH_SLASH: &str = "/";
+pub(crate) const PATH_SLASH_CHAR: char = '/';
+pub(crate) const PATH_SLASH_BYTE: u8 = b'/';
+pub(crate) const BYTE_PERCENT: u8 = b'%';
+pub(crate) const BYTE_PLUS: u8 = b'+';
+pub(crate) const BYTE_SPACE: u8 = b' ';
+pub(crate) const NO_MATCH: u32 = u32::MAX;
+pub(crate) const EXEMPT_HASH_THRESHOLD: usize = 4;
+pub(crate) const BUILTIN_SQLI_RULES: [(&str, &str); 11] = [
+    ("sqli-union-select", "union select"),
+    ("sqli-union-all-select", "union all select"),
+    ("sqli-or-tautology-quote", "' or '1'='1"),
+    ("sqli-or-tautology-num", "' or 1=1"),
+    ("sqli-drop-table", "; drop table"),
+    ("sqli-delete-from", "; delete from"),
+    ("sqli-waitfor-delay", "waitfor delay"),
+    ("sqli-sleep-call", "sleep("),
+    ("sqli-benchmark-call", "benchmark("),
+    ("sqli-info-schema", "information_schema"),
+    ("sqli-into-outfile", "into outfile"),
+];
+pub(crate) const BUILTIN_XSS_RULES: [(&str, &str); 10] = [
+    ("xss-script-open", "<script"),
+    ("xss-script-close", "</script"),
+    ("xss-javascript-uri", "javascript:"),
+    ("xss-onerror-attr", "onerror="),
+    ("xss-onload-attr", "onload="),
+    ("xss-onclick-attr", "onclick="),
+    ("xss-onmouseover-attr", "onmouseover="),
+    ("xss-document-cookie", "document.cookie"),
+    ("xss-iframe-tag", "<iframe"),
+    ("xss-svg-onload", "<svg/onload"),
+];
+pub(crate) const BUILTIN_TRAVERSAL_RULES: [(&str, &str); 6] = [
+    ("lfi-dotdot-slash", "../"),
+    ("lfi-dotdot-backslash", "..\\"),
+    ("lfi-etc-passwd", "/etc/passwd"),
+    ("lfi-etc-shadow", "/etc/shadow"),
+    ("lfi-proc-self", "/proc/self/"),
+    ("lfi-windows-dir", "c:\\windows\\"),
+];
+pub(crate) const BUILTIN_CMDI_RULES: [(&str, &str); 7] = [
+    ("cmdi-semicolon-cat", "; cat "),
+    ("cmdi-semicolon-bash", "; bash "),
+    ("cmdi-pipe-sh", "| sh"),
+    ("cmdi-pipe-bash", "| bash"),
+    ("cmdi-subshell", "$("),
+    ("cmdi-bin-sh", "/bin/sh"),
+    ("cmdi-bin-bash", "/bin/bash"),
+];
+pub(crate) const BUILTIN_SSRF_XXE_RULES: [(&str, &str); 6] = [
+    ("xxe-entity", "<!entity"),
+    ("xxe-doctype", "<!doctype"),
+    ("ssrf-file-uri", "file:///"),
+    ("ssrf-gopher-uri", "gopher://"),
+    ("ssrf-aws-metadata", "169.254.169.254"),
+    ("ssti-jndi-lookup", "${jndi:"),
+];
+pub(crate) const BUILTIN_SCANNER_UA_RULES: [(&str, &str); 7] = [
+    ("ua-sqlmap", "sqlmap"),
+    ("ua-nikto", "nikto"),
+    ("ua-acunetix", "acunetix"),
+    ("ua-nessus", "nessus"),
+    ("ua-masscan", "masscan"),
+    ("ua-dirbuster", "dirbuster"),
+    ("ua-zgrab", "zgrab"),
+];
+pub(crate) const LABEL_CATEGORY_SQLI: &str = "sqli";
+pub(crate) const LABEL_CATEGORY_XSS: &str = "xss";
+pub(crate) const LABEL_CATEGORY_TRAVERSAL: &str = "path-traversal";
+pub(crate) const LABEL_CATEGORY_CMDI: &str = "cmdi";
+pub(crate) const LABEL_CATEGORY_SSRF_XXE: &str = "ssrf-xxe";
+pub(crate) const LABEL_CATEGORY_SCANNER_UA: &str = "scanner-ua";
+pub(crate) const LABEL_CATEGORY_CUSTOM: &str = "custom";
+pub(crate) const LABEL_LOCATION_PATH: &str = "path";
+pub(crate) const LABEL_LOCATION_QUERY: &str = "query";
+pub(crate) const LABEL_LOCATION_HEADER: &str = "header";
+pub(crate) const LABEL_LOCATION_USER_AGENT: &str = "user-agent";
+pub(crate) const LABEL_LOCATION_BODY: &str = "body";
+```
+# Path: hyperlane/plugin/waf/src/enum.rs
+```rust
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WafMode {
+    #[default]
+    Block,
+    Monitor,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WafCategory {
+    SqlInjection,
+    CrossSiteScripting,
+    PathTraversal,
+    CommandInjection,
+    SsrfOrXxe,
+    ScannerUserAgent,
+    Custom,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WafLocation {
+    Path,
+    Query,
+    Header,
+    UserAgent,
+    Body,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WafAction {
+    Allow,
+    Exempt,
+    Monitor,
+    Block,
+}
+```
+# Path: hyperlane/plugin/waf/src/static.rs
+```rust
+use super::*;
+pub(crate) static GLOBAL_WAF_PLUGIN: OnceLock<WafPlugin> = OnceLock::new();
+```
+# Path: hyperlane/plugin/waf/src/lib.rs
+```rust
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+pub use {r#const::*, r#enum::*, r#struct::*};
+pub(crate) use {r#fn::*, r#static::*};
+use std::{
+    collections::VecDeque,
+    fmt::{self, Display, Formatter},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use {
+    hyperlane::{
+        ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
+        HttpStatus, Request, Response, ResponseError, ServerHook, Status, Stream, USER_AGENT,
+    },
+    lombok_macros::*,
+};
+```
+# Path: hyperlane/plugin/waf/src/fn.rs
+```rust
+use super::*;
+#[inline(always)]
+pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+pub(crate) fn normalize_prefix(prefix: &str) -> String {
+    let trimmed: &str = prefix.trim();
+    if trimmed.is_empty() || trimmed == PATH_SLASH {
+        return PATH_SLASH.to_owned();
+    }
+    let without_trailing: &str = trimmed.trim_end_matches(PATH_SLASH_CHAR);
+    if without_trailing.starts_with(PATH_SLASH) {
+        without_trailing.to_owned()
+    } else {
+        let mut out: String = String::with_capacity(without_trailing.len() + 1);
+        out.push(PATH_SLASH_CHAR);
+        out.push_str(without_trailing);
+        out
+    }
+}
+#[inline(always)]
+pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
+    if normalized_prefix == PATH_SLASH {
+        return path.starts_with(PATH_SLASH);
+    }
+    let Some(rest) = path.strip_prefix(normalized_prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
+}
+pub(crate) fn build_reject_wire(config: &WafConfig) -> Vec<u8> {
+    let mut resp: Response = Response::default();
+    resp.set_status_code(config.get_reject_status().code())
+        .set_header(CONTENT_TYPE, config.get_reject_content_type())
+        .set_body(config.get_reject_body().clone());
+    resp.build()
+}
+#[inline(always)]
+pub(crate) fn mark_waf_rejected(ctx: &mut Context) {
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_WAF_REJECTED_MARKER.to_owned(), Arc::new(true));
+}
+#[inline(always)]
+pub(crate) fn take_waf_rejected(ctx: &mut Context) -> bool {
+    ctx.get_mut_attributes()
+        .remove(ATTR_WAF_REJECTED_MARKER)
+        .is_some()
+}
+```
+# Path: hyperlane/plugin/waf/src/impl.rs
+```rust
+use super::*;
+impl Display for WafCategory {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let label: &str = match self {
+            Self::SqlInjection => LABEL_CATEGORY_SQLI,
+            Self::CrossSiteScripting => LABEL_CATEGORY_XSS,
+            Self::PathTraversal => LABEL_CATEGORY_TRAVERSAL,
+            Self::CommandInjection => LABEL_CATEGORY_CMDI,
+            Self::SsrfOrXxe => LABEL_CATEGORY_SSRF_XXE,
+            Self::ScannerUserAgent => LABEL_CATEGORY_SCANNER_UA,
+            Self::Custom => LABEL_CATEGORY_CUSTOM,
+        };
+        f.write_str(label)
+    }
+}
+impl Display for WafLocation {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let label: &str = match self {
+            Self::Path => LABEL_LOCATION_PATH,
+            Self::Query => LABEL_LOCATION_QUERY,
+            Self::Header => LABEL_LOCATION_HEADER,
+            Self::UserAgent => LABEL_LOCATION_USER_AGENT,
+            Self::Body => LABEL_LOCATION_BODY,
+        };
+        f.write_str(label)
+    }
+}
+impl WafRule {
+    pub fn new<I, P>(id: I, pattern: P, category: WafCategory) -> Self
+    where
+        I: Into<String>,
+        P: Into<String>,
+    {
+        Self {
+            id: id.into(),
+            pattern: pattern.into(),
+            category,
+        }
+    }
+}
+impl Default for WafConfig {
+    fn default() -> Self {
+        Self {
+            mode: WafMode::Block,
+            enable_sqli: true,
+            enable_xss: true,
+            enable_path_traversal: true,
+            enable_cmd_injection: true,
+            enable_ssrf_xxe: true,
+            enable_scanner_ua: true,
+            inspect_path: true,
+            inspect_query: true,
+            inspect_headers: true,
+            inspect_body: true,
+            max_body_inspect_bytes: DEFAULT_MAX_BODY_INSPECT_BYTES,
+            exempt_paths: Vec::new(),
+            exempt_prefixes: Vec::new(),
+            custom_rules: Vec::new(),
+            reject_status: HttpStatus::Forbidden,
+            reject_content_type: DEFAULT_WAF_REJECT_CONTENT_TYPE.to_owned(),
+            reject_body: DEFAULT_WAF_REJECT_BODY.to_vec(),
+        }
+    }
+}
+impl WafConfig {
+    pub fn with_mode(mut self, mode: WafMode) -> Self {
+        self.set_mode(mode);
+        self
+    }
+    pub fn with_sqli(mut self, enabled: bool) -> Self {
+        self.set_enable_sqli(enabled);
+        self
+    }
+    pub fn with_xss(mut self, enabled: bool) -> Self {
+        self.set_enable_xss(enabled);
+        self
+    }
+    pub fn with_path_traversal(mut self, enabled: bool) -> Self {
+        self.set_enable_path_traversal(enabled);
+        self
+    }
+    pub fn with_cmd_injection(mut self, enabled: bool) -> Self {
+        self.set_enable_cmd_injection(enabled);
+        self
+    }
+    pub fn with_ssrf_xxe(mut self, enabled: bool) -> Self {
+        self.set_enable_ssrf_xxe(enabled);
+        self
+    }
+    pub fn with_scanner_ua(mut self, enabled: bool) -> Self {
+        self.set_enable_scanner_ua(enabled);
+        self
+    }
+    pub fn with_inspect_path(mut self, enabled: bool) -> Self {
+        self.set_inspect_path(enabled);
+        self
+    }
+    pub fn with_inspect_query(mut self, enabled: bool) -> Self {
+        self.set_inspect_query(enabled);
+        self
+    }
+    pub fn with_inspect_headers(mut self, enabled: bool) -> Self {
+        self.set_inspect_headers(enabled);
+        self
+    }
+    pub fn with_inspect_body(mut self, enabled: bool) -> Self {
+        self.set_inspect_body(enabled);
+        self
+    }
+    pub fn with_max_body_inspect_bytes(mut self, limit: usize) -> Self {
+        self.set_max_body_inspect_bytes(limit);
+        self
+    }
+    pub fn with_exempt_path<P>(mut self, path: P) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_exempt_paths().push(path.into());
+        self
+    }
+    pub fn with_exempt_prefix<P>(mut self, prefix: P) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_exempt_prefixes().push(prefix.into());
+        self
+    }
+    pub fn with_custom_rule(mut self, rule: WafRule) -> Self {
+        self.get_mut_custom_rules().push(rule);
+        self
+    }
+    pub fn with_reject_response<C, B>(
+        mut self,
+        status: HttpStatus,
+        content_type: C,
+        body: B,
+    ) -> Self
+    where
+        C: Into<String>,
+        B: Into<Vec<u8>>,
+    {
+        self.set_reject_status(status);
+        self.set_reject_content_type(content_type.into());
+        self.set_reject_body(body.into());
+        self
+    }
+}
+impl AhoCorasickDfa {
+    pub(crate) fn compile(entries: &[(String, String, WafCategory)]) -> Self {
+        let mut class_map: [u8; 256] = [0u8; 256];
+        let mut next_class: u8 = 1;
+        let mut rules: Vec<CompiledRuleMeta> = Vec::new();
+        let mut patterns: Vec<Vec<u8>> = Vec::new();
+        for (id, pattern, category) in entries.iter() {
+            if pattern.is_empty() {
+                continue;
+            }
+            let mut folded: Vec<u8> = Vec::with_capacity(pattern.len());
+            for &byte in pattern.as_bytes() {
+                let lower: u8 = byte.to_ascii_lowercase();
+                if class_map[usize::from(lower)] == 0 {
+                    let assigned: u8 = next_class;
+                    next_class = next_class.saturating_add(1);
+                    class_map[usize::from(lower)] = assigned;
+                    let upper: u8 = lower.to_ascii_uppercase();
+                    class_map[usize::from(upper)] = assigned;
+                }
+                folded.push(lower);
+            }
+            rules.push(CompiledRuleMeta {
+                id: id.clone(),
+                category: *category,
+            });
+            patterns.push(folded);
+        }
+        let stride: usize = usize::from(next_class);
+        if patterns.is_empty() {
+            return Self {
+                class_map,
+                stride,
+                transitions: vec![0u32; stride].into_boxed_slice(),
+                outputs: vec![NO_MATCH].into_boxed_slice(),
+                rules: Vec::new().into_boxed_slice(),
+            };
+        }
+        let mut transitions: Vec<u32> = vec![0u32; stride];
+        let mut outputs: Vec<u32> = vec![NO_MATCH];
+        for (rule_idx, pat) in patterns.iter().enumerate() {
+            let mut state: usize = 0;
+            for &byte in pat.iter() {
+                let cls: usize = usize::from(class_map[usize::from(byte)]);
+                let slot: usize = state * stride + cls;
+                let mut next: usize = transitions[slot] as usize;
+                if next == 0 {
+                    next = outputs.len();
+                    transitions[slot] = next as u32;
+                    transitions.resize((next + 1) * stride, 0u32);
+                    outputs.push(NO_MATCH);
+                }
+                state = next;
+            }
+            if outputs[state] == NO_MATCH {
+                outputs[state] = rule_idx as u32;
+            }
+        }
+        let num_states: usize = outputs.len();
+        let mut fail: Vec<usize> = vec![0usize; num_states];
+        let mut queue: VecDeque<usize> = VecDeque::with_capacity(num_states);
+        for &child_u32 in &transitions[1..stride] {
+            let child: usize = child_u32 as usize;
+            if child != 0 {
+                queue.push_back(child);
+            }
+        }
+        while let Some(state) = queue.pop_front() {
+            let f_state: usize = fail[state];
+            if outputs[state] == NO_MATCH {
+                outputs[state] = outputs[f_state];
+            }
+            let row_offset: usize = state * stride;
+            let fail_row_offset: usize = f_state * stride;
+            for cls in 0..stride {
+                let child: usize = transitions[row_offset + cls] as usize;
+                let fallback: u32 = transitions[fail_row_offset + cls];
+                if child != 0 {
+                    fail[child] = fallback as usize;
+                    queue.push_back(child);
+                } else {
+                    transitions[row_offset + cls] = fallback;
+                }
+            }
+        }
+        Self {
+            class_map,
+            stride,
+            transitions: transitions.into_boxed_slice(),
+            outputs: outputs.into_boxed_slice(),
+            rules: rules.into_boxed_slice(),
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self { rules, .. } = self;
+        rules.is_empty()
+    }
+    #[inline(always)]
+    pub(crate) fn rule_count(&self) -> usize {
+        let Self { rules, .. } = self;
+        rules.len()
+    }
+    #[inline(always)]
+    pub(crate) fn state_count(&self) -> usize {
+        let Self { outputs, .. } = self;
+        outputs.len()
+    }
+    #[inline(always)]
+    fn step(&self, state: &mut usize, byte: u8) -> Option<&CompiledRuleMeta> {
+        let Self {
+            class_map,
+            stride,
+            transitions,
+            outputs,
+            rules,
+        } = self;
+        let cls: usize = usize::from(class_map[usize::from(byte)]);
+        let next: usize = transitions[*state * *stride + cls] as usize;
+        *state = next;
+        let hit: u32 = outputs[next];
+        if hit != NO_MATCH {
+            return Some(&rules[hit as usize]);
+        }
+        None
+    }
+    #[inline]
+    pub(crate) fn find_decoded(
+        &self,
+        input: &[u8],
+        decode_plus: bool,
+    ) -> Option<&CompiledRuleMeta> {
+        if self.is_empty() || input.is_empty() {
+            return None;
+        }
+        let len: usize = input.len();
+        let mut state: usize = 0;
+        let mut idx: usize = 0;
+        while idx < len {
+            let raw: u8 = input[idx];
+            let byte: u8 = if raw == BYTE_PERCENT && idx + 2 < len {
+                if let (Some(hi), Some(lo)) =
+                    (hex_nibble(input[idx + 1]), hex_nibble(input[idx + 2]))
+                {
+                    idx += 3;
+                    (hi << 4) | lo
+                } else {
+                    idx += 1;
+                    raw
+                }
+            } else if decode_plus && raw == BYTE_PLUS {
+                idx += 1;
+                BYTE_SPACE
+            } else {
+                idx += 1;
+                raw
+            };
+            if let Some(meta) = self.step(&mut state, byte) {
+                return Some(meta);
+            }
+        }
+        None
+    }
+    #[inline]
+    pub(crate) fn find_raw(&self, input: &[u8]) -> Option<&CompiledRuleMeta> {
+        if self.is_empty() || input.is_empty() {
+            return None;
+        }
+        let mut state: usize = 0;
+        for &byte in input {
+            if let Some(meta) = self.step(&mut state, byte) {
+                return Some(meta);
+            }
+        }
+        None
+    }
+}
+impl WafEngine {
+    pub fn new(config: WafConfig) -> Self {
+        let mut payload_entries: Vec<(String, String, WafCategory)> = Vec::new();
+        if config.get_enable_sqli() {
+            for &(id, pat) in BUILTIN_SQLI_RULES.iter() {
+                payload_entries.push((id.to_owned(), pat.to_owned(), WafCategory::SqlInjection));
+            }
+        }
+        if config.get_enable_xss() {
+            for &(id, pat) in BUILTIN_XSS_RULES.iter() {
+                payload_entries.push((
+                    id.to_owned(),
+                    pat.to_owned(),
+                    WafCategory::CrossSiteScripting,
+                ));
+            }
+        }
+        if config.get_enable_path_traversal() {
+            for &(id, pat) in BUILTIN_TRAVERSAL_RULES.iter() {
+                payload_entries.push((id.to_owned(), pat.to_owned(), WafCategory::PathTraversal));
+            }
+        }
+        if config.get_enable_cmd_injection() {
+            for &(id, pat) in BUILTIN_CMDI_RULES.iter() {
+                payload_entries.push((
+                    id.to_owned(),
+                    pat.to_owned(),
+                    WafCategory::CommandInjection,
+                ));
+            }
+        }
+        if config.get_enable_ssrf_xxe() {
+            for &(id, pat) in BUILTIN_SSRF_XXE_RULES.iter() {
+                payload_entries.push((id.to_owned(), pat.to_owned(), WafCategory::SsrfOrXxe));
+            }
+        }
+        for custom in config.get_custom_rules().iter() {
+            payload_entries.push((
+                custom.get_id().clone(),
+                custom.get_pattern().clone(),
+                custom.get_category(),
+            ));
+        }
+        let mut ua_entries: Vec<(String, String, WafCategory)> = Vec::new();
+        if config.get_enable_scanner_ua() {
+            for &(id, pat) in BUILTIN_SCANNER_UA_RULES.iter() {
+                ua_entries.push((id.to_owned(), pat.to_owned(), WafCategory::ScannerUserAgent));
+            }
+        }
+        let payload_dfa: AhoCorasickDfa = AhoCorasickDfa::compile(&payload_entries);
+        let ua_dfa: AhoCorasickDfa = AhoCorasickDfa::compile(&ua_entries);
+        let raw_exempt_paths: &Vec<String> = config.get_exempt_paths();
+        let (exempt_path_set, exempt_paths_small): (
+            Option<HashSetXxHash3_64<String>>,
+            Vec<String>,
+        ) = if raw_exempt_paths.len() > EXEMPT_HASH_THRESHOLD {
+            let mut set: HashSetXxHash3_64<String> =
+                HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+            for path in raw_exempt_paths.iter() {
+                let _: bool = set.insert(path.clone());
+            }
+            (Some(set), Vec::new())
+        } else {
+            (None, raw_exempt_paths.clone())
+        };
+        let exempt_prefixes: Vec<String> = config
+            .get_exempt_prefixes()
+            .iter()
+            .map(|p: &String| normalize_prefix(p))
+            .collect();
+        let has_exemptions: bool = exempt_path_set.is_some()
+            || !exempt_paths_small.is_empty()
+            || !exempt_prefixes.is_empty();
+        let prebuilt_reject_wire: Vec<u8> = build_reject_wire(&config);
+        Self {
+            config,
+            payload_dfa,
+            ua_dfa,
+            exempt_path_set,
+            exempt_paths_small,
+            exempt_prefixes,
+            has_exemptions,
+            prebuilt_reject_wire,
+            metrics: WafMetrics::default(),
+        }
+    }
+    #[inline(always)]
+    pub fn get_config(&self) -> &WafConfig {
+        let Self { config, .. } = self;
+        config
+    }
+    #[inline(always)]
+    pub fn rule_count(&self) -> usize {
+        let Self {
+            payload_dfa,
+            ua_dfa,
+            ..
+        } = self;
+        payload_dfa.rule_count() + ua_dfa.rule_count()
+    }
+    #[inline(always)]
+    pub fn state_count(&self) -> usize {
+        let Self {
+            payload_dfa,
+            ua_dfa,
+            ..
+        } = self;
+        payload_dfa.state_count() + ua_dfa.state_count()
+    }
+    #[inline]
+    pub fn metrics(&self) -> WafMetricsSnapshot {
+        let Self { metrics, .. } = self;
+        WafMetricsSnapshot {
+            inspected_total: metrics.inspected_total.load(Ordering::Relaxed),
+            blocked_total: metrics.blocked_total.load(Ordering::Relaxed),
+            monitored_total: metrics.monitored_total.load(Ordering::Relaxed),
+            exempt_total: metrics.exempt_total.load(Ordering::Relaxed),
+        }
+    }
+    #[inline]
+    pub fn is_path_exempt(&self, path: &str) -> bool {
+        let Self {
+            exempt_path_set,
+            exempt_paths_small,
+            exempt_prefixes,
+            has_exemptions,
+            ..
+        } = self;
+        if !*has_exemptions {
+            return false;
+        }
+        if let Some(set) = exempt_path_set
+            && set.contains(path)
+        {
+            return true;
+        }
+        if exempt_paths_small
+            .iter()
+            .any(|exempt: &String| exempt.as_str() == path)
+        {
+            return true;
+        }
+        exempt_prefixes
+            .iter()
+            .any(|prefix: &String| prefix_matches(path, prefix))
+    }
+    #[inline]
+    fn find_first_match(&self, request: &Request) -> Option<WafMatch> {
+        let Self {
+            config,
+            payload_dfa,
+            ua_dfa,
+            ..
+        } = self;
+        if config.get_inspect_path()
+            && let Some(meta) = payload_dfa.find_decoded(request.get_path().as_bytes(), false)
+        {
+            return Some(WafMatch {
+                rule_id: meta.id.clone(),
+                category: meta.category,
+                location: WafLocation::Path,
+            });
+        }
+        if config.get_inspect_query() {
+            for (key, values) in request.get_querys().iter() {
+                if let Some(meta) = payload_dfa.find_decoded(key.as_bytes(), true) {
+                    return Some(WafMatch {
+                        rule_id: meta.id.clone(),
+                        category: meta.category,
+                        location: WafLocation::Query,
+                    });
+                }
+                for val in values.iter() {
+                    if let Some(meta) = payload_dfa.find_decoded(val.as_bytes(), true) {
+                        return Some(WafMatch {
+                            rule_id: meta.id.clone(),
+                            category: meta.category,
+                            location: WafLocation::Query,
+                        });
+                    }
+                }
+            }
+        }
+        if config.get_inspect_headers() {
+            for (key, values) in request.get_headers().iter() {
+                let is_ua: bool = key.eq_ignore_ascii_case(USER_AGENT);
+                for val in values.iter() {
+                    if is_ua && let Some(meta) = ua_dfa.find_raw(val.as_bytes()) {
+                        return Some(WafMatch {
+                            rule_id: meta.id.clone(),
+                            category: meta.category,
+                            location: WafLocation::UserAgent,
+                        });
+                    }
+                    if let Some(meta) = payload_dfa.find_decoded(val.as_bytes(), false) {
+                        return Some(WafMatch {
+                            rule_id: meta.id.clone(),
+                            category: meta.category,
+                            location: WafLocation::Header,
+                        });
+                    }
+                }
+            }
+        }
+        if config.get_inspect_body() {
+            let body: &[u8] = request.get_body();
+            let limit: usize = config.get_max_body_inspect_bytes();
+            let slice: &[u8] = if limit > 0 && body.len() > limit {
+                &body[..limit]
+            } else {
+                body
+            };
+            if let Some(meta) = payload_dfa.find_decoded(slice, false) {
+                return Some(WafMatch {
+                    rule_id: meta.id.clone(),
+                    category: meta.category,
+                    location: WafLocation::Body,
+                });
+            }
+        }
+        None
+    }
+    #[inline]
+    pub fn evaluate(&self, request: &Request) -> WafDecision {
+        let Self {
+            config, metrics, ..
+        } = self;
+        if self.is_path_exempt(request.get_path()) {
+            let _: u64 = metrics.exempt_total.fetch_add(1, Ordering::Relaxed);
+            return WafDecision {
+                action: WafAction::Exempt,
+                matched: None,
+            };
+        }
+        let _: u64 = metrics.inspected_total.fetch_add(1, Ordering::Relaxed);
+        let Some(hit) = self.find_first_match(request) else {
+            return WafDecision {
+                action: WafAction::Allow,
+                matched: None,
+            };
+        };
+        match config.get_mode() {
+            WafMode::Block => {
+                let _: u64 = metrics.blocked_total.fetch_add(1, Ordering::Relaxed);
+                WafDecision {
+                    action: WafAction::Block,
+                    matched: Some(hit),
+                }
+            }
+            WafMode::Monitor => {
+                let _: u64 = metrics.monitored_total.fetch_add(1, Ordering::Relaxed);
+                WafDecision {
+                    action: WafAction::Monitor,
+                    matched: Some(hit),
+                }
+            }
+        }
+    }
+    #[inline]
+    pub fn put_match(ctx: &mut Context, waf_match: WafMatch) {
+        let _: Option<ArcAnySendSync> = ctx
+            .get_mut_attributes()
+            .insert(ATTR_WAF_MATCH.to_owned(), Arc::new(waf_match));
+    }
+    #[inline]
+    pub fn get_match(ctx: &Context) -> Option<WafMatch> {
+        ctx.get_attributes()
+            .get(ATTR_WAF_MATCH)
+            .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<WafMatch>().cloned())
+    }
+    pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
+        let Self {
+            config,
+            prebuilt_reject_wire,
+            ..
+        } = self;
+        if ctx.get_request().get_version().is_http1_1() {
+            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire).await;
+            return;
+        }
+        ctx.get_mut_response()
+            .set_status_code(config.get_reject_status().code())
+            .set_header(CONTENT_TYPE, config.get_reject_content_type())
+            .set_body(config.get_reject_body().clone());
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
+}
+impl WafPlugin {
+    pub fn init_in(slot: &OnceLock<Self>, config: WafConfig) -> &Self {
+        slot.get_or_init(|| Self {
+            engine: Arc::new(WafEngine::new(config)),
+        })
+    }
+    pub fn init(config: WafConfig) -> &'static Self {
+        Self::init_in(&GLOBAL_WAF_PLUGIN, config)
+    }
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        GLOBAL_WAF_PLUGIN.get()
+    }
+    #[inline(always)]
+    pub fn get_engine(&self) -> &Arc<WafEngine> {
+        let Self { engine } = self;
+        engine
+    }
+    #[inline]
+    pub fn metrics() -> Option<WafMetricsSnapshot> {
+        Self::get().map(|plugin: &Self| plugin.get_engine().metrics())
+    }
+}
+impl ServerHook for WafHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = WafPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let decision: WafDecision = plugin.get_engine().evaluate(ctx.get_request());
+        let action: WafAction = decision.get_action();
+        let WafDecision { matched, .. } = decision;
+        if let Some(hit) = matched {
+            WafEngine::put_match(ctx, hit);
+        }
+        if action == WafAction::Block {
+            mark_waf_rejected(ctx);
+            return None;
+        }
+        Some(Status::Continue)
+    }
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = WafPlugin::get() else {
+            return Status::Continue;
+        };
+        let engine: &WafEngine = plugin.get_engine();
+        if take_waf_rejected(ctx) {
+            engine.send_reject(stream, ctx).await;
+            return Status::Reject;
+        }
+        let decision: WafDecision = engine.evaluate(ctx.get_request());
+        let action: WafAction = decision.get_action();
+        let WafDecision { matched, .. } = decision;
+        if let Some(hit) = matched {
+            WafEngine::put_match(ctx, hit);
+        }
+        if action == WafAction::Block {
+            engine.send_reject(stream, ctx).await;
+            return Status::Reject;
+        }
+        Status::Continue
+    }
+}
+```
+# Path: hyperlane/plugin/waf/src/struct.rs
+```rust
+use super::*;
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct WafRule {
+    pub(crate) id: String,
+    pub(crate) pattern: String,
+    #[get(type(copy))]
+    pub(crate) category: WafCategory,
+}
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct WafMatch {
+    pub(crate) rule_id: String,
+    #[get(type(copy))]
+    pub(crate) category: WafCategory,
+    #[get(type(copy))]
+    pub(crate) location: WafLocation,
+}
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct WafDecision {
+    #[get(type(copy))]
+    pub(crate) action: WafAction,
+    pub(crate) matched: Option<WafMatch>,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, Getter, PartialEq)]
+pub struct WafMetricsSnapshot {
+    #[get(type(copy))]
+    pub(crate) inspected_total: u64,
+    #[get(type(copy))]
+    pub(crate) blocked_total: u64,
+    #[get(type(copy))]
+    pub(crate) monitored_total: u64,
+    #[get(type(copy))]
+    pub(crate) exempt_total: u64,
+}
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct WafConfig {
+    #[get(type(copy))]
+    pub(crate) mode: WafMode,
+    #[get(type(copy))]
+    pub(crate) enable_sqli: bool,
+    #[get(type(copy))]
+    pub(crate) enable_xss: bool,
+    #[get(type(copy))]
+    pub(crate) enable_path_traversal: bool,
+    #[get(type(copy))]
+    pub(crate) enable_cmd_injection: bool,
+    #[get(type(copy))]
+    pub(crate) enable_ssrf_xxe: bool,
+    #[get(type(copy))]
+    pub(crate) enable_scanner_ua: bool,
+    #[get(type(copy))]
+    pub(crate) inspect_path: bool,
+    #[get(type(copy))]
+    pub(crate) inspect_query: bool,
+    #[get(type(copy))]
+    pub(crate) inspect_headers: bool,
+    #[get(type(copy))]
+    pub(crate) inspect_body: bool,
+    #[get(type(copy))]
+    pub(crate) max_body_inspect_bytes: usize,
+    pub(crate) exempt_paths: Vec<String>,
+    pub(crate) exempt_prefixes: Vec<String>,
+    pub(crate) custom_rules: Vec<WafRule>,
+    #[get(type(copy))]
+    pub(crate) reject_status: HttpStatus,
+    pub(crate) reject_content_type: String,
+    pub(crate) reject_body: Vec<u8>,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledRuleMeta {
+    pub(crate) id: String,
+    pub(crate) category: WafCategory,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct AhoCorasickDfa {
+    pub(crate) class_map: [u8; 256],
+    pub(crate) stride: usize,
+    pub(crate) transitions: Box<[u32]>,
+    pub(crate) outputs: Box<[u32]>,
+    pub(crate) rules: Box<[CompiledRuleMeta]>,
+}
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub(crate) struct WafMetrics {
+    pub(crate) inspected_total: AtomicU64,
+    pub(crate) blocked_total: AtomicU64,
+    pub(crate) monitored_total: AtomicU64,
+    pub(crate) exempt_total: AtomicU64,
+}
+#[derive(Debug)]
+pub struct WafEngine {
+    pub(crate) config: WafConfig,
+    pub(crate) payload_dfa: AhoCorasickDfa,
+    pub(crate) ua_dfa: AhoCorasickDfa,
+    pub(crate) exempt_path_set: Option<HashSetXxHash3_64<String>>,
+    pub(crate) exempt_paths_small: Vec<String>,
+    pub(crate) exempt_prefixes: Vec<String>,
+    pub(crate) has_exemptions: bool,
+    pub(crate) prebuilt_reject_wire: Vec<u8>,
+    pub(crate) metrics: WafMetrics,
+}
+#[derive(Clone, Debug)]
+pub struct WafPlugin {
+    pub(crate) engine: Arc<WafEngine>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-103)]
+pub struct WafHook;
 ```
 # Path: hyperlane/plugin/tracing/README.md
 <div align="center">
@@ -41928,6 +46673,64 @@ async fn test_security_hooks_uninitialized_and_initialized() {
     drop(stream);
     drop(client);
 }
+#[test]
+fn test_security_double_encoded_traversal() {
+    assert!(SecurityPlugin::has_path_traversal("/%252e%252e/etc/passwd"));
+    assert!(SecurityPlugin::has_path_traversal("/%252E%252E/secret"));
+    assert!(SecurityPlugin::has_path_traversal("/.%252e/secret"));
+    assert!(SecurityPlugin::has_path_traversal("/%252e./secret"));
+    assert!(SecurityPlugin::has_path_traversal("/%255cwin.ini"));
+    assert!(SecurityPlugin::has_path_traversal("/%255Cwin.ini"));
+    assert!(SecurityPlugin::has_path_traversal("/file%2500.txt"));
+    assert!(!SecurityPlugin::has_path_traversal("/safe%2520path"));
+    assert!(!SecurityPlugin::has_path_traversal("/safe%25"));
+    assert!(!SecurityPlugin::has_path_traversal("/safe%252e"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%25"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%2520"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%252x"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%352e"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%242e"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%253e"));
+}
+#[test]
+fn test_security_large_host_allowlist_and_csrf_exempt_hash_sets() {
+    let long_host: String = format!("{}.example.test", "a".repeat(130));
+    let long_host_upper: String = format!("{}.EXAMPLE.TEST", "A".repeat(130));
+    let mut cfg: SecurityConfig = SecurityConfig::default();
+    cfg.get_mut_guard().set_allowed_hosts(vec![
+        "h1.example.test".to_owned(),
+        "h2.example.test".to_owned(),
+        "h3.example.test".to_owned(),
+        "h4.example.test".to_owned(),
+        "h5.example.test".to_owned(),
+        long_host.clone(),
+    ]);
+    let mut csrf_cfg: CsrfConfig = CsrfConfig::enabled(b"hash-set-secret".to_vec());
+    csrf_cfg.set_exempt_paths(vec![
+        "/hook1".to_owned(),
+        "/hook2".to_owned(),
+        "/hook3".to_owned(),
+        "/hook4".to_owned(),
+        "/hook5".to_owned(),
+    ]);
+    cfg.set_csrf(csrf_cfg);
+    let plugin: SecurityPlugin = SecurityPlugin::new(cfg, Vec::new());
+    for (host, path, expected_ok) in [
+        ("h3.example.test", "/hook1", true),
+        ("H4.Example.Test", "/hook2", true),
+        (long_host_upper.as_str(), "/hook3", true),
+        ("evil.example.test", "/hook1", false),
+        ("h1.example.test", "/protected", false),
+    ] {
+        let mut ctx: Context = Context::default();
+        ctx.get_mut_request().set_method(Method::Post);
+        ctx.get_mut_request().set_path(path.to_owned());
+        ctx.get_mut_request()
+            .get_mut_headers()
+            .insert(HOST.to_owned(), VecDeque::from([host.to_owned()]));
+        assert_eq!(plugin.inspect_request(&ctx).is_ok(), expected_ok);
+    }
+}
 ```
 # Path: hyperlane/plugin/security/tests/security/mod.rs
 ```rust
@@ -41953,6 +46756,8 @@ pub const DEFAULT_SECURITY_MAX_BODY_BYTES: usize = 0;
 pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 pub(crate) const COOKIE_TOKEN_PUNCTUATION: &[u8] = b"!#$%&'*+-.^_`|~";
 pub(crate) const STACK_HEADER_NAME_LEN: usize = 64;
+pub(crate) const HASH_LOOKUP_THRESHOLD: usize = 4;
+pub(crate) const STACK_HOST_LOWER_LEN: usize = 128;
 pub(crate) const COOKIE_PAIR_DELIMITER: char = ';';
 pub(crate) const COOKIE_KV_DELIMITER: char = '=';
 pub(crate) const MSG_BODY_TOO_LARGE: &str = "request body exceeds security limit";
@@ -42136,16 +46941,16 @@ use std::{
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{Arc, OnceLock},
 };
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_SECURITY_POLICY, COOKIE, CROSS_ORIGIN_EMBEDDER_POLICY,
-        CROSS_ORIGIN_OPENER_POLICY, CROSS_ORIGIN_RESOURCE_POLICY, Context, HOST, HttpStatus,
-        Method, PERMISSIONS_POLICY, REFERRER_POLICY, Request, Response, ResponseError,
-        ResponseHeaders, STRICT_TRANSPORT_SECURITY, ServerHook, Status, Stream,
-        X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, X_POWERED_BY,
+        CROSS_ORIGIN_OPENER_POLICY, CROSS_ORIGIN_RESOURCE_POLICY, Context, HOST, HashSetXxHash3_64,
+        HashSetXxHash3_64Factory, HttpStatus, Method, PERMISSIONS_POLICY, REFERRER_POLICY, Request,
+        Response, ResponseError, ResponseHeaders, STRICT_TRANSPORT_SECURITY, ServerHook, Status,
+        Stream, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, X_POWERED_BY,
     },
     lombok_macros::*,
 };
@@ -42388,10 +47193,30 @@ pub(crate) fn verify_csrf_token_with_key(pre: &HmacSha256Key, token: &str) -> bo
 }
 #[inline(always)]
 pub(crate) fn is_encoded_dot_at(bytes: &[u8], idx: usize) -> bool {
-    idx + 2 < bytes.len()
-        && bytes[idx] == BYTE_PERCENT
-        && bytes[idx + 1] == BYTE_TWO
-        && (bytes[idx + 2] == BYTE_LOWER_E || bytes[idx + 2] == BYTE_UPPER_E)
+    if idx + 2 >= bytes.len() || bytes[idx] != BYTE_PERCENT {
+        return false;
+    }
+    let b1: u8 = bytes[idx + 1];
+    let b2: u8 = bytes[idx + 2];
+    if b1 == BYTE_TWO && (b2 == BYTE_LOWER_E || b2 == BYTE_UPPER_E) {
+        return true;
+    }
+    idx + 4 < bytes.len()
+        && b1 == BYTE_TWO
+        && b2 == BYTE_FIVE
+        && bytes[idx + 3] == BYTE_TWO
+        && (bytes[idx + 4] == BYTE_LOWER_E || bytes[idx + 4] == BYTE_UPPER_E)
+}
+#[inline(always)]
+pub(crate) fn is_encoded_traversal_tail(bytes: &[u8], idx: usize) -> bool {
+    let b1: u8 = bytes[idx];
+    let b2: u8 = bytes[idx + 1];
+    (b1 == BYTE_ZERO && b2 == BYTE_ZERO)
+        || (b1 == BYTE_FIVE && (b2 == BYTE_LOWER_C || b2 == BYTE_UPPER_C))
+        || (b1 == BYTE_TWO
+            && (b2 == BYTE_LOWER_E || b2 == BYTE_UPPER_E)
+            && ((idx + 2 < bytes.len() && bytes[idx + 2] == BYTE_DOT)
+                || is_encoded_dot_at(bytes, idx + 2)))
 }
 #[inline(always)]
 pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
@@ -42767,18 +47592,15 @@ impl SecurityPlugin {
                 if (i + 1 < len && bytes[i + 1] == BYTE_DOT) || is_encoded_dot_at(bytes, i + 1) {
                     return true;
                 }
-            } else if b == BYTE_PERCENT && i + 2 < len {
-                let b1: u8 = bytes[i + 1];
-                let b2: u8 = bytes[i + 2];
-                if (b1 == BYTE_ZERO && b2 == BYTE_ZERO)
-                    || (b1 == BYTE_FIVE && (b2 == BYTE_LOWER_C || b2 == BYTE_UPPER_C))
-                    || (b1 == BYTE_TWO
-                        && (b2 == BYTE_LOWER_E || b2 == BYTE_UPPER_E)
-                        && ((i + 3 < len && bytes[i + 3] == BYTE_DOT)
-                            || is_encoded_dot_at(bytes, i + 3)))
-                {
-                    return true;
-                }
+            } else if b == BYTE_PERCENT
+                && i + 2 < len
+                && (is_encoded_traversal_tail(bytes, i + 1)
+                    || (bytes[i + 1] == BYTE_TWO
+                        && bytes[i + 2] == BYTE_FIVE
+                        && i + 4 < len
+                        && is_encoded_traversal_tail(bytes, i + 3)))
+            {
+                return true;
             }
             i += 1;
         }
@@ -42795,6 +47617,28 @@ impl SecurityPlugin {
         let csrf_header_lower: String = config.get_csrf().get_header_name().to_ascii_lowercase();
         let csrf_cookie_name_valid: bool =
             is_valid_cookie_name(config.get_csrf().get_cookie_name());
+        let allowed_hosts_set: Option<HashSetXxHash3_64<String>> =
+            if config.get_guard().get_allowed_hosts().len() > HASH_LOOKUP_THRESHOLD {
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for host in config.get_guard().get_allowed_hosts() {
+                    set.insert(host.to_ascii_lowercase());
+                }
+                Some(set)
+            } else {
+                None
+            };
+        let csrf_exempt_set: Option<HashSetXxHash3_64<String>> =
+            if config.get_csrf().get_exempt_paths().len() > HASH_LOOKUP_THRESHOLD {
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for exempt in config.get_csrf().get_exempt_paths() {
+                    set.insert(exempt.clone());
+                }
+                Some(set)
+            } else {
+                None
+            };
         Self {
             config,
             compiled_headers: Arc::from(compiled_headers),
@@ -42803,6 +47647,8 @@ impl SecurityPlugin {
             csrf_header_lower,
             csrf_cookie_name_valid,
             remove_powered_by,
+            allowed_hosts_set,
+            csrf_exempt_set,
         }
     }
     pub fn init(config: SecurityConfig) -> &'static Self {
@@ -42828,6 +47674,8 @@ impl SecurityPlugin {
             csrf_hmac_key,
             csrf_header_lower,
             csrf_cookie_name_valid,
+            allowed_hosts_set,
+            csrf_exempt_set,
             ..
         } = self;
         let guard: &RequestGuardConfig = config.get_guard();
@@ -42846,6 +47694,22 @@ impl SecurityPlugin {
             let host_ok: bool =
                 get_request_header_back_ref(request, HOST).is_some_and(|incoming: &str| {
                     let trimmed: &str = incoming.trim();
+                    if let Some(host_set) = allowed_hosts_set {
+                        let bytes: &[u8] = trimmed.as_bytes();
+                        if !bytes.iter().any(u8::is_ascii_uppercase) {
+                            return host_set.contains(trimmed);
+                        }
+                        if bytes.len() <= STACK_HOST_LOWER_LEN {
+                            let mut lower: [u8; STACK_HOST_LOWER_LEN] = [0u8; STACK_HOST_LOWER_LEN];
+                            for (idx, &b) in bytes.iter().enumerate() {
+                                lower[idx] = b.to_ascii_lowercase();
+                            }
+                            let lower_str: &str =
+                                unsafe { from_utf8_unchecked(&lower[..bytes.len()]) };
+                            return host_set.contains(lower_str);
+                        }
+                        return host_set.contains(&trimmed.to_ascii_lowercase());
+                    }
                     guard
                         .get_allowed_hosts()
                         .iter()
@@ -42856,12 +47720,16 @@ impl SecurityPlugin {
             }
         }
         let csrf: &CsrfConfig = config.get_csrf();
-        if let Some(pre) = csrf_hmac_key
-            && !is_csrf_safe_method(request.get_method())
-            && !csrf
+        let is_csrf_exempt: bool = match csrf_exempt_set {
+            Some(set) => set.contains(path),
+            None => csrf
                 .get_exempt_paths()
                 .iter()
-                .any(|exempt: &String| exempt == path)
+                .any(|exempt: &String| exempt == path),
+        };
+        if let Some(pre) = csrf_hmac_key
+            && !is_csrf_safe_method(request.get_method())
+            && !is_csrf_exempt
         {
             let Some(header_token) = get_request_header_back_ref(request, csrf_header_lower) else {
                 return Err(SecurityViolation::CsrfInvalid);
@@ -43069,6 +47937,8 @@ pub struct SecurityPlugin {
     pub(crate) csrf_header_lower: String,
     pub(crate) csrf_cookie_name_valid: bool,
     pub(crate) remove_powered_by: bool,
+    pub(crate) allowed_hosts_set: Option<HashSetXxHash3_64<String>>,
+    pub(crate) csrf_exempt_set: Option<HashSetXxHash3_64<String>>,
 }
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-105)]
@@ -46761,8 +51631,8 @@ use std::{
     time::Duration,
 };
 use hyperlane::{
-    ArcAnySendSync, RequestConfig, Server, ServerConfig, ServerControlHook, ServerError,
-    ServerProtocol,
+    ArcAnySendSync, HttpVersion, RequestConfig, Server, ServerConfig, ServerControlHook,
+    ServerError, ServerProtocol,
     tokio::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
@@ -47028,6 +51898,20 @@ async fn test_circuit_breaker_end_to_end_hyperlane_server() -> Result<(), String
             .await,
         Status::Reject
     );
+    let mut direct_h2_open_ctx: Context = Context::default();
+    direct_h2_open_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_path("/svc".to_owned());
+    let req_h2_open: CircuitBreakerRequestHook =
+        CircuitBreakerRequestHook::new(&mut direct_stream, &mut direct_h2_open_ctx).await;
+    assert_eq!(
+        req_h2_open
+            .handle(&mut direct_stream, &mut direct_h2_open_ctx)
+            .await,
+        Status::Reject
+    );
+    assert_eq!(direct_h2_open_ctx.get_response().get_status_code(), 503);
     sleep(Duration::from_millis(80)).await;
     let mut direct_probe_ctx: Context = Context::default();
     direct_probe_ctx
@@ -47977,6 +52861,23 @@ impl CompiledBreaker {
             half_open_in_flight: counters.half_open_in_flight.load(Ordering::Acquire),
         }
     }
+    pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
+        let Self {
+            rule,
+            prebuilt_reject_wire,
+            ..
+        } = self;
+        if ctx.get_request().get_version().is_http1_1() {
+            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire).await;
+            return;
+        }
+        ctx.get_mut_response()
+            .set_status_code(HttpStatus::ServiceUnavailable.code())
+            .set_header(RETRY_AFTER, rule.get_retry_after_secs().to_string())
+            .set_header(CONTENT_TYPE, rule.get_reject_content_type())
+            .set_body(rule.get_reject_body().clone());
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
 }
 impl CircuitBreakerEngine {
     pub fn new(config: CircuitBreakerConfig) -> Self {
@@ -48024,11 +52925,23 @@ impl CircuitBreakerEngine {
         }
     }
     #[inline(always)]
-    pub(crate) fn reject_wire_for_slot(&self, slot_idx: usize) -> Option<&[u8]> {
+    pub(crate) fn breaker_for_slot(&self, slot_idx: usize) -> Option<&CompiledBreaker> {
         let Self { breakers, .. } = self;
-        breakers
-            .get(slot_idx)
-            .map(|b: &CompiledBreaker| b.prebuilt_reject_wire.as_slice())
+        breakers.get(slot_idx)
+    }
+    #[inline(always)]
+    pub(crate) fn before_request_breaker(
+        &self,
+        path: &str,
+    ) -> Result<Option<BreakerPermit>, &CompiledBreaker> {
+        let Self { breakers, .. } = self;
+        let Some(slot_idx) = self.match_slot(path) else {
+            return Ok(None);
+        };
+        match CompiledBreaker::try_admit(breakers, slot_idx) {
+            Some(permit) => Ok(Some(permit)),
+            None => Err(&breakers[slot_idx]),
+        }
     }
     #[inline]
     pub(crate) fn record_closed_for_path(&self, path: &str, status_code: usize) {
@@ -48039,14 +52952,8 @@ impl CircuitBreakerEngine {
     }
     #[inline]
     pub fn before_request(&self, path: &str) -> Result<Option<BreakerPermit>, &Vec<u8>> {
-        let Self { breakers, .. } = self;
-        let Some(slot_idx) = self.match_slot(path) else {
-            return Ok(None);
-        };
-        match CompiledBreaker::try_admit(breakers, slot_idx) {
-            Some(permit) => Ok(Some(permit)),
-            None => Err(&breakers[slot_idx].prebuilt_reject_wire),
-        }
+        self.before_request_breaker(path)
+            .map_err(|b: &CompiledBreaker| &b.prebuilt_reject_wire)
     }
     #[inline]
     pub fn after_response(&self, permit: &BreakerPermit, status_code: usize) {
@@ -48115,13 +53022,13 @@ impl ServerHook for CircuitBreakerRequestHook {
         };
         let engine: &CircuitBreakerEngine = plugin.get_engine();
         if let Some(slot_idx) = take_rejected_slot(ctx)
-            && let Some(wire) = engine.reject_wire_for_slot(slot_idx)
+            && let Some(breaker) = engine.breaker_for_slot(slot_idx)
         {
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            breaker.send_reject(stream, ctx).await;
             return Status::Reject;
         }
         let path: &str = ctx.get_request().get_path();
-        match engine.before_request(path) {
+        match engine.before_request_breaker(path) {
             Ok(Some(BreakerPermit::Closed { .. })) | Ok(None) => Status::Continue,
             Ok(Some(permit)) => {
                 ctx.get_mut_attributes().insert(
@@ -48130,8 +53037,8 @@ impl ServerHook for CircuitBreakerRequestHook {
                 );
                 Status::Continue
             }
-            Err(prebuilt_wire) => {
-                let _: Result<(), ResponseError> = stream.try_send(prebuilt_wire).await;
+            Err(breaker) => {
+                breaker.send_reject(stream, ctx).await;
                 Status::Reject
             }
         }
@@ -57032,7 +61939,15 @@ fn test_graphql_execution_projection_http_and_ast_cache_edges() {
         let _: Arc<CachedOperation> = plugin.ast_cache.get_or_parse(&q, 4, 4).unwrap();
     }
     let race_cache: Arc<GraphqlAstCache> = Arc::new(GraphqlAstCache::new());
-    for round in 0..16usize {
+    let dup_query: &str = "{ dup: scalar }";
+    let dup_shard: usize = graphql_query_shard_index(dup_query);
+    let first_ast: Arc<CachedOperation> = race_cache.get_or_parse(dup_query, 8, 128).unwrap();
+    let dup_parsed: Arc<CachedOperation> =
+        Arc::new(parse_cached_graphql_document(dup_query, 8, 128).unwrap());
+    let winner_ast: Arc<CachedOperation> =
+        race_cache.insert_cached_operation(dup_shard, dup_query, dup_parsed);
+    assert!(Arc::ptr_eq(&first_ast, &winner_ast));
+    for round in 0..4usize {
         let mut big_query: String = String::from("{ ");
         for f in 0..60usize {
             big_query.push_str(&format!("a{round}_{f}: scalar "));
@@ -57773,6 +62688,32 @@ impl GraphqlAstCache {
         Self { shards }
     }
     #[inline]
+    pub(crate) fn insert_cached_operation(
+        &self,
+        shard_idx: usize,
+        query: &str,
+        parsed: Arc<CachedOperation>,
+    ) -> Arc<CachedOperation> {
+        let Self { shards } = self;
+        let shard: &AstCacheShard = &shards[shard_idx];
+        if let Ok(mut guard) = shard.state.write() {
+            let state: &mut RwLockWriteGuard<'_, AstCacheShardState> = &mut guard;
+            let AstCacheShardState { map, order } = &mut **state;
+            if let Some(existing) = map.get(query) {
+                return Arc::clone(existing);
+            }
+            if map.len() >= GRAPHQL_AST_SHARD_MAX_ENTRIES {
+                for evict_key in order.drain(..1) {
+                    let _: Option<Arc<CachedOperation>> = map.remove(&evict_key);
+                }
+            }
+            let key: String = query.to_owned();
+            order.push_back(key.clone());
+            let _: Option<Arc<CachedOperation>> = map.insert(key, Arc::clone(&parsed));
+        }
+        parsed
+    }
+    #[inline]
     pub(crate) fn get_or_parse(
         &self,
         query: &str,
@@ -57790,22 +62731,7 @@ impl GraphqlAstCache {
         }
         let parsed: Arc<CachedOperation> =
             Arc::new(parse_cached_graphql_document(query, max_depth, max_fields)?);
-        if let Ok(mut guard) = shard.state.write() {
-            let state: &mut RwLockWriteGuard<'_, AstCacheShardState> = &mut guard;
-            let AstCacheShardState { map, order } = &mut **state;
-            if let Some(existing) = map.get(query) {
-                return Ok(Arc::clone(existing));
-            }
-            if map.len() >= GRAPHQL_AST_SHARD_MAX_ENTRIES {
-                for evict_key in order.drain(..1) {
-                    let _: Option<Arc<CachedOperation>> = map.remove(&evict_key);
-                }
-            }
-            let key: String = query.to_owned();
-            order.push_back(key.clone());
-            let _: Option<Arc<CachedOperation>> = map.insert(key, Arc::clone(&parsed));
-        }
-        Ok(parsed)
+        Ok(self.insert_cached_operation(shard_idx, query, parsed))
     }
 }
 impl GraphqlPlugin {
@@ -84359,6 +89285,19 @@ fn test_format_hyperlane_attributes_is_idempotent() {
         HyperlaneFormatter::format_hyperlane_attributes_in_source(&once);
     assert_eq!(hits2, 0);
     assert_eq!(once, twice);
+    assert!(
+        HYPERLANE_ATTR_NAMES
+            .windows(2)
+            .all(|w: &[&str]| w[0] < w[1])
+    );
+    let modern: &str = "#[openapi( summary = \"List\" , tag = \"users\" )]\n#[prologue_hooks( A , B )]\nfn modern() {}\n";
+    let (modern_out, modern_hits): (String, usize) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_source(modern);
+    assert_eq!(modern_hits, 2);
+    assert_eq!(
+        modern_out,
+        "#[openapi(summary = \"List\", tag = \"users\")]\n#[prologue_hooks(A, B)]\nfn modern() {}\n"
+    );
 }
 #[tokio::test]
 async fn test_execute_fmt_runs_crate_cli_unified_then_hyperlane_attrs() {
@@ -84936,6 +89875,7 @@ mod tests;
 pub use {
     command::*, config::*, fmt::*, help::*, logger::*, new::*, template::*, version::*, watch::*,
 };
+pub(crate) use fmt::{FMT_ARG_DOUBLE_DASH, FMT_ARG_FMT, collect_rs_files};
 pub(crate) use std::{
     env::args,
     ffi::OsStr,
@@ -84959,7 +89899,7 @@ pub(crate) use {
         signal::ctrl_c,
         sync::watch::{Receiver, Sender, channel, error::RecvError, error::SendError},
         task::{JoinHandle, spawn},
-        time::{Duration, Interval, interval, sleep},
+        time::{Duration, sleep},
     },
 };
 ```
@@ -85433,10 +90373,11 @@ pub(crate) fn validate_component_name(component_name: &str) -> Result<(), Templa
     Ok(())
 }
 pub(crate) async fn format_generated_path(path: &Path) -> Result<(), io::Error> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_rs_files(path, &mut files)?;
+    files.sort();
     let mut cmd: Command = Command::new(CARGO_FMT_PROGRAM);
-    cmd.arg("fmt");
-    cmd.arg("--");
-    cmd.arg(path);
+    cmd.arg(FMT_ARG_FMT).arg(FMT_ARG_DOUBLE_DASH).args(&files);
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     cmd.status().await?;
     Ok(())
@@ -85863,24 +90804,57 @@ pub(crate) const HYPERLANE_ATTR_NAMES: &[&str] = &[
     "clear_response_headers",
     "closed",
     "epilogue",
+    "epilogue_hooks",
+    "epilogue_macros",
     "filter",
     "flush",
     "h2c",
     "host",
     "http",
     "hyperlane",
+    "import",
+    "is_connect_method",
+    "is_delete_method",
+    "is_get_method",
+    "is_h2c_upgrade_type",
+    "is_head_method",
+    "is_http0_9_version",
+    "is_http1_0_version",
+    "is_http1_1_or_higher_version",
+    "is_http1_1_version",
+    "is_http2_version",
+    "is_http3_version",
+    "is_http_version",
+    "is_options_method",
+    "is_patch_method",
+    "is_post_method",
+    "is_put_method",
+    "is_tls_upgrade_type",
+    "is_trace_method",
+    "is_unknown_method",
+    "is_unknown_upgrade_type",
+    "is_unknown_version",
+    "is_ws_upgrade_type",
     "methods",
+    "openapi",
     "prologue",
+    "prologue_hooks",
+    "prologue_macros",
     "referer",
     "reject",
+    "reject_host",
+    "reject_referer",
     "request_body",
     "request_body_json",
+    "request_body_json_result",
     "request_cookie",
     "request_cookies",
     "request_error",
+    "request_error_data",
     "request_header",
     "request_headers",
     "request_middleware",
+    "request_path",
     "request_query",
     "request_querys",
     "request_version",
@@ -85895,7 +90869,17 @@ pub(crate) const HYPERLANE_ATTR_NAMES: &[&str] = &[
     "route_params",
     "send",
     "task_panic",
+    "task_panic_data",
     "try_flush",
+    "try_get_attribute",
+    "try_get_http_request",
+    "try_get_request_cookie",
+    "try_get_request_error_data",
+    "try_get_request_header",
+    "try_get_request_query",
+    "try_get_route_param",
+    "try_get_task_panic_data",
+    "try_get_websocket_request",
     "try_send",
     "ws",
 ];
@@ -85907,10 +90891,10 @@ pub(crate) const FMT_CRLF: &str = "\r\n";
 # Path: hyperlane/cli/src/fmt/fn.rs
 ```rust
 use super::*;
-pub(crate) fn format_hyperlane_attributes_with_scratch(
+pub(crate) fn try_format_hyperlane_attributes_with_scratch(
     source: &str,
     scratch: &mut String,
-) -> (String, usize) {
+) -> Option<(String, usize)> {
     let has_crlf: bool = source.contains(FMT_CRLF);
     let mut hits: usize = 0;
     if !has_crlf {
@@ -85937,7 +90921,7 @@ pub(crate) fn format_hyperlane_attributes_with_scratch(
             }
             offset += raw_line.len();
         }
-        return (out.unwrap_or_else(|| source.to_owned()), hits);
+        return out.map(|formatted: String| (formatted, hits));
     }
     let mut out: String = String::with_capacity(source.len());
     let ends_with_newline: bool = source.ends_with('\n');
@@ -85957,7 +90941,14 @@ pub(crate) fn format_hyperlane_attributes_with_scratch(
     if ends_with_newline {
         out.push('\n');
     }
-    (out, hits)
+    Some((out, hits))
+}
+pub(crate) fn format_hyperlane_attributes_with_scratch(
+    source: &str,
+    scratch: &mut String,
+) -> (String, usize) {
+    try_format_hyperlane_attributes_with_scratch(source, scratch)
+        .unwrap_or_else(|| (source.to_owned(), 0))
 }
 pub(crate) fn source_needs_hyperlane_attr_format(source: &str, scratch: &mut String) -> bool {
     if source.contains(FMT_CRLF) {
@@ -86180,9 +91171,9 @@ impl HyperlaneFormatter {
                 if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
                     changed.push(file_path.display().to_string());
                 }
-            } else if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
-                let (formatted, _): (String, usize) =
-                    format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch);
+            } else if let Some((formatted, _)) =
+                try_format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch)
+            {
                 changed.push(file_path.display().to_string());
                 fs::write(&file_path, formatted)?;
             }
@@ -86275,8 +91266,6 @@ impl WatchRunner {
             .watch(&src_path, RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
         log::info!("Watching src/ for changes...");
-        let mut debounce: Interval = interval(Duration::from_millis(500));
-        debounce.tick().await;
         loop {
             let _: Result<(), RecvError> = rx.changed().await;
             let Some(event) = rx.borrow().clone() else {
@@ -86290,7 +91279,6 @@ impl WatchRunner {
                 continue;
             }
             log::warn!("File change detected: {}", event.paths[0].display());
-            debounce.reset();
             sleep(Duration::from_millis(300)).await;
             stop_cargo_run(active_child).await;
             active_child = spawn_cargo_run()?;
@@ -86364,7 +91352,7 @@ use std::{
     fmt::{self, Debug, Formatter},
     future::poll_fn,
     hash::{Hash, Hasher},
-    io::{self, Cursor, ErrorKind},
+    io::{self, Cursor, ErrorKind, IoSlice},
     mem,
     net::{IpAddr, SocketAddr},
     num::ParseIntError,
@@ -88343,6 +93331,65 @@ async fn test_stream_parsed_keep_alive_write_buffer_flushes_and_direct_buffered(
     let round_mut: &mut Stream = <&mut Stream>::from(addr_mut);
     assert_eq!(usize::from(&*round_mut), addr_mut);
 }
+#[tokio::test]
+async fn test_stream_vectored_send_and_write_buffer_shrink() {
+    let mut big_resp: Response = Response::default();
+    big_resp.set_body(vec![b'z'; 4096]);
+    let mut vec_stream: Stream = Stream::from_transport(
+        VectoredMockTransport::new(32, true, false, false),
+        RequestConfig::default(),
+        false,
+    );
+    vec_stream.try_send_response(&mut big_resp).await.unwrap();
+    let mut zero_stream: Stream = Stream::from_transport(
+        VectoredMockTransport::new(64, false, true, false),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(zero_stream.try_send_response(&mut big_resp).await.is_err());
+    let mut err_stream: Stream = Stream::from_transport(
+        VectoredMockTransport::new(64, false, false, true),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(err_stream.try_send_response(&mut big_resp).await.is_err());
+    let mut gzip_big: Response = Response::default();
+    gzip_big
+        .set_header(CONTENT_ENCODING, GZIP)
+        .set_body(vec![b'q'; 4096]);
+    let mut fallback_vec: Stream = Stream::from_transport(
+        VectoredMockTransport::new(usize::MAX, false, false, false),
+        RequestConfig::default(),
+        false,
+    );
+    fallback_vec.try_send_response(&mut gzip_big).await.unwrap();
+    let (mut client_big, server_big): (DuplexStream, DuplexStream) = duplex(128 * 1024);
+    let mut shrink_stream: Stream = Stream::from_transport(
+        TestTransport::new(server_big),
+        RequestConfig::default(),
+        false,
+    );
+    let mut huge_resp: Response = Response::default();
+    huge_resp.set_body(vec![b'a'; 80_000]);
+    let reader: JoinHandle<usize> = spawn(async move {
+        let mut total: usize = 0;
+        let mut buf: [u8; 4096] = [0; 4096];
+        loop {
+            let n: usize = client_big.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        total
+    });
+    shrink_stream
+        .try_send_response(&mut huge_resp)
+        .await
+        .unwrap();
+    drop(shrink_stream);
+    assert!(reader.await.unwrap() > 80_000);
+}
 ```
 # Path: hyperlane/type/tests/stream/struct.rs
 ```rust
@@ -88561,6 +93608,113 @@ impl AsyncWrite for DirectResponseTransport {
 impl Debug for DirectResponseTransport {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str("DirectResponseTransport")
+    }
+}
+pub(crate) struct VectoredMockTransport {
+    written: Vec<u8>,
+    max_chunk: usize,
+    pending_once: bool,
+    write_zero: bool,
+    fail_err: bool,
+}
+impl VectoredMockTransport {
+    pub(crate) fn new(
+        max_chunk: usize,
+        pending_once: bool,
+        write_zero: bool,
+        fail_err: bool,
+    ) -> Self {
+        Self {
+            written: Vec::new(),
+            max_chunk,
+            pending_once,
+            write_zero,
+            fail_err,
+        }
+    }
+}
+impl Transport for VectoredMockTransport {
+    fn peer_addr(&self) -> Result<SocketAddr, io::Error> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    fn local_addr(&self) -> Result<SocketAddr, io::Error> {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+impl AsyncRead for VectoredMockTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+impl AsyncWrite for VectoredMockTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this: &mut Self = self.get_mut();
+        if this.fail_err {
+            return Poll::Ready(Err(io::Error::other("vectored fail")));
+        }
+        if this.write_zero {
+            return Poll::Ready(Ok(0));
+        }
+        if this.pending_once {
+            this.pending_once = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let take: usize = buf.len().min(this.max_chunk);
+        this.written.extend_from_slice(&buf[..take]);
+        Poll::Ready(Ok(take))
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this: &mut Self = self.get_mut();
+        if this.fail_err {
+            return Poll::Ready(Err(io::Error::other("vectored fail")));
+        }
+        if this.write_zero {
+            return Poll::Ready(Ok(0));
+        }
+        if this.pending_once {
+            this.pending_once = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let mut budget: usize = this.max_chunk;
+        let mut total: usize = 0;
+        for slice in bufs {
+            if budget == 0 {
+                break;
+            }
+            let take: usize = slice.len().min(budget);
+            this.written.extend_from_slice(&slice[..take]);
+            total += take;
+            budget -= take;
+        }
+        Poll::Ready(Ok(total))
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+impl Debug for VectoredMockTransport {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("VectoredMockTransport")
     }
 }
 ```
@@ -92921,6 +98075,52 @@ fn response_http3_fast_path_and_no_mutation_with_connection_header() {
     );
     assert!(rendered_head.ends_with("\r\n\r\n"), "{rendered_head:?}");
 }
+#[test]
+fn test_response_vectored_head() {
+    let mut resp: Response = Response::default();
+    resp.add_header("X-Test", "one").add_header("X-Test", "two");
+    assert!(resp.has_header_ignore_ascii_case("X-Test"));
+    assert!(resp.has_header_ignore_ascii_case("x-test"));
+    assert!(!resp.has_header_ignore_ascii_case("x-absent"));
+    let mut head_buf: Vec<u8> = Vec::new();
+    let mut r_bodyless: Response = Response::default();
+    r_bodyless.set_status_code(HttpStatus::NoContent.code());
+    assert!(!r_bodyless.try_build_head_for_vectored(&mut head_buf));
+    r_bodyless.set_status_code(HttpStatus::Continue.code());
+    assert!(!r_bodyless.try_build_head_for_vectored(&mut head_buf));
+    r_bodyless.set_status_code(HttpStatus::ResetContent.code());
+    assert!(!r_bodyless.try_build_head_for_vectored(&mut head_buf));
+    r_bodyless.set_status_code(HttpStatus::NotModified.code());
+    assert!(!r_bodyless.try_build_head_for_vectored(&mut head_buf));
+    let mut r_fast: Response = Response::default();
+    r_fast.set_body(vec![b'a'; 3000]);
+    assert!(r_fast.try_build_head_for_vectored(&mut head_buf));
+    assert!(String::from_utf8_lossy(&head_buf).contains("content-length:3000\r\n"));
+    let mut r_non_h1: Response = Response::default();
+    r_non_h1
+        .set_version(HttpVersion::Http2)
+        .set_body(vec![b'b'; 3000]);
+    head_buf.clear();
+    assert!(r_non_h1.try_build_head_for_vectored(&mut head_buf));
+    let mut r_custom_status: Response = Response::default();
+    r_custom_status
+        .set_status_code(HttpStatus::Created.code())
+        .set_body(vec![b'c'; 3000]);
+    head_buf.clear();
+    assert!(r_custom_status.try_build_head_for_vectored(&mut head_buf));
+    let mut r_custom_phrase: Response = Response::default();
+    r_custom_phrase
+        .set_reason_phrase("Fine")
+        .set_body(vec![b'd'; 3000]);
+    head_buf.clear();
+    assert!(r_custom_phrase.try_build_head_for_vectored(&mut head_buf));
+    let mut r_gzip: Response = Response::default();
+    r_gzip
+        .set_header(CONTENT_ENCODING, GZIP)
+        .set_body(vec![b'e'; 3000]);
+    head_buf.clear();
+    assert!(!r_gzip.try_build_head_for_vectored(&mut head_buf));
+}
 ```
 # Path: hyperlane/type/tests/response/mod.rs
 ```rust
@@ -94959,6 +100159,63 @@ fn parse_http_head_reused_headers_covers_all_paths() {
     req.reset_preserving_headers(&mut local_pool);
     assert!(req.get_headers().is_empty());
 }
+#[test]
+fn simd_header_name_value_and_byte_scan_paths() {
+    assert_eq!(find_byte_swar(b"0123456789abcdef\nrest", b'\n'), Some(16));
+    assert_eq!(find_byte_swar(b"0123456789abcde\nrest", b'\n'), Some(15));
+    assert_eq!(
+        find_byte_swar(b"0123456789abcdef0123456789abcdef", b'\n'),
+        None
+    );
+    assert_eq!(find_byte_swar(b"short", b'\n'), None);
+    assert_eq!(find_byte_swar(b"short\n", b'\n'), Some(5));
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcdef_printable_ascii"),
+        Some(true)
+    );
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcd\tef_tab_inside"),
+        Some(true)
+    );
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcd\xc3\xa9_utf8_chunk"),
+        Some(false)
+    );
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcd\x01f_bad_ctrl"),
+        None
+    );
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcd\x7ff_bad_del"),
+        None
+    );
+    assert_eq!(validate_header_value_swar(b"tail\x7f"), None);
+    let mut lower_buf: [MaybeUninit<u8>; STACK_HEADER_KEY_LIMIT] =
+        [const { MaybeUninit::uninit() }; STACK_HEADER_KEY_LIMIT];
+    let (colon_simd, upper_simd): (usize, bool) =
+        scan_header_name_lower(b"X-Custom-Header-Name_1234: value", &mut lower_buf).unwrap();
+    assert_eq!(colon_simd, 25);
+    assert!(!upper_simd);
+    let lowered_slice: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&lower_buf, colon_simd) };
+    assert_eq!(lowered_slice, b"x-custom-header-name_1234");
+    let (colon_punct, upper_punct): (usize, bool) =
+        scan_header_name_lower(b"X-Token!#$%&'*+.^`|~: val", &mut lower_buf).unwrap();
+    assert_eq!(colon_punct, 20);
+    assert!(!upper_punct);
+    let (colon_fast, upper_fast): (usize, bool) =
+        scan_header_name_lower(b"User-Agent: bench/1.0", &mut lower_buf).unwrap();
+    assert_eq!(colon_fast, 10);
+    assert!(!upper_fast);
+    assert!(scan_header_name_lower(b":leading", &mut lower_buf).is_err());
+    assert!(scan_header_name_lower(b":0123456789abcdef", &mut lower_buf).is_err());
+    assert!(scan_header_name_lower(b"no-colon-at-all", &mut lower_buf).is_err());
+    assert!(scan_header_name_lower(b"Bad Space: val", &mut lower_buf).is_err());
+    let long_upper_line: String = format!("{}: v", "X-Long-Header-Key".repeat(5));
+    let (colon_long, upper_long): (usize, bool) =
+        scan_header_name_lower(long_upper_line.as_bytes(), &mut lower_buf).unwrap();
+    assert_eq!(colon_long, 85);
+    assert!(upper_long);
+}
 ```
 # Path: hyperlane/type/tests/request/mod.rs
 ```rust
@@ -95354,7 +100611,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter, Write},
     future::{self, Future},
     hash::Hash,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, IoSlice},
     mem::{self, MaybeUninit},
     net::SocketAddr,
     num::ParseIntError,
@@ -95399,6 +100656,17 @@ use {
     },
     url::{ParseError, Url},
 };
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{
+    uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, veorq_u8, vget_lane_u64,
+    vld1q_u8, vmaxvq_u8, vminvq_u8, vmvnq_u8, vorrq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
+    vshrn_n_u16, vst1q_u8,
+};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128,
+    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128, _mm_xor_si128,
+};
 #[cfg(test)]
 use tokio::time::timeout;
 ```
@@ -95413,6 +100681,9 @@ pub(crate) const MAX_POOLED_HEADER_STRING_CAPACITY: usize = 4 * 1024;
 pub(crate) const MAX_POOLED_HEADER_VALUE_CAPACITY: usize = B_4;
 pub(crate) const STACK_READ_BUF_SIZE: usize = DEFAULT_BUFFER_SIZE * 2;
 pub(crate) const PIPELINED_WRITE_FLUSH_THRESHOLD: usize = 16 * 1024;
+pub(crate) const VECTORED_BODY_THRESHOLD: usize = 2 * 1024;
+pub(crate) const MAX_RETAINED_WRITE_BUFFER_CAPACITY: usize = 64 * 1024;
+pub(crate) const DEFAULT_RETAINED_WRITE_BUFFER_CAPACITY: usize = 16 * 1024;
 pub(crate) const WS_HEARTBEAT_BUCKETS: usize = 16;
 pub(crate) const WS_HEARTBEAT_MIN_WHEEL_MS: u64 = 1_000;
 pub(crate) const WS_MICROS_PER_MS: u64 = 1_000;
@@ -96167,7 +101438,47 @@ impl Stream {
         } = self;
         let result: Result<(), io::Error> = stream.write_all(write_buffer).await;
         write_buffer.clear();
+        if write_buffer.capacity() > MAX_RETAINED_WRITE_BUFFER_CAPACITY {
+            write_buffer.shrink_to(DEFAULT_RETAINED_WRITE_BUFFER_CAPACITY);
+        }
         result
+    }
+    async fn write_vectored_head_and_body(&mut self, body: &[u8]) -> Result<(), ResponseError> {
+        let Self {
+            stream,
+            write_buffer,
+            ..
+        } = self;
+        let head_len: usize = write_buffer.len();
+        let total_len: usize = head_len + body.len();
+        let mut written_total: usize = 0;
+        let result: io::Result<()> = future::poll_fn(|cx: &mut Context<'_>| {
+            while written_total < total_len {
+                let poll: Poll<io::Result<usize>> = if written_total < head_len {
+                    let slices: [IoSlice<'_>; 2] = [
+                        IoSlice::new(&write_buffer[written_total..]),
+                        IoSlice::new(body),
+                    ];
+                    Pin::new(&mut **stream).poll_write_vectored(cx, &slices)
+                } else {
+                    Pin::new(&mut **stream).poll_write(cx, &body[written_total - head_len..])
+                };
+                match poll {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::from(ErrorKind::WriteZero)));
+                    }
+                    Poll::Ready(Ok(written)) => {
+                        written_total += written;
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await;
+        write_buffer.clear();
+        Ok(result?)
     }
     #[inline(always)]
     pub async fn try_flush_write_buffer(&mut self) -> Result<(), ResponseError> {
@@ -96956,8 +102267,16 @@ impl Stream {
                 return Ok(res?);
             }
         }
-        response.build_into(self.get_mut_write_buffer());
         let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
+        if !has_pipelined
+            && self.get_write_buffer().is_empty()
+            && response.get_body().len() >= VECTORED_BODY_THRESHOLD
+            && self.get_stream().is_write_vectored()
+            && response.try_build_head_for_vectored(self.get_mut_write_buffer())
+        {
+            return self.write_vectored_head_and_body(response.get_body()).await;
+        }
+        response.build_into(self.get_mut_write_buffer());
         if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
             return Ok(());
         }
@@ -98452,18 +103771,86 @@ impl WebSocketFrame {
         let dst_ptr: *mut u8 = out.as_mut_ptr();
         let mut offset: usize = 0;
         unsafe {
-            while offset + 32 <= len {
-                let w0: u64 = ptr::read_unaligned(src_ptr.add(offset).cast::<u64>()) ^ mask_u64;
-                let w1: u64 = ptr::read_unaligned(src_ptr.add(offset + 8).cast::<u64>()) ^ mask_u64;
-                let w2: u64 =
-                    ptr::read_unaligned(src_ptr.add(offset + 16).cast::<u64>()) ^ mask_u64;
-                let w3: u64 =
-                    ptr::read_unaligned(src_ptr.add(offset + 24).cast::<u64>()) ^ mask_u64;
-                ptr::write_unaligned(dst_ptr.add(offset).cast::<u64>(), w0);
-                ptr::write_unaligned(dst_ptr.add(offset + 8).cast::<u64>(), w1);
-                ptr::write_unaligned(dst_ptr.add(offset + 16).cast::<u64>(), w2);
-                ptr::write_unaligned(dst_ptr.add(offset + 24).cast::<u64>(), w3);
-                offset += 32;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mask_16: [u8; 16] = [
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                ];
+                let vmask: uint8x16_t = vld1q_u8(mask_16.as_ptr());
+                while offset + 32 <= len {
+                    let v0: uint8x16_t = veorq_u8(vld1q_u8(src_ptr.add(offset)), vmask);
+                    let v1: uint8x16_t = veorq_u8(vld1q_u8(src_ptr.add(offset + 16)), vmask);
+                    vst1q_u8(dst_ptr.add(offset), v0);
+                    vst1q_u8(dst_ptr.add(offset + 16), v1);
+                    offset += 32;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mask_16: [u8; 16] = [
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                ];
+                let vmask: __m128i = _mm_loadu_si128(mask_16.as_ptr().cast::<__m128i>());
+                while offset + 32 <= len {
+                    let v0: __m128i = _mm_xor_si128(
+                        _mm_loadu_si128(src_ptr.add(offset).cast::<__m128i>()),
+                        vmask,
+                    );
+                    let v1: __m128i = _mm_xor_si128(
+                        _mm_loadu_si128(src_ptr.add(offset + 16).cast::<__m128i>()),
+                        vmask,
+                    );
+                    _mm_storeu_si128(dst_ptr.add(offset).cast::<__m128i>(), v0);
+                    _mm_storeu_si128(dst_ptr.add(offset + 16).cast::<__m128i>(), v1);
+                    offset += 32;
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                while offset + 32 <= len {
+                    let w0: u64 = ptr::read_unaligned(src_ptr.add(offset).cast::<u64>()) ^ mask_u64;
+                    let w1: u64 =
+                        ptr::read_unaligned(src_ptr.add(offset + 8).cast::<u64>()) ^ mask_u64;
+                    let w2: u64 =
+                        ptr::read_unaligned(src_ptr.add(offset + 16).cast::<u64>()) ^ mask_u64;
+                    let w3: u64 =
+                        ptr::read_unaligned(src_ptr.add(offset + 24).cast::<u64>()) ^ mask_u64;
+                    ptr::write_unaligned(dst_ptr.add(offset).cast::<u64>(), w0);
+                    ptr::write_unaligned(dst_ptr.add(offset + 8).cast::<u64>(), w1);
+                    ptr::write_unaligned(dst_ptr.add(offset + 16).cast::<u64>(), w2);
+                    ptr::write_unaligned(dst_ptr.add(offset + 24).cast::<u64>(), w3);
+                    offset += 32;
+                }
             }
             while offset + 8 <= len {
                 let w: u64 = RawCast::read_unaligned_at::<u64>(src_ptr, offset) ^ mask_u64;
@@ -100580,6 +105967,18 @@ impl Response {
         self.try_get_header_back(key).unwrap()
     }
     #[inline(always)]
+    pub(crate) fn has_header_ignore_ascii_case<K>(&self, key: K) -> bool
+    where
+        K: AsRef<str>,
+    {
+        let needle: &str = key.as_ref();
+        self.get_headers().contains_key(needle)
+            || self
+                .get_headers()
+                .keys()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(needle))
+    }
+    #[inline(always)]
     pub fn has_header<K>(&self, key: K) -> bool
     where
         K: AsRef<str>,
@@ -100941,6 +106340,41 @@ impl Response {
             writer.write_bytes_unchecked(body_slice);
         }
         let _: usize = writer.finish();
+    }
+    #[inline(always)]
+    pub(crate) fn try_build_head_for_vectored(&mut self, out: &mut Vec<u8>) -> bool {
+        let status_code: usize = self.get_status_code();
+        let is_bodyless: bool = (100..=199).contains(&status_code)
+            || status_code == HttpStatus::NoContent.code()
+            || status_code == HttpStatus::ResetContent.code()
+            || status_code == HttpStatus::NotModified.code();
+        if is_bodyless {
+            return false;
+        }
+        if self.get_headers().is_empty()
+            && status_code == HttpStatus::Ok.code()
+            && self.get_reason_phrase().as_str() == OK
+            && *self.get_version() == HttpVersion::Http1_1
+        {
+            let mut digits: [u8; B_20] = [0; B_20];
+            let digits_bytes: &[u8] = render_length(self.get_body().len(), &mut digits).as_bytes();
+            let head_size: usize = FAST_HTTP11_200_CL_PREFIX.len()
+                + digits_bytes.len()
+                + FAST_DEFAULT_HEADERS_SUFFIX.len();
+            let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, head_size);
+            unsafe {
+                writer.write_bytes_unchecked(FAST_HTTP11_200_CL_PREFIX);
+                writer.write_bytes_unchecked(digits_bytes);
+                writer.write_bytes_unchecked(FAST_DEFAULT_HEADERS_SUFFIX);
+            }
+            let _: usize = writer.finish();
+            return true;
+        }
+        if self.has_header_ignore_ascii_case(CONTENT_ENCODING) {
+            return false;
+        }
+        self.build_head_into(out);
+        true
     }
     #[inline(always)]
     pub fn build_into(&mut self, out: &mut Vec<u8>) {
@@ -102703,8 +108137,14 @@ use super::*;
 # Path: hyperlane/type/src/request/const.rs
 ```rust
 use super::*;
-pub(crate) const WIRE_METHOD_GET: &[u8] = GET.as_bytes();
-pub(crate) const WIRE_METHOD_POST: &[u8] = POST.as_bytes();
+pub(crate) const WIRE_GET_ROOT_H11: &[u8] = b"GET / HTTP/1.1";
+pub(crate) const WIRE_HDR_HOST: &[u8] = b"Host:";
+pub(crate) const WIRE_HDR_ACCEPT: &[u8] = b"Accept:";
+pub(crate) const WIRE_HDR_USER_AGENT: &[u8] = b"User-Agent:";
+pub(crate) const WIRE_HDR_CONTENT_LENGTH: &[u8] = b"Content-Length:";
+pub(crate) const WIRE_HDR_CONNECTION: &[u8] = b"Connection:";
+pub(crate) const WIRE_METHOD_GET_SP: &[u8; 4] = b"GET ";
+pub(crate) const WIRE_METHOD_POST_SP: &[u8; 5] = b"POST ";
 pub(crate) const WIRE_METHOD_PUT: &[u8] = PUT.as_bytes();
 pub(crate) const WIRE_METHOD_DELETE: &[u8] = DELETE.as_bytes();
 pub(crate) const WIRE_METHOD_HEAD: &[u8] = HEAD.as_bytes();
@@ -102816,8 +108256,11 @@ pub(crate) const HTTP_HOST_REG_NAME_TABLE: [bool; 256] = {
     }
     table
 };
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
 ```
 # Path: hyperlane/type/src/request/enum.rs
@@ -103041,74 +108484,301 @@ pub(crate) fn is_valid_http_host(value: &str) -> bool {
 }
 #[inline(always)]
 pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
-    let len: usize = bytes.len();
-    let mut idx: usize = 0;
-    let repeat: u64 = u64::from_ne_bytes([needle; 8]);
-    while idx + 8 <= len {
-        let chunk: [u8; 8] = [
-            bytes[idx],
-            bytes[idx + 1],
-            bytes[idx + 2],
-            bytes[idx + 3],
-            bytes[idx + 4],
-            bytes[idx + 5],
-            bytes[idx + 6],
-            bytes[idx + 7],
-        ];
-        let word: u64 = u64::from_le_bytes(chunk) ^ repeat;
-        let mask: u64 = word.wrapping_sub(SWAR_LO_ONES) & !word & SWAR_HI_BITS;
-        if mask != 0 {
-            return Some(idx + ((mask.trailing_zeros() as usize) >> 3));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                idx += 16;
+            }
         }
-        idx += 8;
-    }
-    while idx < len {
-        if bytes[idx] == needle {
-            return Some(idx);
+        for (offset, &byte) in bytes[idx..].iter().enumerate() {
+            if byte == needle {
+                return Some(idx + offset);
+            }
         }
-        idx += 1;
+        None
     }
-    None
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                idx += 16;
+            }
+        }
+        for (offset, &byte) in bytes[idx..].iter().enumerate() {
+            if byte == needle {
+                return Some(idx + offset);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let repeat: u64 = u64::from_ne_bytes([needle; 8]);
+        let mut idx: usize = 0;
+        let (chunks16, rem16): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
+        for block in chunks16 {
+            let lo_word: u64 = u64::from_le_bytes([
+                block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+            ]) ^ repeat;
+            let lo_mask: u64 = lo_word.wrapping_sub(SWAR_LO_ONES) & !lo_word & SWAR_HI_BITS;
+            if lo_mask != 0 {
+                return Some(idx + ((lo_mask.trailing_zeros() as usize) >> 3));
+            }
+            let hi_word: u64 = u64::from_le_bytes([
+                block[8], block[9], block[10], block[11], block[12], block[13], block[14],
+                block[15],
+            ]) ^ repeat;
+            let hi_mask: u64 = hi_word.wrapping_sub(SWAR_LO_ONES) & !hi_word & SWAR_HI_BITS;
+            if hi_mask != 0 {
+                return Some(idx + 8 + ((hi_mask.trailing_zeros() as usize) >> 3));
+            }
+            idx += 16;
+        }
+        let (chunks8, tail): (&[[u8; 8]], &[u8]) = rem16.as_chunks::<8>();
+        for &block in chunks8 {
+            let word: u64 = u64::from_le_bytes(block) ^ repeat;
+            let mask: u64 = word.wrapping_sub(SWAR_LO_ONES) & !word & SWAR_HI_BITS;
+            if mask != 0 {
+                return Some(idx + ((mask.trailing_zeros() as usize) >> 3));
+            }
+            idx += 8;
+        }
+        for (offset, &byte) in tail.iter().enumerate() {
+            if byte == needle {
+                return Some(idx + offset);
+            }
+        }
+        None
+    }
+}
+#[inline(always)]
+pub(crate) fn scan_header_name_lower(
+    raw_line: &[u8],
+    lower_buf: &mut [MaybeUninit<u8>; STACK_HEADER_KEY_LIMIT],
+) -> Result<(usize, bool), RequestError> {
+    let len: usize = raw_line.len();
+    let mut scan_idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let simd_limit: usize = len.min(STACK_HEADER_KEY_LIMIT);
+        let src_ptr: *const u8 = raw_line.as_ptr();
+        let dst_ptr: *mut u8 = lower_buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let va_lo: uint8x16_t = vdupq_n_u8(b'a');
+            let vz_lo: uint8x16_t = vdupq_n_u8(b'z');
+            let va_hi: uint8x16_t = vdupq_n_u8(b'A');
+            let vz_hi: uint8x16_t = vdupq_n_u8(b'Z');
+            let v0: uint8x16_t = vdupq_n_u8(b'0');
+            let v9: uint8x16_t = vdupq_n_u8(b'9');
+            let vdash: uint8x16_t = vdupq_n_u8(b'-');
+            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            let vbit5: uint8x16_t = vdupq_n_u8(0x20);
+            while scan_idx + 16 <= simd_limit {
+                let v: uint8x16_t = vld1q_u8(src_ptr.add(scan_idx));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(v, va_hi), vcleq_u8(v, vz_hi));
+                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(v, va_lo), vcleq_u8(v, vz_lo));
+                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(v, v0), vcleq_u8(v, v9));
+                let is_sep: uint8x16_t = vorrq_u8(vceqq_u8(v, vdash), vceqq_u8(v, vunder));
+                let is_fast: uint8x16_t =
+                    vorrq_u8(vorrq_u8(is_upper, is_lower), vorrq_u8(is_digit, is_sep));
+                let lowered: uint8x16_t = vorrq_u8(v, vandq_u8(is_upper, vbit5));
+                vst1q_u8(dst_ptr.add(scan_idx), lowered);
+                let not_fast: uint8x16_t = vmvnq_u8(is_fast);
+                if vmaxvq_u8(not_fast) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_fast), 4)),
+                        0,
+                    );
+                    let pos: usize = scan_idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                    if raw_line[pos] == COLON_U8 {
+                        if pos == 0 {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        return Ok((pos, false));
+                    }
+                    scan_idx = pos;
+                    break;
+                }
+                scan_idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let simd_limit: usize = len.min(STACK_HEADER_KEY_LIMIT);
+        let src_ptr: *const u8 = raw_line.as_ptr();
+        let dst_ptr: *mut u8 = lower_buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let va_lo_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let vz_lo_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let va_hi_m1: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let vz_hi_p1: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let v0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
+            let vbit5: __m128i = _mm_set1_epi8(0x20);
+            while scan_idx + 16 <= simd_limit {
+                let v: __m128i = _mm_loadu_si128(src_ptr.add(scan_idx).cast::<__m128i>());
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(v, va_hi_m1), _mm_cmplt_epi8(v, vz_hi_p1));
+                let is_lower: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(v, va_lo_m1), _mm_cmplt_epi8(v, vz_lo_p1));
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(v, v0_m1), _mm_cmplt_epi8(v, v9_p1));
+                let is_sep: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(v, vdash), _mm_cmpeq_epi8(v, vunder));
+                let is_fast: __m128i = _mm_or_si128(
+                    _mm_or_si128(is_upper, is_lower),
+                    _mm_or_si128(is_digit, is_sep),
+                );
+                let lowered: __m128i = _mm_or_si128(v, _mm_and_si128(is_upper, vbit5));
+                _mm_storeu_si128(dst_ptr.add(scan_idx).cast::<__m128i>(), lowered);
+                let non_fast_mask: u32 = (!(_mm_movemask_epi8(is_fast) as u32)) & 0xFFFF;
+                if non_fast_mask != 0 {
+                    let pos: usize = scan_idx + (non_fast_mask.trailing_zeros() as usize);
+                    if raw_line[pos] == COLON_U8 {
+                        if pos == 0 {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        return Ok((pos, false));
+                    }
+                    scan_idx = pos;
+                    break;
+                }
+                scan_idx += 16;
+            }
+        }
+    }
+    let mut colon_pos: usize = len;
+    let mut has_upper: bool = false;
+    while scan_idx < len {
+        let byte: u8 = raw_line[scan_idx];
+        let lowered: u8 = HTTP_HEADER_TOKEN_LOWER_TABLE[byte as usize];
+        if lowered == 0 {
+            if byte == COLON_U8 {
+                colon_pos = scan_idx;
+                break;
+            }
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
+        if scan_idx < STACK_HEADER_KEY_LIMIT {
+            lower_buf[scan_idx].write(lowered);
+        } else if lowered != byte {
+            has_upper = true;
+        }
+        scan_idx += 1;
+    }
+    if colon_pos == 0 || colon_pos == len {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    }
+    Ok((colon_pos, has_upper))
 }
 #[inline(always)]
 pub(crate) fn validate_header_value_swar(bytes: &[u8]) -> Option<bool> {
-    let len: usize = bytes.len();
-    let mut idx: usize = 0;
     let mut non_ascii: u8 = 0;
-    while idx + 8 <= len {
-        let chunk: [u8; 8] = [
-            bytes[idx],
-            bytes[idx + 1],
-            bytes[idx + 2],
-            bytes[idx + 3],
-            bytes[idx + 4],
-            bytes[idx + 5],
-            bytes[idx + 6],
-            bytes[idx + 7],
-        ];
-        let word: u64 = u64::from_le_bytes(chunk);
-        let invalid_or_non_printable: u64 =
-            (word | word.wrapping_sub(SWAR_SPACES) | word.wrapping_add(SWAR_LO_ONES))
-                & SWAR_HI_BITS;
-        if invalid_or_non_printable != 0 {
-            for &byte in &chunk {
-                if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
-                    return None;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (chunks, tail): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
+        unsafe {
+            let vmin: uint8x16_t = vdupq_n_u8(0x20);
+            let vmax: uint8x16_t = vdupq_n_u8(0x7E);
+            for block in chunks {
+                let v: uint8x16_t = vld1q_u8(block.as_ptr());
+                let ok: uint8x16_t = vandq_u8(vcgeq_u8(v, vmin), vcleq_u8(v, vmax));
+                if vminvq_u8(ok) != 0xFF {
+                    for &byte in block {
+                        if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+                            return None;
+                        }
+                        non_ascii |= byte & 0x80;
+                    }
                 }
-                non_ascii |= byte & 0x80;
             }
         }
-        idx += 8;
-    }
-    while idx < len {
-        let byte: u8 = bytes[idx];
-        if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
-            return None;
+        for &byte in tail {
+            if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+                return None;
+            }
+            non_ascii |= byte & 0x80;
         }
-        non_ascii |= byte & 0x80;
-        idx += 1;
+        Some(non_ascii == 0)
     }
-    Some(non_ascii == 0)
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (chunks, tail): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
+        unsafe {
+            let vmin: __m128i = _mm_set1_epi8(0x20);
+            let vdel: __m128i = _mm_set1_epi8(0x7F);
+            for block in chunks {
+                let v: __m128i = _mm_loadu_si128(block.as_ptr().cast::<__m128i>());
+                let bad: __m128i = _mm_or_si128(_mm_cmplt_epi8(v, vmin), _mm_cmpeq_epi8(v, vdel));
+                if _mm_movemask_epi8(bad) != 0 {
+                    for &byte in block {
+                        if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+                            return None;
+                        }
+                        non_ascii |= byte & 0x80;
+                    }
+                }
+            }
+        }
+        for &byte in tail {
+            if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+                return None;
+            }
+            non_ascii |= byte & 0x80;
+        }
+        Some(non_ascii == 0)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let invalid_or_non_printable: u64 =
+                (word | word.wrapping_sub(SWAR_SPACES) | word.wrapping_add(SWAR_LO_ONES))
+                    & SWAR_HI_BITS;
+            if invalid_or_non_printable != 0 {
+                for byte in block {
+                    if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+                        return None;
+                    }
+                    non_ascii |= byte & 0x80;
+                }
+            }
+        }
+        for &byte in tail {
+            if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+                return None;
+            }
+            non_ascii |= byte & 0x80;
+        }
+        Some(non_ascii == 0)
+    }
 }
 pub(super) fn parse_entity_tag(input: &[u8]) -> Option<(&[u8], &[u8])> {
     let bytes: &[u8] = input.strip_prefix(ENTITY_TAG_WEAK_PREFIX).unwrap_or(input);
@@ -103470,46 +109140,49 @@ impl Request {
             .strip_suffix(HTTP_HEADER_CARRIAGE_RETURN)
             .unwrap_or(trimmed_lf);
         let bytes: &[u8] = raw.as_bytes();
+        if bytes == WIRE_GET_ROOT_H11 {
+            return Ok((Method::Get, &raw[4..5], None, None, HttpVersion::Http1_1));
+        }
         let len: usize = bytes.len();
         if len == 0 || bytes[0] == SPACE_U8 {
             return Err(RequestError::HttpRequestPartsInsufficient(
                 HttpStatus::BadRequest,
             ));
         }
-        let (method, path_start): (Method, usize) =
-            if len >= 4 && &bytes[..3] == WIRE_METHOD_GET && bytes[3] == SPACE_U8 {
-                (Method::Get, 4)
-            } else if len >= 5 && &bytes[..4] == WIRE_METHOD_POST && bytes[4] == SPACE_U8 {
-                (Method::Post, 5)
-            } else {
-                let Some(first_sp) = bytes.iter().position(|byte: &u8| *byte == SPACE_U8) else {
-                    return Err(RequestError::HttpRequestPartsInsufficient(
-                        HttpStatus::BadRequest,
-                    ));
-                };
-                let method_bytes: &[u8] = &bytes[..first_sp];
-                let parsed_method: Method = match method_bytes {
-                    WIRE_METHOD_PUT => Method::Put,
-                    WIRE_METHOD_DELETE => Method::Delete,
-                    WIRE_METHOD_HEAD => Method::Head,
-                    WIRE_METHOD_OPTIONS => Method::Options,
-                    WIRE_METHOD_PATCH => Method::Patch,
-                    WIRE_METHOD_CONNECT => Method::Connect,
-                    WIRE_METHOD_TRACE => Method::Trace,
-                    _ => {
-                        if !method_bytes
-                            .iter()
-                            .all(|byte: &u8| HTTP_HEADER_TOKEN_TABLE[*byte as usize])
-                        {
-                            return Err(RequestError::HttpRequestPartsInsufficient(
-                                HttpStatus::BadRequest,
-                            ));
-                        }
-                        Method::Unknown(raw[..first_sp].to_owned())
-                    }
-                };
-                (parsed_method, first_sp + 1)
+        let (method, path_start): (Method, usize) = if len >= 4 && bytes[..4] == *WIRE_METHOD_GET_SP
+        {
+            (Method::Get, 4)
+        } else if len >= 5 && bytes[..5] == *WIRE_METHOD_POST_SP {
+            (Method::Post, 5)
+        } else {
+            let Some(first_sp) = bytes.iter().position(|byte: &u8| *byte == SPACE_U8) else {
+                return Err(RequestError::HttpRequestPartsInsufficient(
+                    HttpStatus::BadRequest,
+                ));
             };
+            let method_bytes: &[u8] = &bytes[..first_sp];
+            let parsed_method: Method = match method_bytes {
+                WIRE_METHOD_PUT => Method::Put,
+                WIRE_METHOD_DELETE => Method::Delete,
+                WIRE_METHOD_HEAD => Method::Head,
+                WIRE_METHOD_OPTIONS => Method::Options,
+                WIRE_METHOD_PATCH => Method::Patch,
+                WIRE_METHOD_CONNECT => Method::Connect,
+                WIRE_METHOD_TRACE => Method::Trace,
+                _ => {
+                    if !method_bytes
+                        .iter()
+                        .all(|byte: &u8| HTTP_HEADER_TOKEN_TABLE[*byte as usize])
+                    {
+                        return Err(RequestError::HttpRequestPartsInsufficient(
+                            HttpStatus::BadRequest,
+                        ));
+                    }
+                    Method::Unknown(raw[..first_sp].to_owned())
+                }
+            };
+            (parsed_method, first_sp + 1)
+        };
         let rest: &[u8] = &bytes[path_start..];
         let mut rel_second_sp: usize = rest.len();
         let mut query_index: Option<usize> = None;
@@ -103877,26 +109550,23 @@ impl Request {
             }
             header_count += 1;
             Self::check_http_header_count(header_count, max_header_count)?;
-            let mut colon_pos: usize = raw_line.len();
-            let mut has_upper: bool = false;
-            for (scan_idx, &byte) in raw_line.iter().enumerate() {
-                let lowered: u8 = HTTP_HEADER_TOKEN_LOWER_TABLE[byte as usize];
-                if lowered == 0 {
-                    if byte == COLON_U8 {
-                        colon_pos = scan_idx;
-                        break;
+            let fast_header: Option<(&'static str, usize)> = match first_byte {
+                b'H' if raw_line.starts_with(WIRE_HDR_HOST) => Some((HOST, 4)),
+                b'A' if raw_line.starts_with(WIRE_HDR_ACCEPT) => Some((ACCEPT, 6)),
+                b'U' if raw_line.starts_with(WIRE_HDR_USER_AGENT) => Some((USER_AGENT, 10)),
+                b'C' if raw_line.starts_with(WIRE_HDR_CONTENT_LENGTH) => Some((CONTENT_LENGTH, 14)),
+                b'C' if raw_line.starts_with(WIRE_HDR_CONNECTION) => Some((CONNECTION, 10)),
+                _ => None,
+            };
+            let (colon_pos, has_upper, fast_lower_key): (usize, bool, Option<&'static str>) =
+                match fast_header {
+                    Some((name, pos_colon)) => (pos_colon, false, Some(name)),
+                    None => {
+                        let (pos_colon, upper): (usize, bool) =
+                            r#fn::scan_header_name_lower(raw_line, &mut lower_buf)?;
+                        (pos_colon, upper, None)
                     }
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                if scan_idx < STACK_HEADER_KEY_LIMIT {
-                    lower_buf[scan_idx].write(lowered);
-                } else if lowered != byte {
-                    has_upper = true;
-                }
-            }
-            if colon_pos == 0 || colon_pos == raw_line.len() {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
+                };
             if colon_pos > max_header_key_size {
                 return Err(RequestError::HeaderKeyTooLong(
                     HttpStatus::RequestHeaderFieldsTooLarge,
@@ -103931,9 +109601,14 @@ impl Request {
             };
             Self::check_http_header_value_size(value, max_header_value_size)?;
             if colon_pos <= STACK_HEADER_KEY_LIMIT {
-                let lower_bytes: &[u8] =
-                    unsafe { RawCast::uninit_slice_assume_init(&lower_buf, colon_pos) };
-                let lower_key: &str = unsafe { from_utf8_unchecked(lower_bytes) };
+                let lower_key: &str = match fast_lower_key {
+                    Some(name) => name,
+                    None => {
+                        let lower_bytes: &[u8] =
+                            unsafe { RawCast::uninit_slice_assume_init(&lower_buf, colon_pos) };
+                        unsafe { from_utf8_unchecked(lower_bytes) }
+                    }
+                };
                 match colon_pos {
                     4 if lower_key == HOST => {
                         if host_seen || !is_valid_http_host(value) {
@@ -115385,38 +121060,34 @@ fn try_parse_response_op(meta: &Meta) -> Option<ResponseOp> {
         }
         Meta::List(meta_list) => {
             let ident: &Ident = meta_list.path.get_ident()?;
-            let name: String = ident.to_string();
-            match name.as_str() {
-                INJECTABLE_MACRO_NAME_RESPONSE_STATUS_CODE => {
-                    parse2::<Expr>(meta_list.tokens.clone())
-                        .ok()
-                        .map(ResponseOp::StatusCode)
-                }
-                INJECTABLE_MACRO_NAME_RESPONSE_REASON_PHRASE => {
-                    parse2::<Expr>(meta_list.tokens.clone())
-                        .ok()
-                        .map(ResponseOp::ReasonPhrase)
-                }
-                INJECTABLE_MACRO_NAME_RESPONSE_VERSION => parse2::<Expr>(meta_list.tokens.clone())
+            if ident == INJECTABLE_MACRO_NAME_RESPONSE_STATUS_CODE {
+                parse2::<Expr>(meta_list.tokens.clone())
                     .ok()
-                    .map(ResponseOp::Version),
-                INJECTABLE_MACRO_NAME_RESPONSE_BODY => {
-                    parse2::<ResponseBodyData>(meta_list.tokens.clone())
-                        .ok()
-                        .map(|data: ResponseBodyData| ResponseOp::Body(data.body))
-                }
-                INJECTABLE_MACRO_NAME_RESPONSE_HEADER => {
-                    let header_data: ResponseHeaderData = parse2(meta_list.tokens.clone()).ok()?;
-                    match header_data.operation {
-                        HeaderOperation::Set => {
-                            Some(ResponseOp::HeaderSet(header_data.key, header_data.value))
-                        }
-                        HeaderOperation::Add => {
-                            Some(ResponseOp::HeaderAdd(header_data.key, header_data.value))
-                        }
+                    .map(ResponseOp::StatusCode)
+            } else if ident == INJECTABLE_MACRO_NAME_RESPONSE_REASON_PHRASE {
+                parse2::<Expr>(meta_list.tokens.clone())
+                    .ok()
+                    .map(ResponseOp::ReasonPhrase)
+            } else if ident == INJECTABLE_MACRO_NAME_RESPONSE_VERSION {
+                parse2::<Expr>(meta_list.tokens.clone())
+                    .ok()
+                    .map(ResponseOp::Version)
+            } else if ident == INJECTABLE_MACRO_NAME_RESPONSE_BODY {
+                parse2::<ResponseBodyData>(meta_list.tokens.clone())
+                    .ok()
+                    .map(|data: ResponseBodyData| ResponseOp::Body(data.body))
+            } else if ident == INJECTABLE_MACRO_NAME_RESPONSE_HEADER {
+                let header_data: ResponseHeaderData = parse2(meta_list.tokens.clone()).ok()?;
+                match header_data.operation {
+                    HeaderOperation::Set => {
+                        Some(ResponseOp::HeaderSet(header_data.key, header_data.value))
+                    }
+                    HeaderOperation::Add => {
+                        Some(ResponseOp::HeaderAdd(header_data.key, header_data.value))
                     }
                 }
-                _ => None,
+            } else {
+                None
             }
         }
         _ => None,
@@ -125666,8 +131337,8 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
             (":path", "/gated"),
             (":authority", "localhost"),
         ]);
-        let mut cl_recvs: Vec<RecvStream> = Vec::with_capacity(75);
-        for _ in 0..75 {
+        let mut cl_recvs: Vec<RecvStream> = Vec::with_capacity(85);
+        for _ in 0..85 {
             let (mut cs, cr): (SendStream, RecvStream) = c_conn.open_bi().await.unwrap();
             cs.write_all(&gated_hdr).await.unwrap();
             cs.finish().unwrap();
@@ -125676,12 +131347,12 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
         sleep(Duration::from_millis(20)).await;
         let srv_task: JoinHandle<()> = spawn(serve_h3_connection(env_gate, peers, s_conn));
         for _ in 0..200 {
-            if H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 75 {
+            if H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 85 {
                 break;
             }
             sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 75);
+        assert_eq!(H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 85);
         H3_GATE_NOTIFY.notify_waiters();
         for mut cr in cl_recvs {
             let body: Vec<u8> = cr.read_to_end(65_536).await.unwrap();
@@ -126240,9 +131911,16 @@ async fn h3_direct_transport_and_guard_full_coverage() {
     let g_mismatch: H3StreamGuard = H3StreamGuard::take(ss_m, peers, cfg_alt, false);
     g_mismatch.finish().await;
     let (ss_r, _cr_r): (SendStream, RecvStream) = open_pair(&cl_conn, &srv_conn).await;
-    let mut g_reuse: H3StreamGuard = H3StreamGuard::take(ss_r, peers, cfg_alt, false);
+    let peers_alt: StreamPeers = StreamPeers {
+        local: peers.local,
+        remote: SocketAddr::new(peers.remote.ip(), peers.remote.port().wrapping_add(1)),
+    };
+    let mut g_reuse: H3StreamGuard = H3StreamGuard::take(ss_r, peers_alt, cfg_alt, false);
     let _: &mut Stream = g_reuse.stream_mut();
     g_reuse.finish().await;
+    let (ss_r2, _cr_r2): (SendStream, RecvStream) = open_pair(&cl_conn, &srv_conn).await;
+    let g_reuse_same: H3StreamGuard = H3StreamGuard::take(ss_r2, peers_alt, cfg_alt, false);
+    g_reuse_same.finish().await;
     cl_ep.close(VarInt::from_u32(0), b"done");
     srv_ep.close(VarInt::from_u32(0), b"done");
     let (z_srv_ep, z_srv_conn, z_cl_ep, z_cl_conn): (Endpoint, Connection, Endpoint, Connection) =
@@ -126398,6 +132076,398 @@ async fn h3_direct_transport_and_guard_full_coverage() {
     }
     s_cl_ep.close(VarInt::from_u32(0), b"done");
     s_srv_ep.close(VarInt::from_u32(0), b"done");
+}
+#[tokio::test]
+async fn h3_fast_inline_data_and_error_branches() {
+    let (srv_ep, srv_conn, cl_ep, cl_conn): (Endpoint, Connection, Endpoint, Connection) =
+        make_quic_pair(65_536).await;
+    let hdr_cl2: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/echo"),
+        (":authority", "localhost"),
+        ("content-length", "2"),
+    ]);
+    let mut cl_mismatch: Vec<u8> = hdr_cl2.clone();
+    cl_mismatch.push(H3_FRAME_DATA as u8);
+    cl_mismatch.push(5);
+    cl_mismatch.extend_from_slice(b"hello");
+    let (mut cs1, _cr1): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs1.write_all(&cl_mismatch).await.unwrap();
+    cs1.finish().unwrap();
+    let (_ss1, mut sr1): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb1: Option<Vec<u8>> = None;
+    let mut rp1: usize = 0;
+    let mut req1: Request = Request::default();
+    let mut tgt1: String = String::new();
+    let cfg_default: RequestConfig = RequestConfig::default();
+    assert!(
+        read_h3_request_headers_fast(
+            &srv_conn,
+            &mut sr1,
+            &mut rb1,
+            &mut rp1,
+            &cfg_default,
+            &mut req1,
+            &mut tgt1,
+        )
+        .await
+        .is_err()
+    );
+    let hdr_no_cl: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/echo"),
+        (":authority", "localhost"),
+    ]);
+    let mut too_big: Vec<u8> = hdr_no_cl.clone();
+    too_big.push(H3_FRAME_DATA as u8);
+    too_big.push(5);
+    too_big.extend_from_slice(b"hello");
+    let (mut cs2, _cr2): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs2.write_all(&too_big).await.unwrap();
+    cs2.finish().unwrap();
+    let (_ss2, mut sr2): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb2: Option<Vec<u8>> = None;
+    let mut rp2: usize = 0;
+    let mut req2: Request = Request::default();
+    let mut tgt2: String = String::new();
+    let mut cfg_small: RequestConfig = RequestConfig::default();
+    cfg_small.set_max_body_size(3);
+    assert!(matches!(
+        read_h3_request_headers_fast(
+            &srv_conn, &mut sr2, &mut rb2, &mut rp2, &cfg_small, &mut req2, &mut tgt2,
+        )
+        .await,
+        Err(RequestError::ContentLengthTooLarge(_))
+    ));
+    let mut ok_inline: Vec<u8> = hdr_no_cl;
+    ok_inline.push(H3_FRAME_DATA as u8);
+    ok_inline.push(5);
+    ok_inline.extend_from_slice(b"hello");
+    let (mut cs3, _cr3): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs3.write_all(&ok_inline).await.unwrap();
+    cs3.finish().unwrap();
+    let (_ss3, mut sr3): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb3: Option<Vec<u8>> = None;
+    let mut rp3: usize = 0;
+    let mut req3: Request = Request::default();
+    let mut tgt3: String = String::new();
+    let ok_meta: Option<H3DecodedRequestMeta> = read_h3_request_headers_fast(
+        &srv_conn,
+        &mut sr3,
+        &mut rb3,
+        &mut rp3,
+        &cfg_default,
+        &mut req3,
+        &mut tgt3,
+    )
+    .await
+    .unwrap();
+    assert!(ok_meta.is_some());
+    assert_eq!(req3.get_body().as_slice(), b"hello");
+    assert!(rb3.is_none());
+    let mut cfg_low_sec: RequestConfig = RequestConfig::default();
+    cfg_low_sec.set_max_body_size(DEFAULT_LOW_SECURITY_MAX_BODY_SIZE);
+    let mut ok_cl_exact: Vec<u8> = hdr_cl2;
+    ok_cl_exact.push(H3_FRAME_DATA as u8);
+    ok_cl_exact.push(2);
+    ok_cl_exact.extend_from_slice(b"hi");
+    let (mut cs4, _cr4): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs4.write_all(&ok_cl_exact).await.unwrap();
+    cs4.finish().unwrap();
+    let (_ss4, mut sr4): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb4: Option<Vec<u8>> = None;
+    let mut rp4: usize = 0;
+    let mut req4: Request = Request::default();
+    let mut tgt4: String = String::new();
+    let ok_meta4: Option<H3DecodedRequestMeta> = read_h3_request_headers_fast(
+        &srv_conn,
+        &mut sr4,
+        &mut rb4,
+        &mut rp4,
+        &cfg_low_sec,
+        &mut req4,
+        &mut tgt4,
+    )
+    .await
+    .unwrap();
+    assert!(ok_meta4.is_some());
+    assert_eq!(req4.get_body().as_slice(), b"hi");
+    let mut big_payload: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/big"),
+        (":authority", "localhost"),
+    ]);
+    big_payload.extend_from_slice(&encode_h3_frame(H3_FRAME_DATA, &vec![b'x'; 4200]));
+    let (mut cs5, _cr5): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs5.write_all(&big_payload).await.unwrap();
+    cs5.finish().unwrap();
+    let (_ss5, mut sr5): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    sleep(Duration::from_millis(20)).await;
+    let mut rb5: Option<Vec<u8>> = None;
+    let mut rp5: usize = 0;
+    let mut req5: Request = Request::default();
+    let mut tgt5: String = String::new();
+    assert!(
+        read_h3_request_headers_fast(
+            &srv_conn,
+            &mut sr5,
+            &mut rb5,
+            &mut rp5,
+            &cfg_default,
+            &mut req5,
+            &mut tgt5,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(rb5.is_some());
+    let (mut cs6, _cr6): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs6.write_all(&[H3_FRAME_HEADERS as u8, 2, 0x01, 0x00])
+        .await
+        .unwrap();
+    cs6.finish().unwrap();
+    let (_ss6, mut sr6): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb6: Option<Vec<u8>> = None;
+    let mut rp6: usize = 0;
+    let mut req6: Request = Request::default();
+    let mut tgt6: String = String::new();
+    assert!(
+        read_h3_request_headers_fast(
+            &srv_conn,
+            &mut sr6,
+            &mut rb6,
+            &mut rp6,
+            &cfg_default,
+            &mut req6,
+            &mut tgt6,
+        )
+        .await
+        .is_err()
+    );
+    let hdr_expect: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/exp"),
+        (":authority", "localhost"),
+        ("expect", "100-continue"),
+    ]);
+    let mut expect_tail: Vec<u8> = hdr_expect;
+    expect_tail.push(H3_FRAME_DATA as u8);
+    expect_tail.push(2);
+    expect_tail.extend_from_slice(b"ok");
+    let hdr_get: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/t"),
+        (":authority", "localhost"),
+    ]);
+    let mut tail_bad_varint: Vec<u8> = hdr_get.clone();
+    tail_bad_varint.push(0xC0);
+    let mut tail_grease: Vec<u8> = hdr_get.clone();
+    tail_grease.extend_from_slice(&[0x21, 0x00]);
+    let mut tail_bad_data_len: Vec<u8> = hdr_get.clone();
+    tail_bad_data_len.extend_from_slice(&[H3_FRAME_DATA as u8, 0xC0]);
+    let mut tail_two_data: Vec<u8> = hdr_get.clone();
+    tail_two_data.extend_from_slice(&[H3_FRAME_DATA as u8, 1, b'a', H3_FRAME_DATA as u8, 1, b'b']);
+    let mut grease_then_hdr: Vec<u8> = vec![0x21, 0x00];
+    grease_then_hdr.extend_from_slice(&hdr_get);
+    let tail_cases: [Vec<u8>; 6] = [
+        expect_tail,
+        tail_bad_varint,
+        tail_grease,
+        tail_bad_data_len,
+        tail_two_data,
+        grease_then_hdr,
+    ];
+    for case_bytes in tail_cases {
+        let (mut cs, _cr): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+        cs.write_all(&case_bytes).await.unwrap();
+        cs.finish().unwrap();
+        let (_ss, mut sr): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+        let mut rb: Option<Vec<u8>> = None;
+        let mut rp: usize = 0;
+        let mut req: Request = Request::default();
+        let mut tgt: String = String::new();
+        assert!(
+            read_h3_request_headers_fast(
+                &srv_conn,
+                &mut sr,
+                &mut rb,
+                &mut rp,
+                &cfg_default,
+                &mut req,
+                &mut tgt,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+    let mut no_fin_tail: Vec<u8> = hdr_get.clone();
+    no_fin_tail.extend_from_slice(&[H3_FRAME_DATA as u8, 2, b'h', b'i']);
+    let (mut cs_nf, _cr_nf): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_nf.write_all(&no_fin_tail).await.unwrap();
+    let (_ss_nf, mut sr_nf): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    sleep(Duration::from_millis(20)).await;
+    let mut rb_nf: Option<Vec<u8>> = None;
+    let mut rp_nf: usize = 0;
+    let mut req_nf: Request = Request::default();
+    let mut tgt_nf: String = String::new();
+    assert!(
+        read_h3_request_headers_fast(
+            &srv_conn,
+            &mut sr_nf,
+            &mut rb_nf,
+            &mut rp_nf,
+            &cfg_default,
+            &mut req_nf,
+            &mut tgt_nf,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(rb_nf.is_some());
+    cs_nf.finish().unwrap();
+    let mut server: Server = Server::default();
+    server.route::<FastH3Route>("/t");
+    server.route::<FastH3Route>("/cl5");
+    let env: ConnectionEnv = build_h3_env(server, cfg_default);
+    let peers: StreamPeers = h3_test_peers();
+    let (mut cs_t1, mut cr_t1): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_t1.write_all(&hdr_get).await.unwrap();
+    let (ss_t1, sr_t1): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let env1: Arc<ConnectionShared> = env.shared.clone();
+    let srv_conn1: Connection = srv_conn.clone();
+    let h1: JoinHandle<()> = spawn(async move {
+        h3_request_task(&env1, peers, &srv_conn1, ss_t1, sr_t1).await;
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_t1.finish().unwrap();
+    h1.await.unwrap();
+    let resp1: Vec<u8> = cr_t1.read_to_end(65_536).await.unwrap();
+    assert!(!resp1.is_empty());
+    let hdr_cl5: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/cl5"),
+        (":authority", "localhost"),
+        ("content-length", "5"),
+    ]);
+    let (mut cs_t2, mut cr_t2): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_t2.write_all(&hdr_cl5).await.unwrap();
+    let (ss_t2, sr_t2): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let env2: Arc<ConnectionShared> = env.shared.clone();
+    let srv_conn2: Connection = srv_conn.clone();
+    let h2: JoinHandle<()> = spawn(async move {
+        h3_request_task(&env2, peers, &srv_conn2, ss_t2, sr_t2).await;
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_t2
+        .write_all(&[H3_FRAME_DATA as u8, 5, b'h', b'e', b'l', b'l', b'o'])
+        .await
+        .unwrap();
+    cs_t2.finish().unwrap();
+    h2.await.unwrap();
+    let resp2: Vec<u8> = cr_t2.read_to_end(65_536).await.unwrap();
+    assert!(!resp2.is_empty());
+    let (mut cs_t3, _cr_t3): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_t3.write_all(&hdr_get).await.unwrap();
+    let (ss_t3, sr_t3): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let env3: Arc<ConnectionShared> = env.shared.clone();
+    let srv_conn3: Connection = srv_conn.clone();
+    let h3: JoinHandle<()> = spawn(async move {
+        h3_request_task(&env3, peers, &srv_conn3, ss_t3, sr_t3).await;
+    });
+    sleep(Duration::from_millis(25)).await;
+    let _: Result<(), quinn::ClosedStream> = cs_t3.reset(VarInt::from_u32(1));
+    h3.await.unwrap();
+    let hdr_cl0: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/cl5"),
+        (":authority", "localhost"),
+        ("content-length", "0"),
+    ]);
+    let (mut cs_t4, mut cr_t4): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_t4.write_all(&hdr_cl0).await.unwrap();
+    let (ss_t4, sr_t4): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let env4: Arc<ConnectionShared> = env.shared.clone();
+    let srv_conn4: Connection = srv_conn.clone();
+    let h4: JoinHandle<()> = spawn(async move {
+        h3_request_task(&env4, peers, &srv_conn4, ss_t4, sr_t4).await;
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_t4.finish().unwrap();
+    h4.await.unwrap();
+    let resp4: Vec<u8> = cr_t4.read_to_end(65_536).await.unwrap();
+    assert!(!resp4.is_empty());
+    let (mut cs_pend, _cr_pend): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_pend.write_all(&[0u8]).await.unwrap();
+    let (_ss_pend, mut sr_pend): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut dummy_byte: [u8; 1] = [0u8; 1];
+    sr_pend.read_exact(&mut dummy_byte).await.unwrap();
+    let srv_conn_pend: Connection = srv_conn.clone();
+    let cfg_pend: RequestConfig = cfg_default;
+    let h_pend: JoinHandle<Option<H3DecodedRequestMeta>> = spawn(async move {
+        let mut rb: Option<Vec<u8>> = None;
+        let mut rp: usize = 0;
+        let mut req: Request = Request::default();
+        let mut tgt: String = String::new();
+        read_h3_request_headers_fast(
+            &srv_conn_pend,
+            &mut sr_pend,
+            &mut rb,
+            &mut rp,
+            &cfg_pend,
+            &mut req,
+            &mut tgt,
+        )
+        .await
+        .unwrap()
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_pend.write_all(&hdr_get).await.unwrap();
+    cs_pend.finish().unwrap();
+    assert!(h_pend.await.unwrap().is_some());
+    let (mut cs_split, _cr_split): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_split.write_all(&hdr_get[..4]).await.unwrap();
+    let (_ss_split, mut sr_split): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let srv_conn_split: Connection = srv_conn.clone();
+    let cfg_split: RequestConfig = cfg_default;
+    let h_split: JoinHandle<Option<H3DecodedRequestMeta>> = spawn(async move {
+        let mut rb: Option<Vec<u8>> = None;
+        let mut rp: usize = 0;
+        let mut req: Request = Request::default();
+        let mut tgt: String = String::new();
+        read_h3_request_headers_fast(
+            &srv_conn_split,
+            &mut sr_split,
+            &mut rb,
+            &mut rp,
+            &cfg_split,
+            &mut req,
+            &mut tgt,
+        )
+        .await
+        .unwrap()
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_split.write_all(&hdr_get[4..]).await.unwrap();
+    cs_split.finish().unwrap();
+    assert!(h_split.await.unwrap().is_some());
+    let mut digits_buf: [u8; B_20] = [0; B_20];
+    assert_eq!(format_usize_digits(0, &mut digits_buf), b"0");
+    assert_eq!(format_usize_digits(9, &mut digits_buf), b"9");
+    assert_eq!(format_usize_digits(42, &mut digits_buf), b"42");
+    assert_eq!(format_usize_digits(12_345, &mut digits_buf), b"12345");
+    assert_eq!(find_head_end(b"0123456789abcdef0123456789abcdef"), None);
+    cl_ep.close(VarInt::from_u32(0), b"done");
+    srv_ep.close(VarInt::from_u32(0), b"done");
 }
 ```
 # Path: hyperlane/core/tests/protocol/http3_stream/impl.rs
@@ -130628,20 +136698,9 @@ fn build_tls_rejects_empty_versions_and_quic_rejects_tls12_only() {
 mod r#fn;
 use super::*;
 ```
-# Path: hyperlane/core/tests/protocol/http3_shard/enum.rs
-```rust
-use super::*;
-pub(super) enum MockUdpStep {
-    Packets(Vec<(Vec<u8>, usize)>),
-    Err(ErrorKind),
-}
-```
 # Path: hyperlane/core/tests/protocol/http3_shard/fn.rs
 ```rust
 use super::*;
-fn panic_entropy() -> ! {
-    panic!("entropy failed")
-}
 fn shard_test_quic_config() -> Arc<QuicServerConfig> {
     let dir: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
     let tls: TlsConfig = TlsConfig::new(
@@ -130652,259 +136711,8 @@ fn shard_test_quic_config() -> Arc<QuicServerConfig> {
         build_server_tls_config(&tls, b"h3", &[&TLS13]).unwrap();
     build_quic_server_config(tls_cfg).unwrap()
 }
-fn make_queue_state() -> Arc<Mutex<ShardQueueState>> {
-    Arc::new(Mutex::new(ShardQueueState {
-        queue: VecDeque::new(),
-        pool: Vec::new(),
-        waker: None,
-        closed: false,
-    }))
-}
 #[test]
-fn shard_cid_route_and_socket_full_coverage() {
-    let mut cid_gen: ShardCidGenerator = ShardCidGenerator {
-        shard_id: 1,
-        shard_count: 4,
-    };
-    let cid: ConnectionId = cid_gen.generate_cid();
-    assert_eq!(cid.len(), QUIC_SHARD_CID_LEN);
-    assert_eq!(cid[0] % 4, 1);
-    assert_eq!(cid_gen.cid_len(), QUIC_SHARD_CID_LEN);
-    assert!(cid_gen.cid_lifetime().is_none());
-    assert!(
-        catch_unwind(|| {
-            let _: ConnectionId = fill_shard_cid_bytes(&FailingSecureRandom, 0, 2, panic_entropy);
-        })
-        .is_err()
-    );
-    assert_eq!(route_quic_datagram(&[0x40, 3], 1), 0);
-    assert_eq!(route_quic_datagram(&[], 4), 0);
-    assert_eq!(route_quic_datagram(&[0x80, 0, 0, 0, 1, 0], 4), 0);
-    assert_eq!(route_quic_datagram(&[0x80, 0, 0, 0, 1, 8, 5, 0], 4), 1);
-    assert_eq!(route_quic_datagram(&[0x40, 7], 4), 3);
-    let mock: Arc<MockAsyncUdpSocket> = Arc::new(MockAsyncUdpSocket::new(Vec::new()));
-    let queue: Arc<Mutex<ShardQueueState>> = make_queue_state();
-    let shard: Arc<ShardUdpSocket> = Arc::new(ShardUdpSocket {
-        real_socket: Arc::clone(&mock) as Arc<dyn AsyncUdpSocket>,
-        queue: Arc::clone(&queue),
-    });
-    assert!(!format!("{shard:?}").is_empty());
-    let _: Pin<Box<dyn UdpPoller>> = Arc::clone(&shard).create_io_poller();
-    assert!(shard.local_addr().is_ok());
-    assert_eq!(shard.max_transmit_segments(), 4);
-    assert_eq!(shard.max_receive_segments(), 1);
-    assert!(!shard.may_fragment());
-    let transmit: Transmit<'_> = Transmit {
-        destination: mock.local,
-        ecn: None,
-        contents: b"hi",
-        segment_size: None,
-        src_ip: None,
-    };
-    assert!(shard.try_send(&transmit).is_ok());
-    let waker1: Waker = Waker::from(Arc::new(DummyWake {
-        wakes: AtomicUsize::new(0),
-    }));
-    let waker2: Waker = Waker::from(Arc::new(DummyWake {
-        wakes: AtomicUsize::new(0),
-    }));
-    let mut cx1: task::Context<'_> = task::Context::from_waker(&waker1);
-    let mut cx2: task::Context<'_> = task::Context::from_waker(&waker2);
-    let mut empty_meta: [RecvMeta; 0] = [];
-    assert!(matches!(
-        shard.poll_recv(&mut cx1, &mut [], &mut empty_meta),
-        Poll::Ready(Ok(0))
-    ));
-    let mut buf0: [u8; 64] = [0; 64];
-    let mut buf1: [u8; 64] = [0; 64];
-    let mut metas: [RecvMeta; 2] = [RecvMeta::default(), RecvMeta::default()];
-    {
-        let mut slices: [IoSliceMut<'_>; 2] =
-            [IoSliceMut::new(&mut buf0), IoSliceMut::new(&mut buf1)];
-        assert!(matches!(
-            shard.poll_recv(&mut cx1, &mut slices, &mut metas),
-            Poll::Pending
-        ));
-        assert!(matches!(
-            shard.poll_recv(&mut cx1, &mut slices, &mut metas),
-            Poll::Pending
-        ));
-        assert!(matches!(
-            shard.poll_recv(&mut cx2, &mut slices, &mut metas),
-            Poll::Pending
-        ));
-    }
-    {
-        let mut st: MutexGuard<'_, ShardQueueState> = queue.lock().unwrap();
-        st.queue.push_back(ShardDatagram {
-            data: vec![1u8; 16],
-            meta: RecvMeta::default(),
-        });
-        st.queue.push_back(ShardDatagram {
-            data: Vec::with_capacity(QUIC_DATAGRAM_INIT_CAP * 5),
-            meta: RecvMeta::default(),
-        });
-    }
-    {
-        let mut received: usize = 0;
-        while received < 2 {
-            let mut slices: [IoSliceMut<'_>; 2] =
-                [IoSliceMut::new(&mut buf0), IoSliceMut::new(&mut buf1)];
-            match shard.poll_recv(&mut cx1, &mut slices, &mut metas) {
-                Poll::Ready(Ok(n)) => {
-                    assert!(n > 0);
-                    received += n;
-                }
-                _ => panic!("expected queued datagram"),
-            }
-        }
-    }
-    {
-        let mut st: MutexGuard<'_, ShardQueueState> = queue.lock().unwrap();
-        st.pool = (0..QUIC_SHARD_POOL_CAP)
-            .map(|_: usize| Vec::new())
-            .collect();
-        st.queue.push_back(ShardDatagram {
-            data: vec![2u8; 8],
-            meta: RecvMeta::default(),
-        });
-    }
-    {
-        let mut slices: [IoSliceMut<'_>; 2] =
-            [IoSliceMut::new(&mut buf0), IoSliceMut::new(&mut buf1)];
-        assert!(matches!(
-            shard.poll_recv(&mut cx1, &mut slices, &mut metas),
-            Poll::Ready(Ok(1))
-        ));
-    }
-    {
-        let mut st: MutexGuard<'_, ShardQueueState> = queue.lock().unwrap();
-        st.closed = true;
-    }
-    {
-        let mut slices: [IoSliceMut<'_>; 2] =
-            [IoSliceMut::new(&mut buf0), IoSliceMut::new(&mut buf1)];
-        assert!(matches!(
-            shard.poll_recv(&mut cx1, &mut slices, &mut metas),
-            Poll::Ready(Err(_))
-        ));
-    }
-}
-#[tokio::test]
-async fn run_quic_shard_dispatcher_full_coverage() {
-    let q0: Arc<Mutex<ShardQueueState>> = make_queue_state();
-    let q1: Arc<Mutex<ShardQueueState>> = make_queue_state();
-    {
-        let mut st0: MutexGuard<'_, ShardQueueState> = q0.lock().unwrap();
-        st0.waker = Some(Waker::noop().clone());
-        st0.pool.push(Vec::with_capacity(QUIC_DATAGRAM_INIT_CAP));
-    }
-    let mock: Arc<MockAsyncUdpSocket> = Arc::new(MockAsyncUdpSocket::new(vec![
-        MockUdpStep::Err(ErrorKind::Interrupted),
-        MockUdpStep::Packets(vec![(Vec::new(), 0)]),
-        MockUdpStep::Packets(vec![(vec![0x40, 0, 1, 2], 4)]),
-        MockUdpStep::Packets(vec![(vec![0x40, 0, 1, 2, 0x40, 1, 3, 4], 4)]),
-    ]));
-    let (stop_tx, stop_rx): (Sender<()>, Receiver<()>) = channel(());
-    let disp: JoinHandle<()> = spawn(run_quic_shard_dispatcher(
-        Arc::clone(&mock) as Arc<dyn AsyncUdpSocket>,
-        vec![Arc::clone(&q0), Arc::clone(&q1)],
-        stop_rx,
-    ));
-    sleep(Duration::from_millis(15)).await;
-    {
-        let mut st0: MutexGuard<'_, ShardQueueState> = q0.lock().unwrap();
-        st0.queue.clear();
-        for _ in 0..QUIC_SHARD_QUEUE_CAP {
-            st0.queue.push_back(ShardDatagram {
-                data: Vec::new(),
-                meta: RecvMeta::default(),
-            });
-        }
-        st0.pool.push(Vec::with_capacity(QUIC_DATAGRAM_INIT_CAP));
-    }
-    let big_pkt: Vec<u8> = vec![0x40; QUIC_DATAGRAM_INIT_CAP * 5];
-    mock.push_step(MockUdpStep::Packets(vec![(Vec::new(), 0)]));
-    sleep(Duration::from_millis(15)).await;
-    mock.push_step(MockUdpStep::Packets(vec![(vec![0x40, 0, 9, 9], 4)]));
-    sleep(Duration::from_millis(15)).await;
-    mock.push_step(MockUdpStep::Packets(vec![(big_pkt.clone(), big_pkt.len())]));
-    sleep(Duration::from_millis(15)).await;
-    {
-        let mut st0: MutexGuard<'_, ShardQueueState> = q0.lock().unwrap();
-        let _: Option<ShardDatagram> = st0.queue.pop_front();
-        st0.waker = Some(Waker::noop().clone());
-        st0.pool.push(Vec::with_capacity(QUIC_DATAGRAM_INIT_CAP));
-    }
-    {
-        let mut st1: MutexGuard<'_, ShardQueueState> = q1.lock().unwrap();
-        st1.queue.clear();
-        for _ in 0..QUIC_SHARD_QUEUE_CAP {
-            st1.queue.push_back(ShardDatagram {
-                data: Vec::new(),
-                meta: RecvMeta::default(),
-            });
-        }
-        st1.pool.clear();
-        st1.waker = Some(Waker::noop().clone());
-    }
-    mock.push_step(MockUdpStep::Packets(Vec::new()));
-    mock.push_step(MockUdpStep::Packets(vec![(
-        vec![0x40, 0, 1, 2, 0x40, 0, 3, 4],
-        4,
-    )]));
-    let mut big_gso: Vec<u8> = vec![0x40; QUIC_DATAGRAM_INIT_CAP * 10];
-    big_gso[1] = 1;
-    big_gso[QUIC_DATAGRAM_INIT_CAP * 5 + 1] = 1;
-    mock.push_step(MockUdpStep::Packets(vec![(
-        big_gso,
-        QUIC_DATAGRAM_INIT_CAP * 5,
-    )]));
-    sleep(Duration::from_millis(20)).await;
-    {
-        let mut st0: MutexGuard<'_, ShardQueueState> = q0.lock().unwrap();
-        st0.pool = (0..(QUIC_SHARD_POOL_CAP * 2 + 4))
-            .map(|_: usize| Vec::with_capacity(QUIC_DATAGRAM_INIT_CAP))
-            .collect();
-        st0.waker = Some(Waker::noop().clone());
-    }
-    {
-        let mut st1: MutexGuard<'_, ShardQueueState> = q1.lock().unwrap();
-        st1.pool.push(Vec::with_capacity(QUIC_DATAGRAM_INIT_CAP));
-        st1.waker = Some(Waker::noop().clone());
-    }
-    mock.push_step(MockUdpStep::Packets(vec![(
-        vec![0x40, 0, 5, 6, 0x40, 1, 7, 8],
-        4,
-    )]));
-    sleep(Duration::from_millis(20)).await;
-    mock.push_step(MockUdpStep::Packets(vec![(vec![0x40, 0, 7, 8], 4)]));
-    sleep(Duration::from_millis(15)).await;
-    mock.push_steps(vec![
-        MockUdpStep::Packets(vec![(vec![0x40, 0, 1, 2], 4)]),
-        MockUdpStep::Err(ErrorKind::Interrupted),
-    ]);
-    sleep(Duration::from_millis(15)).await;
-    let full_batch: Vec<(Vec<u8>, usize)> = (0..QUIC_RECV_BATCH_CAP)
-        .map(|_: usize| (vec![0x40, 0, 3, 4], 4))
-        .collect();
-    mock.push_step(MockUdpStep::Packets(full_batch));
-    sleep(Duration::from_millis(15)).await;
-    {
-        let mut st0: MutexGuard<'_, ShardQueueState> = q0.lock().unwrap();
-        st0.waker = Some(Waker::noop().clone());
-    }
-    {
-        let mut st1: MutexGuard<'_, ShardQueueState> = q1.lock().unwrap();
-        st1.waker = None;
-    }
-    let _: Result<(), watch::error::SendError<()>> = stop_tx.send(());
-    disp.await.unwrap();
-    assert!(q0.lock().unwrap().closed);
-    assert!(q1.lock().unwrap().closed);
-}
-#[test]
-fn create_quic_endpoint_set_single_and_multi_worker_full_coverage() {
+fn create_quic_endpoint_set_v4_v6_and_bind_error_full_coverage() {
     let quic_cfg: Arc<QuicServerConfig> = shard_test_quic_config();
     let rt_single: runtime::Runtime = runtime::Builder::new_current_thread()
         .enable_all()
@@ -130917,6 +136725,8 @@ fn create_quic_endpoint_set_single_and_multi_worker_full_coverage() {
         )
         .unwrap();
         assert_eq!(ep_v4.endpoints.len(), 1);
+        assert!(ep_v4.dispatcher.is_none());
+        assert!(ep_v4.dispatcher_stop.is_none());
         drop(ep_v4);
         let ep_v6: QuicEndpointSet = create_quic_endpoint_set(
             Arc::clone(&quic_cfg),
@@ -130930,158 +136740,12 @@ fn create_quic_endpoint_set_single_and_multi_worker_full_coverage() {
         assert!(create_quic_endpoint_set(Arc::clone(&quic_cfg), occupied_addr).is_err());
         drop(occupied);
     });
-    let rt_multi: runtime::Runtime = runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    rt_multi.block_on(async {
-        let mut ep_multi: QuicEndpointSet = create_quic_endpoint_set(
-            Arc::clone(&quic_cfg),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        )
-        .unwrap();
-        assert_eq!(ep_multi.endpoints.len(), 2);
-        sleep(Duration::from_millis(15)).await;
-        if let Some(stop_tx) = ep_multi.dispatcher_stop.take() {
-            let _: Result<(), watch::error::SendError<()>> = stop_tx.send(());
-        }
-        if let Some(disp) = ep_multi.dispatcher.take() {
-            let _: thread::Result<()> = disp.join();
-        }
-        drop(ep_multi);
-    });
-}
-```
-# Path: hyperlane/core/tests/protocol/http3_shard/impl.rs
-```rust
-use super::*;
-impl SecureRandom for FailingSecureRandom {
-    fn fill(&self, _buf: &mut [u8]) -> Result<(), GetRandomFailed> {
-        Err(GetRandomFailed)
-    }
-}
-impl Wake for DummyWake {
-    fn wake(self: Arc<Self>) {
-        self.wakes.fetch_add(1, sync::atomic::Ordering::Relaxed);
-    }
-}
-impl fmt::Debug for DummyUdpPoller {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DummyUdpPoller").finish()
-    }
-}
-impl UdpPoller for DummyUdpPoller {
-    fn poll_writable(self: Pin<&mut Self>, _cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-impl fmt::Debug for MockAsyncUdpSocket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MockAsyncUdpSocket").finish()
-    }
-}
-impl MockAsyncUdpSocket {
-    pub(super) fn new(steps: Vec<MockUdpStep>) -> Self {
-        Self {
-            state: Mutex::new(MockUdpState {
-                steps: VecDeque::from(steps),
-                waker: None,
-            }),
-            local: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433),
-        }
-    }
-    pub(super) fn push_step(&self, step: MockUdpStep) {
-        let mut guard: MutexGuard<'_, MockUdpState> = self.state.lock().unwrap();
-        guard.steps.push_back(step);
-        if let Some(w) = guard.waker.take() {
-            w.wake();
-        }
-    }
-    pub(super) fn push_steps(&self, steps: Vec<MockUdpStep>) {
-        let mut guard: MutexGuard<'_, MockUdpState> = self.state.lock().unwrap();
-        guard.steps.extend(steps);
-        if let Some(w) = guard.waker.take() {
-            w.wake();
-        }
-    }
-}
-impl AsyncUdpSocket for MockAsyncUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(DummyUdpPoller)
-    }
-    fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
-        Ok(())
-    }
-    fn poll_recv(
-        &self,
-        cx: &mut task::Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let mut guard: MutexGuard<'_, MockUdpState> = self.state.lock().unwrap();
-        let Some(step) = guard.steps.pop_front() else {
-            guard.waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        };
-        match step {
-            MockUdpStep::Err(kind) => Poll::Ready(Err(io::Error::new(kind, "mock udp err"))),
-            MockUdpStep::Packets(packets) => {
-                let count: usize = packets.len().min(bufs.len()).min(meta.len());
-                for (idx, (data, stride)) in packets.into_iter().take(count).enumerate() {
-                    let len: usize = data.len().min(bufs[idx].len());
-                    bufs[idx][..len].copy_from_slice(&data[..len]);
-                    meta[idx] = RecvMeta {
-                        addr: self.local,
-                        len,
-                        stride,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                }
-                Poll::Ready(Ok(count))
-            }
-        }
-    }
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.local)
-    }
-    fn max_transmit_segments(&self) -> usize {
-        4
-    }
-    fn max_receive_segments(&self) -> usize {
-        4
-    }
-    fn may_fragment(&self) -> bool {
-        false
-    }
-}
-```
-# Path: hyperlane/core/tests/protocol/http3_shard/struct.rs
-```rust
-use super::*;
-#[derive(Debug)]
-pub(super) struct FailingSecureRandom;
-pub(super) struct DummyWake {
-    pub(super) wakes: AtomicUsize,
-}
-pub(super) struct DummyUdpPoller;
-pub(super) struct MockUdpState {
-    pub(super) steps: VecDeque<MockUdpStep>,
-    pub(super) waker: Option<Waker>,
-}
-pub(super) struct MockAsyncUdpSocket {
-    pub(super) state: Mutex<MockUdpState>,
-    pub(super) local: SocketAddr,
 }
 ```
 # Path: hyperlane/core/tests/protocol/http3_shard/mod.rs
 ```rust
-mod r#enum;
 mod r#fn;
-mod r#impl;
-mod r#struct;
-use {super::r#fn::*, super::*, r#enum::*, r#struct::*};
+use {super::r#fn::*, super::*};
 ```
 # Path: hyperlane/core/tests/protocol/http2_unit/static.rs
 ```rust
@@ -132027,7 +137691,12 @@ async fn h2_direct_transport_and_guard_full_coverage() {
         http::Request<h2::RecvStream>,
         SendResponse<H2BodyBuf>,
     ) = accept_one_h2(&mut send_req, &mut srv_conn, http::Method::GET, &[], true).await;
-    let g_reuse: H2StreamGuard = H2StreamGuard::take(sr_r, peers, cfg_alt, false, HeaderMap::new());
+    let peers_alt: StreamPeers = StreamPeers {
+        local: peers.local,
+        remote: SocketAddr::new(peers.remote.ip(), peers.remote.port().wrapping_add(1)),
+    };
+    let g_reuse: H2StreamGuard =
+        H2StreamGuard::take(sr_r, peers_alt, cfg_alt, false, HeaderMap::new());
     g_reuse.finish().await;
     recycle_h2_slot(Box::new(H2ReusableSlot {
         ctx: Context::default(),
@@ -132430,8 +138099,8 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
         Ok(srv_conn_g),
         sh_rx_g,
     ));
-    let mut gated_futs: Vec<ResponseFuture> = Vec::with_capacity(75);
-    for _ in 0..75 {
+    let mut gated_futs: Vec<ResponseFuture> = Vec::with_capacity(85);
+    for _ in 0..85 {
         let mut ready_req: SendRequest<Bytes> = send_req_g.clone().ready().await.unwrap();
         let req: http::Request<()> = http::Request::builder()
             .uri("https://localhost/gated")
@@ -132443,12 +138112,12 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
     }
     drop(send_req_g);
     for _ in 0..200 {
-        if GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 75 {
+        if GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 85 {
             break;
         }
         sleep(Duration::from_millis(2)).await;
     }
-    assert_eq!(GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 75);
+    assert_eq!(GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 85);
     sleep(Duration::from_millis(10)).await;
     GATE_NOTIFY.notify_waiters();
     for rf in gated_futs {
@@ -132473,10 +138142,10 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
         Ok(srv_conn_eof),
         sh_rx_eof,
     ));
-    let mut eof_futs: Vec<ResponseFuture> = Vec::with_capacity(10);
-    for i in 0..10 {
+    let mut eof_futs: Vec<ResponseFuture> = Vec::with_capacity(18);
+    for i in 0..18 {
         let mut ready_req: SendRequest<Bytes> = send_req_eof.clone().ready().await.unwrap();
-        let uri: &str = if i < 8 {
+        let uri: &str = if i < 16 {
             "https://localhost/slow"
         } else {
             "https://localhost/gated"
@@ -132507,10 +138176,10 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
     let (sh_tx, sh_rx): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
     let srv_task: JoinHandle<()> =
         spawn(serve_h2_connection(env.clone(), peers, Ok(srv_conn), sh_rx));
-    let mut resp_futs: Vec<ResponseFuture> = Vec::with_capacity(70);
-    for i in 0..70 {
+    let mut resp_futs: Vec<ResponseFuture> = Vec::with_capacity(90);
+    for i in 0..90 {
         let mut ready_req: SendRequest<Bytes> = send_req.clone().ready().await.unwrap();
-        let uri: &str = if i < 10 {
+        let uri: &str = if i < 20 {
             "https://localhost/slow"
         } else {
             "https://localhost/fast"
@@ -136004,11 +141673,18 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
             .is_none()
     );
     let mut srv_small: Server = Server::default();
+    let long_static_path: String = format!("/{}", "a".repeat(66));
     srv_small.route::<SyncStatusHook>("/small");
+    srv_small.route::<SyncStatusHook>(&long_static_path);
     let pipe_small: CompiledPipeline = CompiledPipeline::from_server(&srv_small);
     params.insert("old".to_owned(), "1".to_owned());
     assert!(pipe_small.resolve_route(&mut params, "/small").is_some());
     assert!(params.is_empty());
+    assert!(
+        pipe_small
+            .resolve_route(&mut params, &long_static_path)
+            .is_some()
+    );
     params.insert("old".to_owned(), "1".to_owned());
     assert!(pipe_small.resolve_route(&mut params, "/missing").is_none());
     assert!(params.is_empty());
@@ -136036,8 +141712,10 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
     assert!(pipe_big.resolve_route(&mut params, "/").is_none());
     assert!(pipe_big.resolve_route(&mut params, "/dyn/42").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/dyn/43").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/dyn/43").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/dyn2/99").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/pair/1/2").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/pair/3/4").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/pair/3/4").is_some());
     assert_eq!(params.get("a").map(String::as_str), Some("3"));
     assert_eq!(params.get("b").map(String::as_str), Some("4"));
@@ -136052,6 +141730,11 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
     assert!(pipe_big.resolve_route(&mut params, "/nope//x").is_none());
     let path18: String = format!("/{}", segs18.join("/"));
     assert!(pipe_big.resolve_route(&mut params, &path18).is_some());
+    assert!(
+        pipe_big
+            .resolve_route(&mut params, "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q")
+            .is_none()
+    );
     assert!(
         pipe_big
             .resolve_route(&mut params, "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t")
@@ -139398,24 +145081,23 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
-    fmt, fs,
+    fmt,
     future::{Future, poll_fn},
     hash::{Hash, Hasher},
-    io::{self, ErrorKind, IoSlice, IoSliceMut, Write, stderr, stdout},
+    io::{self, ErrorKind, IoSlice, Write, stderr, stdout},
     marker::{PhantomData, PhantomPinned},
     mem::{self, ManuallyDrop, MaybeUninit},
     net::{self, SocketAddr},
     num::ParseIntError,
     panic::AssertUnwindSafe,
     pin::{Pin, pin},
-    process::abort,
     ptr,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
-        self, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
+        self, Arc, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize},
     },
-    task::{self, Poll, Waker},
+    task::{self, Poll},
     thread,
     time::Duration,
 };
@@ -139434,18 +145116,18 @@ use {
     inventory::collect,
     lombok_macros::*,
     quinn::{
-        self, AsyncUdpSocket, Chunk, Connection, ConnectionId, ConnectionIdGenerator, Endpoint,
-        EndpointConfig, Incoming, ReadError, RecvStream, Runtime, SendStream, TokioRuntime,
-        TransportConfig, UdpPoller, VarInt, WriteError,
+        self, Chunk, Connection, Endpoint, EndpointConfig, Incoming, ReadError, RecvStream,
+        SendStream, TokioRuntime, TransportConfig, VarInt, WriteError,
         crypto::rustls::{HandshakeData, NoInitialCipherSuite, QuicServerConfig},
-        udp::{BATCH_SIZE, RecvMeta, Transmit},
     },
-    raw_ptr_cast::{InlineDropGuard, InlineStorage, RawAddr, RawCast, RawPtr, StackBuf},
+    raw_ptr_cast::{
+        InlineDropGuard, InlineStorage, RawAddr, RawCast, RawPtr, StackBuf, VecSpareWriter,
+    },
     regex::Regex,
     rustls::{
         self, SupportedCipherSuite, SupportedProtocolVersion,
         crypto::{
-            CryptoProvider, SecureRandom,
+            CryptoProvider,
             ring::{
                 Ticketer,
                 cipher_suite::{
@@ -139474,7 +145156,7 @@ use {
     tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
         net::{TcpListener, TcpStream, lookup_host},
-        runtime, spawn,
+        spawn,
         sync::watch::{
             self, Receiver, Sender, channel,
             error::{RecvError, SendError},
@@ -139483,30 +145165,36 @@ use {
         time::{Instant, Sleep, error::Elapsed, sleep, sleep_until, timeout},
     },
 };
-#[cfg(not(target_os = "linux"))]
-use tokio::runtime::Handle;
-#[cfg(all(test, not(target_os = "linux")))]
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    task::Wake,
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{
+    uint8x16_t, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vreinterpret_u64_u8,
+    vreinterpretq_u16_u8, vshrn_n_u16,
 };
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+};
+#[cfg(all(test, not(target_os = "linux")))]
+use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(any(target_os = "linux", test))]
+use std::{fs, sync::Mutex, task::Waker};
 #[cfg(test)]
 use {
     h2::client::{self, ResponseFuture, SendRequest},
     quinn::{ConnectionError, crypto::rustls::QuicClientConfig},
     rustls::{
-        ClientConfig, RootCertStore, client::UnbufferedClientConnection, crypto::GetRandomFailed,
-        pki_types::ServerName,
+        ClientConfig, RootCertStore, client::UnbufferedClientConnection, pki_types::ServerName,
     },
     std::{
         env::temp_dir,
         net::{IpAddr, UdpSocket},
-        panic::catch_unwind,
         path::PathBuf,
         process,
+        sync::MutexGuard,
     },
     tokio::{
         io::{DuplexStream, duplex},
+        runtime,
         sync::Notify,
     },
     tokio_rustls::{TlsConnector, client::TlsStream},
@@ -140264,6 +145952,8 @@ pub(crate) const H2_MAX_CONCURRENT_RESET_STREAMS: usize = 64;
 pub(crate) const H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 64;
 pub(crate) const H2_MIN_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 pub(crate) const H2_MAX_HEADER_LIST_SIZE_CAP: u32 = 1024 * 1024;
+pub(crate) const H2_MAX_FRAME_SIZE: u32 = 32 * 1024;
+pub(crate) const H2_MAX_SEND_BUFFER_SIZE: usize = 1024 * 1024;
 ```
 # Path: hyperlane/core/src/listener/fn.rs
 ```rust
@@ -140654,6 +146344,8 @@ pub(crate) fn h2_server_builder(request_config: &RequestConfig) -> Builder {
     builder
         .initial_window_size(H2_INITIAL_STREAM_WINDOW_SIZE)
         .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW_SIZE)
+        .max_frame_size(H2_MAX_FRAME_SIZE)
+        .max_send_buffer_size(H2_MAX_SEND_BUFFER_SIZE)
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .max_header_list_size(max_header_list_size)
         .max_concurrent_reset_streams(H2_MAX_CONCURRENT_RESET_STREAMS)
@@ -142049,8 +147741,11 @@ impl Context {
         let stored: &mut Option<String> = &mut self.original_target;
         match stored {
             Some(existing) => {
-                existing.clear();
-                existing.push_str(target.as_ref());
+                let target_ref: &str = target.as_ref();
+                if existing.as_str() != target_ref {
+                    existing.clear();
+                    existing.push_str(target_ref);
+                }
             }
             None => {
                 *stored = Some(target.into());
@@ -142309,6 +148004,87 @@ use super::*;
 # Path: hyperlane/core/src/protocol/constants/const.rs
 ```rust
 pub(crate) const FORBIDDEN_AUTHORITY_BYTES: [u8; 15] = [
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const PROTOCOL_SWAR_LF_MASK: u64 = PROTOCOL_SWAR_LO_ONES * (b'\n' as u64);
+pub(crate) const PROTOCOL_SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
+pub(crate) const PROTOCOL_SWAR_DEL_MASK: u64 = PROTOCOL_SWAR_LO_ONES * 0x7f;
+pub(crate) const MAX_PROTOCOL_REUSED_HEADERS: usize = 16;
+pub(crate) const HTTP_QUOTED_FIELD_ESCAPE: u8 = b'\\';
+pub(crate) const PSEUDO_HEADER_PREFIX: &str = ":";
+pub(crate) const QUESTION_MARK: char = '?';
+pub(crate) const TRAILER_HEADER: &str = "trailer";
+pub(crate) const HTTP_SCHEME: &str = "http";
+pub(crate) const HTTPS_SCHEME: &str = "https";
+pub(crate) const RESPONSE_HEAD_MAX: usize = 16 * 1024;
+pub(crate) const RESPONSE_HEAD_TOO_LONG: &str = "response head exceeds its bound";
+pub(crate) const MISSING_RESPONSE_HEAD: &str = "response ended before a head was written";
+pub(crate) const UNSUPPORTED_TRANSFER_ENCODING: &str =
+    "response transfer-encoding is not supported on this protocol";
+pub(crate) const STATIC_CT_HTML_UTF8: &str = "text/html; charset=utf-8";
+pub(crate) const STATIC_CT_PLAIN: &str = "text/plain";
+pub(crate) const STATIC_CT_PLAIN_UTF8: &str = "text/plain; charset=utf-8";
+pub(crate) const STATIC_CT_JSON: &str = "application/json";
+pub(crate) const STATIC_CT_GRPC: &str = "application/grpc";
+pub(crate) const STATIC_GRPC_STATUS_HEADER: &str = "grpc-status";
+pub(crate) const STATIC_GRPC_STATUS_OK: &str = "0";
+pub(crate) const INVALID_RESPONSE_STATUS: &str = "response head has an unusable status code";
+pub(crate) const MALFORMED_RESPONSE_HEADER: &str = "response head has a malformed header line";
+pub(crate) const TRUNCATED_RESPONSE_BODY: &str =
+    "response ended before the announced content length arrived";
+pub(crate) const OVERFLOWING_RESPONSE_BODY: &str =
+    "response carried more bytes than the announced content length";
+pub(crate) const MISSING_SEND_CAPACITY: &str =
+    "the send stream was closed before capacity was granted";
+pub(crate) const MIN_STATUS_CODE: usize = 100;
+pub(crate) const MAX_STATUS_CODE: usize = 999;
+pub(crate) const FAST_PROTOCOL_H11_200_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length:";
+pub(crate) const FAST_PROTOCOL_H2_200_PREFIX: &[u8] = b"HTTP/2 200 OK\r\ncontent-length:";
+pub(crate) const FAST_PROTOCOL_H3_200_PREFIX: &[u8] = b"HTTP/3 200 OK\r\ncontent-length:";
+pub(crate) const FAST_PROTOCOL_DEFAULT_SUFFIX: &[u8] =
+    b"\r\nconnection:keep-alive\r\ncontent-type:text/html; charset=utf-8\r\n\r\n";
+pub(crate) const FAST_PROTOCOL_H2_GRPC_PREFIX: &[u8] =
+    b"HTTP/2 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 0\r\ncontent-length: ";
+pub(crate) const FAST_PROTOCOL_GRPC_SUFFIX: &[u8] = b"\r\n\r\n";
+pub(crate) const STATIC_CONTENT_LENGTHS: [&str; 257] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110",
+    "111", "112", "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123",
+    "124", "125", "126", "127", "128", "129", "130", "131", "132", "133", "134", "135", "136",
+    "137", "138", "139", "140", "141", "142", "143", "144", "145", "146", "147", "148", "149",
+    "150", "151", "152", "153", "154", "155", "156", "157", "158", "159", "160", "161", "162",
+    "163", "164", "165", "166", "167", "168", "169", "170", "171", "172", "173", "174", "175",
+    "176", "177", "178", "179", "180", "181", "182", "183", "184", "185", "186", "187", "188",
+    "189", "190", "191", "192", "193", "194", "195", "196", "197", "198", "199", "200", "201",
+    "202", "203", "204", "205", "206", "207", "208", "209", "210", "211", "212", "213", "214",
+    "215", "216", "217", "218", "219", "220", "221", "222", "223", "224", "225", "226", "227",
+    "228", "229", "230", "231", "232", "233", "234", "235", "236", "237", "238", "239", "240",
+    "241", "242", "243", "244", "245", "246", "247", "248", "249", "250", "251", "252", "253",
+    "254", "255", "256",
+];
+pub(crate) const LF_U8: u8 = b'\n';
+pub(crate) const CR_U8: u8 = b'\r';
+pub(crate) const CRLF: &str = "\r\n";
+pub(crate) const HTTP_VERSION_PREFIX: &str = "HTTP/";
+pub(crate) const COMMA_STR: &str = ",";
+pub(crate) const LF_CHAR: char = '\n';
+pub(crate) const MISSING_RESPONSE_VERSION: &str = "response head has no version line";
+pub(crate) const MISSING_RESPONSE_STATUS: &str = "response head has no status code";
+pub(crate) const CONTENT_LENGTH_MISMATCH: &str =
+    "request body length does not match its content-length";
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const CGROUP_V2_CPU_MAX_PATH: &str = "/sys/fs/cgroup/cpu.max";
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const CGROUP_V1_CPU_QUOTA_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us";
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const CGROUP_V1_CPU_PERIOD_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_period_us";
+pub(crate) const PROTOCOL_DIGITS_200: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const CGROUP_MAX_TOKEN: &str = "max";
 ```
 # Path: hyperlane/core/src/protocol/constants/mod.rs
 ```rust
@@ -144056,6 +149832,7 @@ pub(crate) const H3_STREAM_QPACK_DECODER: u64 = 0x03;
 pub(crate) const H3_NO_ERROR: u32 = 0x0100;
 pub(crate) const H3_INTERNAL_ERROR: u32 = 0x0102;
 pub(crate) const H3_STREAM_CREATION_ERROR: u32 = 0x0103;
+pub(crate) const H3_CONN_CACHED_SLOTS: usize = 16;
 pub(crate) const H3_CLOSED_CRITICAL_STREAM: u32 = 0x0104;
 pub(crate) const H3_FRAME_UNEXPECTED: u32 = 0x0105;
 pub(crate) const H3_FRAME_ERROR: u32 = 0x0106;
@@ -144185,16 +149962,30 @@ pub(super) fn recycle_h3_slot(slot: Box<H3ReusableSlot>) {
     return_h3_buffer(huffman_val);
 }
 #[inline(always)]
-fn store_or_recycle_h3_slot(cached: &mut Option<Box<H3ReusableSlot>>, slot: Box<H3ReusableSlot>) {
-    if cached.is_none() {
-        *cached = Some(slot);
+fn store_or_recycle_h3_slot(
+    cached: &mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS],
+    cached_len: &mut usize,
+    slot: Box<H3ReusableSlot>,
+) {
+    if *cached_len < H3_CONN_CACHED_SLOTS {
+        cached[*cached_len] = Some(slot);
+        *cached_len += 1;
     } else {
         recycle_h3_slot(slot);
     }
 }
 #[inline(always)]
-fn take_h3_slot(cached: &mut Option<Box<H3ReusableSlot>>) -> Box<H3ReusableSlot> {
-    cached.take().unwrap_or_else(|| {
+fn take_h3_slot(
+    cached: &mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS],
+    cached_len: &mut usize,
+) -> Box<H3ReusableSlot> {
+    let slot: Option<Box<H3ReusableSlot>> = if *cached_len > 0 {
+        *cached_len -= 1;
+        cached[*cached_len].take()
+    } else {
+        None
+    };
+    slot.unwrap_or_else(|| {
         Box::new(H3ReusableSlot {
             ctx: take_pooled_context(),
             target: take_target_buffer(),
@@ -144232,14 +150023,31 @@ pub(crate) async fn serve_h3_connection(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
-    let mut active_mask: u8 = 0;
+    let slot4: Pin<&mut Option<_>> = pin!(None);
+    let slot5: Pin<&mut Option<_>> = pin!(None);
+    let slot6: Pin<&mut Option<_>> = pin!(None);
+    let slot7: Pin<&mut Option<_>> = pin!(None);
+    let slot8: Pin<&mut Option<_>> = pin!(None);
+    let slot9: Pin<&mut Option<_>> = pin!(None);
+    let slot10: Pin<&mut Option<_>> = pin!(None);
+    let slot11: Pin<&mut Option<_>> = pin!(None);
+    let slot12: Pin<&mut Option<_>> = pin!(None);
+    let slot13: Pin<&mut Option<_>> = pin!(None);
+    let slot14: Pin<&mut Option<_>> = pin!(None);
+    let slot15: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 16] = [
+        slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11,
+        slot12, slot13, slot14, slot15,
+    ];
+    let mut active_mask: u16 = 0;
     let mut extra_reqs: Option<FuturesUnordered<_>> = None;
-    let mut cached_slot: Option<Box<H3ReusableSlot>> = None;
+    let mut cached_slots: [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS] =
+        [const { None }; H3_CONN_CACHED_SLOTS];
+    let mut cached_len: usize = 0;
     let mut accept_bi: Pin<&mut _> = pin!(connection.accept_bi());
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
         loop {
-            let mut pending_mask: u8 = active_mask;
+            let mut pending_mask: u16 = active_mask;
             while pending_mask != 0 {
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
@@ -144253,8 +150061,8 @@ pub(crate) async fn serve_h3_connection(
                     });
                 if let Some(returned) = completed {
                     slot.set(None);
-                    active_mask &= !(1u8 << idx);
-                    store_or_recycle_h3_slot(&mut cached_slot, returned);
+                    active_mask &= !(1u16 << idx);
+                    store_or_recycle_h3_slot(&mut cached_slots, &mut cached_len, returned);
                 }
             }
             let mut completed_reqs: usize = 0;
@@ -144262,7 +150070,7 @@ pub(crate) async fn serve_h3_connection(
                 while !queue.is_empty() && completed_reqs < 64 {
                     match queue.poll_next_unpin(cx) {
                         Poll::Ready(Some(returned)) => {
-                            store_or_recycle_h3_slot(&mut cached_slot, returned);
+                            store_or_recycle_h3_slot(&mut cached_slots, &mut cached_len, returned);
                             completed_reqs += 1;
                         }
                         Poll::Ready(None) | Poll::Pending => break,
@@ -144274,8 +150082,9 @@ pub(crate) async fn serve_h3_connection(
                 match Future::poll(accept_bi.as_mut(), cx) {
                     Poll::Ready(Ok((send, recv))) => {
                         accept_bi.set(connection.accept_bi());
-                        let req_slot: Box<H3ReusableSlot> = take_h3_slot(&mut cached_slot);
-                        if active_mask != 0x0F {
+                        let req_slot: Box<H3ReusableSlot> =
+                            take_h3_slot(&mut cached_slots, &mut cached_len);
+                        if active_mask != u16::MAX {
                             let idx: usize = (!active_mask).trailing_zeros() as usize;
                             let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(h3_request_task_with_slot(
@@ -144295,9 +150104,13 @@ pub(crate) async fn serve_h3_connection(
                                 });
                             if let Some(returned) = completed {
                                 slot.set(None);
-                                store_or_recycle_h3_slot(&mut cached_slot, returned);
+                                store_or_recycle_h3_slot(
+                                    &mut cached_slots,
+                                    &mut cached_len,
+                                    returned,
+                                );
                             } else {
-                                active_mask |= 1u8 << idx;
+                                active_mask |= 1u16 << idx;
                             }
                         } else {
                             extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
@@ -144328,7 +150141,10 @@ pub(crate) async fn serve_h3_connection(
         }
     })
     .await;
-    if let Some(slot) = cached_slot {
+    for slot in cached_slots[..cached_len]
+        .iter_mut()
+        .filter_map(Option::take)
+    {
         recycle_h3_slot(slot);
     }
     let _: Option<SendStream> = control_stream.take();
@@ -144889,7 +150705,7 @@ pub(super) async fn read_h3_request_headers_fast(
     let mut huffman_name: Vec<u8> = Vec::new();
     let mut huffman_val: Vec<u8> = Vec::new();
     let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
-    read_h3_request_headers_fast_with_scratch(
+    Ok(read_h3_request_headers_fast_with_scratch(
         connection,
         recv,
         read_buf,
@@ -144898,7 +150714,8 @@ pub(super) async fn read_h3_request_headers_fast(
         (request, target, &mut local_pool),
         (&mut huffman_name, &mut huffman_val),
     )
-    .await
+    .await?
+    .map(|(meta, _): (H3DecodedRequestMeta, bool)| meta))
 }
 pub(super) async fn read_h3_request_headers_fast_with_scratch(
     connection: &Connection,
@@ -144908,68 +150725,128 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
-) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
+) -> Result<Option<(H3DecodedRequestMeta, bool)>, RequestError> {
     let (request, target, local_pool): (
         &mut Request,
         &mut String,
         &mut Vec<(String, VecDeque<String>)>,
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
-    let mut chunks: [Bytes; 2] = [Bytes::new(), Bytes::new()];
-    let count: usize = match recv.read_chunks(&mut chunks).await {
-        Ok(Some(count)) => count,
-        Ok(None) => return Ok(None),
-        Err(error) => return Err(RequestError::Request(error.to_string())),
-    };
-    let bytes: &[u8] = &chunks[0];
-    if let Some((frame_type, type_len)) = decode_varint(bytes)
-        && frame_type == H3_FRAME_HEADERS
-        && let Some((payload_len_u64, len_bytes)) = decode_varint(&bytes[type_len..])
-    {
-        let payload_len: usize = usize::try_from(payload_len_u64).unwrap_or(usize::MAX);
-        if payload_len > H3_MAX_HEADERS_FRAME_LEN {
-            return Err(RequestError::HeaderValueTooLong(
-                HttpStatus::RequestHeaderFieldsTooLarge,
-            ));
-        }
-        let header_start: usize = type_len + len_bytes;
-        let frame_end: usize = header_start + payload_len;
-        if frame_end <= bytes.len() {
-            let meta: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
-                &bytes[header_start..frame_end],
-                config,
-                (request, target, local_pool),
-                (huffman_name, huffman_val),
-            )?;
-            if frame_end < bytes.len() || count > 1 {
-                let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-                if frame_end < bytes.len() {
-                    buf.extend_from_slice(&bytes[frame_end..]);
+    let max_body_size: usize = config.get_max_body_size();
+    let fast_outcome: Option<Option<(H3DecodedRequestMeta, bool)>> =
+        poll_fn(|cx: &mut task::Context<'_>| -> Poll<H3FastReadResult> {
+            let mut stack_buf: [MaybeUninit<u8>; H3_READ_CHUNK_SIZE] =
+                [const { MaybeUninit::uninit() }; H3_READ_CHUNK_SIZE];
+            let mut filled: usize = 0;
+            let mut fin_seen: bool = false;
+            while filled < H3_READ_CHUNK_SIZE {
+                let mut slice_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack_buf[filled..]);
+                match Pin::new(&mut *recv).poll_read(cx, &mut slice_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let delta: usize = slice_buf.filled().len();
+                        if delta == 0 {
+                            fin_seen = true;
+                            break;
+                        }
+                        filled += delta;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(RequestError::Request(error.to_string())));
+                    }
+                    Poll::Pending => {
+                        if filled == 0 {
+                            return Poll::Pending;
+                        }
+                        break;
+                    }
                 }
-                if count > 1 {
-                    buf.extend_from_slice(&chunks[1]);
-                }
-                *read_pos = 0;
             }
-            return Ok(Some(meta));
-        }
+            if filled == 0 {
+                return Poll::Ready(Ok(Some(None)));
+            }
+            let bytes: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&stack_buf, filled) };
+            if let Some((frame_type, type_len)) = decode_varint(bytes)
+                && frame_type == H3_FRAME_HEADERS
+                && let Some((payload_len_u64, len_bytes)) = decode_varint(&bytes[type_len..])
+            {
+                let payload_len: usize = usize::try_from(payload_len_u64).unwrap_or(usize::MAX);
+                if payload_len > H3_MAX_HEADERS_FRAME_LEN {
+                    return Poll::Ready(Err(RequestError::HeaderValueTooLong(
+                        HttpStatus::RequestHeaderFieldsTooLarge,
+                    )));
+                }
+                let header_start: usize = type_len + len_bytes;
+                let frame_end: usize = header_start + payload_len;
+                if frame_end <= filled {
+                    let meta: H3DecodedRequestMeta = match decode_qpack_request_with_scratch(
+                        &bytes[header_start..frame_end],
+                        config,
+                        (request, target, local_pool),
+                        (huffman_name, huffman_val),
+                    ) {
+                        Ok(meta) => meta,
+                        Err(error) => return Poll::Ready(Err(error)),
+                    };
+                    let body: &mut Vec<u8> = request.get_mut_body();
+                    body.clear();
+                    if frame_end == filled {
+                        return Poll::Ready(Ok(Some(Some((meta, fin_seen)))));
+                    }
+                    let tail: &[u8] = &bytes[frame_end..filled];
+                    if fin_seen
+                        && !meta.expect_continue
+                        && let Some((tail_type, tail_type_len)) = decode_varint(tail)
+                        && tail_type == H3_FRAME_DATA
+                        && let Some((data_len_u64, data_len_bytes)) =
+                            decode_varint(&tail[tail_type_len..])
+                    {
+                        let data_start: usize = tail_type_len + data_len_bytes;
+                        let rem_len: usize = tail.len() - data_start;
+                        if data_len_u64 == rem_len as u64 {
+                            if let Some(expected) = meta.declared_content_length
+                                && rem_len > expected
+                            {
+                                return Poll::Ready(Err(RequestError::Request(
+                                    CONTENT_LENGTH_MISMATCH.to_owned(),
+                                )));
+                            }
+                            if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                                && rem_len > max_body_size
+                            {
+                                return Poll::Ready(Err(RequestError::ContentLengthTooLarge(
+                                    HttpStatus::PayloadTooLarge,
+                                )));
+                            }
+                            body.extend_from_slice(&tail[data_start..]);
+                            return Poll::Ready(Ok(Some(Some((meta, true)))));
+                        }
+                    }
+                    let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
+                    buf.extend_from_slice(tail);
+                    *read_pos = 0;
+                    return Poll::Ready(Ok(Some(Some((meta, false)))));
+                }
+            }
+            let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
+            buf.extend_from_slice(bytes);
+            *read_pos = 0;
+            Poll::Ready(Ok(None))
+        })
+        .await?;
+    if let Some(done) = fast_outcome {
+        return Ok(done);
     }
-    let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-    buf.extend_from_slice(bytes);
-    if count > 1 {
-        buf.extend_from_slice(&chunks[1]);
-    }
-    *read_pos = 0;
-    read_h3_request_headers_with_scratch(
+    Ok(read_h3_request_headers_with_scratch(
         connection,
         recv,
-        buf,
+        read_buf.get_or_insert_with(take_h3_buffer),
         read_pos,
         config,
         (request, target, local_pool),
         (huffman_name, huffman_val),
     )
-    .await
+    .await?
+    .map(|meta: H3DecodedRequestMeta| (meta, false)))
 }
 #[cfg(test)]
 pub(crate) async fn h3_request_task(
@@ -144979,8 +150856,10 @@ pub(crate) async fn h3_request_task(
     send_stream: SendStream,
     recv_stream: RecvStream,
 ) {
-    let mut cache: Option<Box<H3ReusableSlot>> = None;
-    let slot: Box<H3ReusableSlot> = take_h3_slot(&mut cache);
+    let mut cache: [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS] =
+        [const { None }; H3_CONN_CACHED_SLOTS];
+    let mut cache_len: usize = 0;
+    let slot: Box<H3ReusableSlot> = take_h3_slot(&mut cache, &mut cache_len);
     let returned: Box<H3ReusableSlot> =
         h3_request_task_with_slot(shared, peers, connection, send_stream, recv_stream, slot).await;
     recycle_h3_slot(returned);
@@ -145010,7 +150889,7 @@ pub(crate) async fn h3_request_task_with_slot(
             ..
         } = &mut *slot;
         let mut reading: Pin<&mut _> = pin!(async {
-            let Some(meta) = read_h3_request_headers_fast_with_scratch(
+            let Some((meta, stream_finished)) = read_h3_request_headers_fast_with_scratch(
                 connection,
                 &mut recv_stream,
                 &mut read_buf,
@@ -145023,6 +150902,9 @@ pub(crate) async fn h3_request_task_with_slot(
             else {
                 return Ok(None);
             };
+            if stream_finished {
+                return Ok(Some(meta));
+            }
             let body: &mut Vec<u8> = ctx.get_mut_request().get_mut_body();
             body.clear();
             if let Some(expected) = meta.declared_content_length
@@ -145249,9 +151131,7 @@ impl H3DirectState {
     #[inline(always)]
     pub(super) fn mark_finished(&mut self) {
         self.set_finished(true);
-        if let Some(mut stream) = self.get_mut_send_stream().take() {
-            let _: Result<(), _> = stream.finish();
-        }
+        let _: Option<SendStream> = self.get_mut_send_stream().take();
     }
     #[inline(always)]
     pub(super) fn poll_direct_inflight(
@@ -145373,13 +151253,20 @@ impl H3DirectTransport {
         Self { peers, state }
     }
     #[inline(always)]
-    pub(super) fn reinit(&mut self, send_stream: SendStream, peers: StreamPeers, is_head: bool) {
+    pub(super) fn reinit(
+        &mut self,
+        send_stream: SendStream,
+        peers: StreamPeers,
+        is_head: bool,
+    ) -> bool {
         let Self {
             peers: slot_peers,
             state,
         } = self;
+        let peers_changed: bool = *slot_peers != peers;
         *slot_peers = peers;
         state.reinit(send_stream, is_head);
+        peers_changed
     }
 }
 unsafe impl Sync for H3DirectTransport {}
@@ -145454,14 +151341,16 @@ impl H3StreamGuard {
         }
         match slot {
             Some(stream) => {
-                let _: Option<()> = stream
+                let peers_changed: bool = stream
                     .get_mut_stream()
                     .as_any_mut()
                     .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-                    .map(|transport: &mut H3DirectTransport| {
-                        transport.reinit(send_stream, peers, is_head);
+                    .is_some_and(|transport: &mut H3DirectTransport| {
+                        transport.reinit(send_stream, peers, is_head)
                     });
-                stream.clear_cached_addrs();
+                if peers_changed {
+                    stream.clear_cached_addrs();
+                }
                 stream.set_closed(false);
                 stream
             }
@@ -145480,12 +151369,17 @@ impl H3StreamGuard {
             .as_any_mut()
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
             .is_some_and(|transport: &mut H3DirectTransport| {
-                transport.state.finished && !transport.state.failed
+                if transport.state.finished && !transport.state.failed {
+                    transport.state.release();
+                    true
+                } else {
+                    false
+                }
             });
         if !already_finished {
             let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+            Self::release_transport(stream);
         }
-        Self::release_transport(stream);
         stream.set_closed(false);
     }
     #[cfg(test)]
@@ -145500,14 +151394,16 @@ impl H3StreamGuard {
             H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
         let stream: Stream = match pooled {
             Some(mut stream) if *stream.get_request_config() == request_config => {
-                let _: Option<()> = stream
+                let peers_changed: bool = stream
                     .get_mut_stream()
                     .as_any_mut()
                     .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-                    .map(|transport: &mut H3DirectTransport| {
-                        transport.reinit(send_stream, peers, is_head);
+                    .is_some_and(|transport: &mut H3DirectTransport| {
+                        transport.reinit(send_stream, peers, is_head)
                     });
-                stream.clear_cached_addrs();
+                if peers_changed {
+                    stream.clear_cached_addrs();
+                }
                 stream.set_closed(false);
                 stream
             }
@@ -145776,6 +151672,8 @@ impl AsyncWrite for H3DirectTransport {
 ```rust
 use super::*;
 pub(crate) type PooledH3Stream = Stream;
+pub(super) type H3FastReadResult =
+    Result<Option<Option<(H3DecodedRequestMeta, bool)>>, RequestError>;
 ```
 # Path: hyperlane/core/src/protocol/http3/stream/struct.rs
 ```rust
@@ -146999,21 +152897,27 @@ pub(crate) fn try_encode_fast_h3_200_wire(
     }
     let digits: &[u8] = &rest[..digits_len];
     let body_start: usize = prefix_len + digits_len + FAST_PROTOCOL_DEFAULT_SUFFIX.len();
-    let block_len: usize = if digits == b"0" { 5 } else { 6 + digits_len };
-    out.reserve(2 + block_len);
-    out.push(H3_FRAME_HEADERS as u8);
-    out.push(block_len as u8);
-    out.push(0x00);
-    out.push(0x00);
-    out.push(0xC0 | 25);
-    if digits == b"0" {
-        out.push(0xC0 | 4);
-    } else {
-        out.push(0x50 | 4);
-        out.push(digits_len as u8);
-        out.extend_from_slice(digits);
+    let is_zero: bool = digits == b"0";
+    let block_len: usize = if is_zero { 5 } else { 6 + digits_len };
+    let total: usize = 2 + block_len;
+    let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total);
+    unsafe {
+        writer.write_bytes_unchecked(&[
+            H3_FRAME_HEADERS as u8,
+            block_len as u8,
+            0x00,
+            0x00,
+            0xC0 | 25,
+        ]);
+        if is_zero {
+            writer.write_bytes_unchecked(&[0xC4, 0xF4]);
+        } else {
+            writer.write_bytes_unchecked(&[0x50 | 4, digits_len as u8]);
+            writer.write_bytes_unchecked(digits);
+            writer.write_byte_unchecked(0xC0 | 52);
+        }
     }
-    out.push(0xC0 | 52);
+    let _: usize = writer.finish();
     Some((
         H3EncodedResponseMeta {
             announced_len: if is_head { None } else { Some(length) },
@@ -147087,20 +152991,25 @@ pub(crate) fn encode_h3_response_direct(
         let mut digits_buf: [u8; B_20] = [0; B_20];
         let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
         let block_len: usize = if body_len == 0 { 5 } else { 6 + digits.len() };
-        out.reserve(2 + block_len);
-        out.push(H3_FRAME_HEADERS as u8);
-        out.push(block_len as u8);
-        out.push(0x00);
-        out.push(0x00);
-        out.push(0xC0 | 25);
-        if body_len == 0 {
-            out.push(0xC0 | 4);
-        } else {
-            out.push(0x50 | 4);
-            out.push(digits.len() as u8);
-            out.extend_from_slice(digits);
+        let total: usize = 2 + block_len;
+        let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total);
+        unsafe {
+            writer.write_bytes_unchecked(&[
+                H3_FRAME_HEADERS as u8,
+                block_len as u8,
+                0x00,
+                0x00,
+                0xC0 | 25,
+            ]);
+            if body_len == 0 {
+                writer.write_bytes_unchecked(&[0xC4, 0xF4]);
+            } else {
+                writer.write_bytes_unchecked(&[0x50 | 4, digits.len() as u8]);
+                writer.write_bytes_unchecked(digits);
+                writer.write_byte_unchecked(0xC0 | 52);
+            }
         }
-        out.push(0xC0 | 52);
+        let _: usize = writer.finish();
         return Some(Ok(H3EncodedResponseMeta {
             announced_len: if suppress_body { None } else { Some(body_len) },
             suppress_body,
@@ -147432,286 +153341,24 @@ use super::*;
 ```
 # Path: hyperlane/core/src/protocol/http3/shard/const.rs
 ```rust
-pub(crate) const QUIC_SHARD_CID_LEN: usize = 8;
-pub(crate) const QUIC_SHARD_QUEUE_CAP: usize = 4096;
-pub(crate) const QUIC_SHARD_POOL_CAP: usize = 1024;
-pub(crate) const QUIC_RECV_BATCH_CAP: usize = 16;
-pub(crate) const QUIC_DATAGRAM_INIT_CAP: usize = 2048;
-pub(crate) const QUIC_SHARD_SOCKET_BUF_SIZE: usize = 2 * 1024 * 1024;
-pub(crate) const QUIC_DISPATCHER_THREAD_NAME: &str = "hyperlane-quic-rx";
-pub(super) const SHARD_UDP_SOCKET_DEBUG_NAME: &str = "ShardUdpSocket";
-pub(super) const QUIC_SHARD_DISPATCHER_STOPPED: &str = "quic shard dispatcher stopped";
-```
-# Path: hyperlane/core/src/protocol/http3/shard/static.rs
-```rust
-use super::*;
-pub(crate) static SHARD_SECURE_RANDOM: OnceLock<&'static dyn SecureRandom> = OnceLock::new();
+pub(crate) const QUIC_SHARD_SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
 ```
 # Path: hyperlane/core/src/protocol/http3/shard/fn.rs
 ```rust
 use super::*;
-pub(super) fn fill_shard_cid_bytes(
-    secure_random: &dyn SecureRandom,
-    shard_id: u8,
-    shard_count: u8,
-    on_error: ShardEntropyAbort,
-) -> ConnectionId {
-    let mut bytes: [u8; QUIC_SHARD_CID_LEN] = [0; QUIC_SHARD_CID_LEN];
-    if secure_random.fill(&mut bytes).is_err() {
-        on_error();
-    }
-    let count: u16 = u16::from(shard_count.max(1));
-    let buckets: u16 = 256 / count;
-    let bucket: u16 = u16::from(bytes[0]) % buckets;
-    bytes[0] = (bucket * count + u16::from(shard_id)) as u8;
-    ConnectionId::new(&bytes)
-}
-#[inline(always)]
-pub(crate) fn route_quic_datagram(packet: &[u8], shard_count: usize) -> usize {
-    if shard_count <= 1 || packet.is_empty() {
-        return 0;
-    }
-    let first_cid_byte: u8 = if (packet[0] & 0x80) != 0 {
-        let dcid_len: usize = packet.get(5).copied().unwrap_or(0) as usize;
-        if dcid_len > 0 {
-            packet.get(6).copied().unwrap_or(0)
-        } else {
-            0
-        }
-    } else {
-        packet.get(1).copied().unwrap_or(0)
-    };
-    usize::from(first_cid_byte) % shard_count
-}
-async fn recv_udp_batch_or_shutdown<F>(
-    real_socket: &Arc<dyn AsyncUdpSocket>,
-    buffers: &mut [Vec<u8>],
-    metas: &mut [RecvMeta],
-    mut shutdown_fut: Pin<&mut F>,
-) -> Option<io::Result<usize>>
-where
-    F: Future,
-{
-    poll_fn(|cx: &mut task::Context<'_>| {
-        let mut slices: [MaybeUninit<IoSliceMut<'_>>; QUIC_RECV_BATCH_CAP] =
-            [const { MaybeUninit::uninit() }; QUIC_RECV_BATCH_CAP];
-        let count: usize = buffers.len().min(QUIC_RECV_BATCH_CAP).min(metas.len());
-        for (idx, buf) in buffers[..count].iter_mut().enumerate() {
-            slices[idx].write(IoSliceMut::new(buf.as_mut_slice()));
-        }
-        let slice_refs: &mut [IoSliceMut<'_>] =
-            unsafe { RawCast::uninit_slice_assume_init_mut(&mut slices, count) };
-        let mut total: usize = 0;
-        loop {
-            match real_socket.poll_recv(cx, &mut slice_refs[total..], &mut metas[total..count]) {
-                Poll::Ready(Ok(n)) => {
-                    total += n;
-                    if n == 0 || total >= count {
-                        return Poll::Ready(Some(Ok(total)));
-                    }
-                }
-                Poll::Ready(Err(error)) => {
-                    if total > 0 {
-                        return Poll::Ready(Some(Ok(total)));
-                    }
-                    return Poll::Ready(Some(Err(error)));
-                }
-                Poll::Pending => {
-                    if total > 0 {
-                        return Poll::Ready(Some(Ok(total)));
-                    }
-                    if shutdown_fut.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(None);
-                    }
-                    return Poll::Pending;
-                }
-            }
-        }
-    })
-    .await
-}
-pub(super) async fn run_quic_shard_dispatcher(
-    real_socket: Arc<dyn AsyncUdpSocket>,
-    queues: Vec<Arc<Mutex<ShardQueueState>>>,
-    mut shutdown_rx: Receiver<()>,
-) {
-    let seg_count: usize = real_socket.max_receive_segments().max(1);
-    let buf_size: usize = (seg_count * 1500).max(64 * 1024);
-    let mut buffers: Vec<Vec<u8>> = (0..QUIC_RECV_BATCH_CAP)
-        .map(|_: usize| vec![0; buf_size])
-        .collect();
-    let mut metas: Vec<RecvMeta> = vec![RecvMeta::default(); QUIC_RECV_BATCH_CAP];
-    let shard_count: usize = queues.len().min(64);
-    let mut wakers_to_wake: [Option<Waker>; 64] = [const { None }; 64];
-    let mut local_pool: Vec<Vec<u8>> = Vec::with_capacity(QUIC_SHARD_POOL_CAP);
-    let max_local_pool: usize = QUIC_SHARD_POOL_CAP.saturating_mul(2);
-    let mut staged: Vec<Vec<ShardDatagram>> = (0..shard_count)
-        .map(|_: usize| Vec::with_capacity(QUIC_RECV_BATCH_CAP))
-        .collect();
-    let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_rx.changed());
-    loop {
-        let Some(received) = recv_udp_batch_or_shutdown(
-            &real_socket,
-            &mut buffers,
-            &mut metas,
-            shutdown_fut.as_mut(),
-        )
-        .await
-        else {
-            break;
-        };
-        let Ok(count) = received else {
-            continue;
-        };
-        if count == 1 {
-            let meta: RecvMeta = metas[0];
-            let total_len: usize = meta.len.min(buffers[0].len());
-            if total_len == 0 {
-                continue;
-            }
-            let stride: usize = meta.stride.max(1);
-            if stride >= total_len {
-                let slice: &[u8] = &buffers[0][..total_len];
-                let shard_idx: usize = route_quic_datagram(slice, shard_count);
-                let mut seg_meta: RecvMeta = meta;
-                seg_meta.len = total_len;
-                seg_meta.stride = total_len;
-                let mut payload: Vec<u8> = local_pool
-                    .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(total_len.max(QUIC_DATAGRAM_INIT_CAP)));
-                payload.clear();
-                payload.extend_from_slice(slice);
-                let waker: Option<Waker> = {
-                    let mut q: MutexGuard<'_, ShardQueueState> = queues[shard_idx]
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if q.queue.len() < QUIC_SHARD_QUEUE_CAP {
-                        q.queue.push_back(ShardDatagram {
-                            data: payload,
-                            meta: seg_meta,
-                        });
-                    } else if payload.capacity() <= QUIC_DATAGRAM_INIT_CAP * 4 {
-                        payload.clear();
-                        local_pool.push(payload);
-                    }
-                    if local_pool.len() < max_local_pool && !q.pool.is_empty() {
-                        let pull: usize = (max_local_pool - local_pool.len()).min(q.pool.len());
-                        let split: usize = q.pool.len() - pull;
-                        local_pool.extend(q.pool.drain(split..));
-                    }
-                    q.waker.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-                continue;
-            }
-        }
-        let mut touched_mask: u64 = 0;
-        for idx in 0..count {
-            let meta: RecvMeta = metas[idx];
-            let total_len: usize = meta.len.min(buffers[idx].len());
-            let stride: usize = meta.stride.max(1);
-            let mut offset: usize = 0;
-            while offset < total_len {
-                let end: usize = (offset + stride).min(total_len);
-                let slice: &[u8] = &buffers[idx][offset..end];
-                let shard_idx: usize = route_quic_datagram(slice, shard_count);
-                let mut seg_meta: RecvMeta = meta;
-                seg_meta.len = slice.len();
-                seg_meta.stride = slice.len();
-                let mut payload: Vec<u8> = local_pool
-                    .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(slice.len().max(QUIC_DATAGRAM_INIT_CAP)));
-                payload.clear();
-                payload.extend_from_slice(slice);
-                staged[shard_idx].push(ShardDatagram {
-                    data: payload,
-                    meta: seg_meta,
-                });
-                touched_mask |= 1u64 << shard_idx;
-                offset = end;
-            }
-        }
-        let mut wake_mask: u64 = 0;
-        let mut iter_mask: u64 = touched_mask;
-        while iter_mask != 0 {
-            let shard_idx: usize = iter_mask.trailing_zeros() as usize;
-            iter_mask &= iter_mask - 1;
-            let batch: &mut Vec<ShardDatagram> = &mut staged[shard_idx];
-            {
-                let mut q: MutexGuard<'_, ShardQueueState> = queues[shard_idx]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let room: usize = QUIC_SHARD_QUEUE_CAP.saturating_sub(q.queue.len());
-                if room > 0 {
-                    let take: usize = room.min(batch.len());
-                    q.queue.extend(batch.drain(..take));
-                }
-                if local_pool.len() < max_local_pool && !q.pool.is_empty() {
-                    let pull: usize = (max_local_pool - local_pool.len()).min(q.pool.len());
-                    let split: usize = q.pool.len() - pull;
-                    local_pool.extend(q.pool.drain(split..));
-                }
-                if let Some(waker) = q.waker.take() {
-                    wakers_to_wake[shard_idx] = Some(waker);
-                    wake_mask |= 1u64 << shard_idx;
-                }
-            }
-            for dropped in batch.drain(..) {
-                if local_pool.len() < max_local_pool
-                    && dropped.data.capacity() <= QUIC_DATAGRAM_INIT_CAP * 4
-                {
-                    let mut buf: Vec<u8> = dropped.data;
-                    buf.clear();
-                    local_pool.push(buf);
-                }
-            }
-        }
-        let mut mask: u64 = wake_mask;
-        while mask != 0 {
-            let bit: usize = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let _: Option<()> = wakers_to_wake[bit].take().map(Waker::wake);
-        }
-    }
-    for queue in queues {
-        let waker: Option<Waker> = {
-            let mut q: MutexGuard<'_, ShardQueueState> =
-                queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.closed = true;
-            q.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-fn run_dispatcher_thread(
-    rx_udp: net::UdpSocket,
-    queues: Vec<Arc<Mutex<ShardQueueState>>>,
-    stop_rx: Receiver<()>,
-) -> io::Result<()> {
-    let rx_runtime: runtime::Runtime =
-        runtime::Builder::new_current_thread().enable_io().build()?;
-    rx_runtime.block_on(async move {
-        let rx_rt: Arc<dyn Runtime> = Arc::new(TokioRuntime);
-        let rx_socket: Arc<dyn AsyncUdpSocket> = rx_rt.wrap_udp_socket(rx_udp)?;
-        run_quic_shard_dispatcher(rx_socket, queues, stop_rx).await;
-        Ok(())
-    })
-}
 fn build_quic_transport_config() -> Arc<TransportConfig> {
     let mut transport: TransportConfig = TransportConfig::default();
     transport.max_concurrent_bidi_streams(VarInt::from_u32(2048));
+    transport.max_concurrent_uni_streams(VarInt::from_u32(16));
     transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
     transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
     transport.send_window(8 * 1024 * 1024);
     transport.send_fairness(false);
-    transport.initial_rtt(Duration::from_millis(5));
+    transport.initial_rtt(Duration::from_millis(1));
     transport.mtu_discovery_config(None);
     transport.allow_spin(false);
     transport.datagram_receive_buffer_size(None);
+    transport.datagram_send_buffer_size(0);
     Arc::new(transport)
 }
 pub(crate) fn create_quic_endpoint_set(
@@ -147719,227 +153366,38 @@ pub(crate) fn create_quic_endpoint_set(
     bind_addr: SocketAddr,
 ) -> Result<QuicEndpointSet, Box<ServerError>> {
     let transport_config: Arc<TransportConfig> = build_quic_transport_config();
-    let workers: usize = effective_worker_count(Handle::current().metrics().num_workers());
-    if workers <= 1 {
-        let domain: Domain = if bind_addr.is_ipv6() {
-            Domain::IPV6
-        } else {
-            Domain::IPV4
-        };
-        let socket: Socket = Socket::new(domain, Type::DGRAM, None).map_err(ServerError::from)?;
-        let _: io::Result<()> = socket.set_recv_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
-        let _: io::Result<()> = socket.set_send_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
-        socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
-        socket.set_nonblocking(true).map_err(ServerError::from)?;
-        let std_udp: net::UdpSocket = net::UdpSocket::from(socket);
-        let endpoint: Endpoint = Endpoint::new(
-            EndpointConfig::default(),
-            Some(
-                quinn::ServerConfig::with_crypto(quic_config)
-                    .transport_config(transport_config)
-                    .clone(),
-            ),
-            std_udp,
-            Arc::new(TokioRuntime),
-        )
-        .map_err(ServerError::from)?;
-        return Ok(QuicEndpointSet {
-            endpoints: vec![endpoint],
-            dispatcher: None,
-            dispatcher_stop: None,
-        });
-    }
-    let shard_count: usize = workers.min(64);
-    let std_udp: net::UdpSocket = net::UdpSocket::bind(bind_addr).map_err(ServerError::from)?;
-    let sock_ref: SockRef<'_> = SockRef::from(&std_udp);
-    let _: Result<(), io::Error> = sock_ref.set_recv_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
-    let _: Result<(), io::Error> = sock_ref.set_send_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
-    let rx_udp: net::UdpSocket = std_udp.try_clone().map_err(ServerError::from)?;
-    let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
-    let real_socket: Arc<dyn AsyncUdpSocket> = runtime
-        .wrap_udp_socket(std_udp)
-        .map_err(ServerError::from)?;
-    let mut queues: Vec<Arc<Mutex<ShardQueueState>>> = Vec::with_capacity(shard_count);
-    let mut endpoints: Vec<Endpoint> = Vec::with_capacity(shard_count);
-    for shard_idx in 0..shard_count {
-        let queue: Arc<Mutex<ShardQueueState>> = Arc::new(Mutex::new(ShardQueueState {
-            queue: VecDeque::new(),
-            pool: Vec::new(),
-            waker: None,
-            closed: false,
-        }));
-        let shard_socket: Arc<ShardUdpSocket> = Arc::new(ShardUdpSocket {
-            real_socket: Arc::clone(&real_socket),
-            queue: Arc::clone(&queue),
-        });
-        let mut endpoint_config: EndpointConfig = EndpointConfig::default();
-        let shard_id: u8 = shard_idx as u8;
-        let total_shards: u8 = shard_count as u8;
-        endpoint_config.cid_generator(move || {
-            Box::new(ShardCidGenerator {
-                shard_id,
-                shard_count: total_shards,
-            })
-        });
-        let crypto: Arc<QuicServerConfig> = Arc::clone(&quic_config);
-        let endpoint: Endpoint = Endpoint::new_with_abstract_socket(
-            endpoint_config,
-            Some(
-                quinn::ServerConfig::with_crypto(crypto)
-                    .transport_config(Arc::clone(&transport_config))
-                    .clone(),
-            ),
-            shard_socket,
-            Arc::clone(&runtime),
-        )
-        .map_err(ServerError::from)?;
-        queues.push(queue);
-        endpoints.push(endpoint);
-    }
-    let (stop_tx, stop_rx): (Sender<()>, Receiver<()>) = channel(());
-    let dispatcher: thread::JoinHandle<()> = thread::Builder::new()
-        .name(QUIC_DISPATCHER_THREAD_NAME.to_owned())
-        .spawn(move || {
-            let _: io::Result<()> = run_dispatcher_thread(rx_udp, queues, stop_rx);
-        })
-        .map_err(ServerError::from)?;
+    let domain: Domain = if bind_addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket: Socket = Socket::new(domain, Type::DGRAM, None).map_err(ServerError::from)?;
+    let _: io::Result<()> = socket.set_recv_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
+    let _: io::Result<()> = socket.set_send_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
+    socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
+    socket.set_nonblocking(true).map_err(ServerError::from)?;
+    let std_udp: net::UdpSocket = net::UdpSocket::from(socket);
+    let endpoint: Endpoint = Endpoint::new(
+        EndpointConfig::default(),
+        Some(
+            quinn::ServerConfig::with_crypto(quic_config)
+                .transport_config(transport_config)
+                .clone(),
+        ),
+        std_udp,
+        Arc::new(TokioRuntime),
+    )
+    .map_err(ServerError::from)?;
     Ok(QuicEndpointSet {
-        endpoints,
-        dispatcher: Some(dispatcher),
-        dispatcher_stop: Some(stop_tx),
+        endpoints: vec![endpoint],
+        dispatcher: None,
+        dispatcher_stop: None,
     })
 }
-```
-# Path: hyperlane/core/src/protocol/http3/shard/impl.rs
-```rust
-use super::*;
-impl ConnectionIdGenerator for ShardCidGenerator {
-    fn generate_cid(&mut self) -> ConnectionId {
-        let Self {
-            shard_id,
-            shard_count,
-        } = self;
-        let secure_random: &dyn SecureRandom = *SHARD_SECURE_RANDOM.get_or_init(|| {
-            rustls::ServerConfig::builder()
-                .crypto_provider()
-                .secure_random
-        });
-        fill_shard_cid_bytes(secure_random, *shard_id, *shard_count, abort)
-    }
-    fn cid_len(&self) -> usize {
-        QUIC_SHARD_CID_LEN
-    }
-    fn cid_lifetime(&self) -> Option<Duration> {
-        None
-    }
-}
-impl fmt::Debug for ShardUdpSocket {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct(SHARD_UDP_SOCKET_DEBUG_NAME).finish()
-    }
-}
-impl AsyncUdpSocket for ShardUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        let Self { real_socket, .. } = &*self;
-        Arc::clone(real_socket).create_io_poller()
-    }
-    #[inline(always)]
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let Self { real_socket, .. } = self;
-        real_socket.try_send(transmit)
-    }
-    fn poll_recv(
-        &self,
-        cx: &mut task::Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let Self { queue, .. } = self;
-        let max_take: usize = bufs.len().min(meta.len()).min(BATCH_SIZE);
-        if max_take == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let mut state: MutexGuard<'_, ShardQueueState> =
-            queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut delivered: usize = 0;
-        while delivered < max_take {
-            let Some(mut datagram) = state.queue.pop_front() else {
-                break;
-            };
-            let copy_len: usize = datagram.data.len().min(bufs[delivered].len());
-            bufs[delivered][..copy_len].copy_from_slice(&datagram.data[..copy_len]);
-            let mut item_meta: RecvMeta = datagram.meta;
-            item_meta.len = copy_len;
-            item_meta.stride = copy_len;
-            meta[delivered] = item_meta;
-            if state.pool.len() < QUIC_SHARD_POOL_CAP
-                && datagram.data.capacity() <= QUIC_DATAGRAM_INIT_CAP * 4
-            {
-                datagram.data.clear();
-                state.pool.push(datagram.data);
-            }
-            delivered += 1;
-        }
-        if delivered == 0 {
-            if state.closed {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    QUIC_SHARD_DISPATCHER_STOPPED,
-                )));
-            }
-            if state
-                .waker
-                .as_ref()
-                .is_none_or(|existing: &Waker| !existing.will_wake(cx.waker()))
-            {
-                state.waker = Some(cx.waker().clone());
-            }
-            return Poll::Pending;
-        }
-        Poll::Ready(Ok(delivered))
-    }
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        let Self { real_socket, .. } = self;
-        real_socket.local_addr()
-    }
-    fn max_transmit_segments(&self) -> usize {
-        let Self { real_socket, .. } = self;
-        real_socket.max_transmit_segments()
-    }
-    fn max_receive_segments(&self) -> usize {
-        1
-    }
-    fn may_fragment(&self) -> bool {
-        let Self { real_socket, .. } = self;
-        real_socket.may_fragment()
-    }
-}
-```
-# Path: hyperlane/core/src/protocol/http3/shard/type.rs
-```rust
-pub(crate) type ShardEntropyAbort = fn() -> !;
 ```
 # Path: hyperlane/core/src/protocol/http3/shard/struct.rs
 ```rust
 use super::*;
-pub(crate) struct ShardCidGenerator {
-    pub(super) shard_id: u8,
-    pub(super) shard_count: u8,
-}
-pub(crate) struct ShardDatagram {
-    pub(super) data: Vec<u8>,
-    pub(super) meta: RecvMeta,
-}
-pub(crate) struct ShardQueueState {
-    pub(super) queue: VecDeque<ShardDatagram>,
-    pub(super) pool: Vec<Vec<u8>>,
-    pub(super) waker: Option<Waker>,
-    pub(super) closed: bool,
-}
-pub(crate) struct ShardUdpSocket {
-    pub(super) real_socket: Arc<dyn AsyncUdpSocket>,
-    pub(super) queue: Arc<Mutex<ShardQueueState>>,
-}
 pub(crate) struct QuicEndpointSet {
     pub(crate) endpoints: Vec<Endpoint>,
     pub(crate) dispatcher: Option<thread::JoinHandle<()>>,
@@ -147950,21 +153408,19 @@ pub(crate) struct QuicEndpointSet {
 ```rust
 mod r#const;
 mod r#fn;
-mod r#impl;
-mod r#static;
 mod r#struct;
-mod r#type;
 #[cfg(test)]
 #[path = "../../../../tests/protocol/http3_shard/mod.rs"]
 mod tests;
-pub(crate) use {r#const::*, r#fn::*, r#static::*, r#struct::*, r#type::*};
+pub(crate) use {r#const::*, r#fn::*, r#struct::*};
 use super::*;
 ```
 # Path: hyperlane/core/src/protocol/http2/const.rs
 ```rust
-pub(crate) const H2_INLINE_BODY_CAP: usize = 128;
+pub(crate) const H2_INLINE_BODY_CAP: usize = 192;
 pub(crate) const MAX_POOLED_H2_BODIES: usize = 64;
 pub(crate) const H2_RECYCLED_HEADER_CAP: usize = 64;
+pub(crate) const H2_CONN_CACHED_SLOTS: usize = 16;
 pub(crate) const RESPONSE_HEAD_ALREADY_SENT: &str = "response head already sent";
 ```
 # Path: hyperlane/core/src/protocol/http2/enum.rs
@@ -148021,16 +153477,30 @@ pub(super) fn recycle_h2_slot(slot: Box<H2ReusableSlot>) {
     }
 }
 #[inline(always)]
-fn store_or_recycle_h2_slot(cached: &mut Option<Box<H2ReusableSlot>>, slot: Box<H2ReusableSlot>) {
-    if cached.is_none() {
-        *cached = Some(slot);
+fn store_or_recycle_h2_slot(
+    cached: &mut [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS],
+    cached_len: &mut usize,
+    slot: Box<H2ReusableSlot>,
+) {
+    if *cached_len < H2_CONN_CACHED_SLOTS {
+        cached[*cached_len] = Some(slot);
+        *cached_len += 1;
     } else {
         recycle_h2_slot(slot);
     }
 }
 #[inline(always)]
-fn take_h2_slot(cached: &mut Option<Box<H2ReusableSlot>>) -> Box<H2ReusableSlot> {
-    cached.take().unwrap_or_else(|| {
+fn take_h2_slot(
+    cached: &mut [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS],
+    cached_len: &mut usize,
+) -> Box<H2ReusableSlot> {
+    let slot: Option<Box<H2ReusableSlot>> = if *cached_len > 0 {
+        *cached_len -= 1;
+        cached[*cached_len].take()
+    } else {
+        None
+    };
+    slot.unwrap_or_else(|| {
         Box::new(H2ReusableSlot {
             ctx: take_pooled_context(),
             target: take_target_buffer(),
@@ -148057,10 +153527,27 @@ pub(crate) async fn serve_h2_connection<T>(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
-    let mut active_mask: u8 = 0;
+    let slot4: Pin<&mut Option<_>> = pin!(None);
+    let slot5: Pin<&mut Option<_>> = pin!(None);
+    let slot6: Pin<&mut Option<_>> = pin!(None);
+    let slot7: Pin<&mut Option<_>> = pin!(None);
+    let slot8: Pin<&mut Option<_>> = pin!(None);
+    let slot9: Pin<&mut Option<_>> = pin!(None);
+    let slot10: Pin<&mut Option<_>> = pin!(None);
+    let slot11: Pin<&mut Option<_>> = pin!(None);
+    let slot12: Pin<&mut Option<_>> = pin!(None);
+    let slot13: Pin<&mut Option<_>> = pin!(None);
+    let slot14: Pin<&mut Option<_>> = pin!(None);
+    let slot15: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 16] = [
+        slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11,
+        slot12, slot13, slot14, slot15,
+    ];
+    let mut active_mask: u16 = 0;
     let mut requests: Option<FuturesUnordered<_>> = None;
-    let mut cached_slot: Option<Box<H2ReusableSlot>> = None;
+    let mut cached_slots: [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS] =
+        [const { None }; H2_CONN_CACHED_SLOTS];
+    let mut cached_len: usize = 0;
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     let mut shutdown_sent: bool = false;
     let mut accepting: bool = true;
@@ -148074,7 +153561,7 @@ pub(crate) async fn serve_h2_connection<T>(
                     connection.graceful_shutdown();
                 }
             }
-            let mut pending_mask: u8 = active_mask;
+            let mut pending_mask: u16 = active_mask;
             while pending_mask != 0 {
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
@@ -148088,8 +153575,8 @@ pub(crate) async fn serve_h2_connection<T>(
                     });
                 if let Some(returned) = completed {
                     slot.set(None);
-                    active_mask &= !(1u8 << idx);
-                    store_or_recycle_h2_slot(&mut cached_slot, returned);
+                    active_mask &= !(1u16 << idx);
+                    store_or_recycle_h2_slot(&mut cached_slots, &mut cached_len, returned);
                 }
             }
             let mut accepted_batch: usize = 0;
@@ -148097,8 +153584,9 @@ pub(crate) async fn serve_h2_connection<T>(
             while accepting && accepted_batch < 64 {
                 match connection.poll_accept(cx) {
                     Poll::Ready(Some(Ok((request, send_response)))) => {
-                        let req_slot: Box<H2ReusableSlot> = take_h2_slot(&mut cached_slot);
-                        if active_mask != 0x0F {
+                        let req_slot: Box<H2ReusableSlot> =
+                            take_h2_slot(&mut cached_slots, &mut cached_len);
+                        if active_mask != u16::MAX {
                             let idx: usize = (!active_mask).trailing_zeros() as usize;
                             let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(h2_request_task(
@@ -148117,9 +153605,13 @@ pub(crate) async fn serve_h2_connection<T>(
                                 });
                             if let Some(returned) = completed {
                                 slot.set(None);
-                                store_or_recycle_h2_slot(&mut cached_slot, returned);
+                                store_or_recycle_h2_slot(
+                                    &mut cached_slots,
+                                    &mut cached_len,
+                                    returned,
+                                );
                             } else {
-                                active_mask |= 1u8 << idx;
+                                active_mask |= 1u16 << idx;
                             }
                         } else {
                             requests.get_or_insert_with(FuturesUnordered::new).push(
@@ -148142,7 +153634,7 @@ pub(crate) async fn serve_h2_connection<T>(
                 while !queue.is_empty() && completed_batch < 64 {
                     match queue.poll_next_unpin(cx) {
                         Poll::Ready(Some(returned)) => {
-                            store_or_recycle_h2_slot(&mut cached_slot, returned);
+                            store_or_recycle_h2_slot(&mut cached_slots, &mut cached_len, returned);
                             completed_batch += 1;
                         }
                         Poll::Ready(None) | Poll::Pending => break,
@@ -148168,7 +153660,10 @@ pub(crate) async fn serve_h2_connection<T>(
         }
     })
     .await;
-    if let Some(slot) = cached_slot {
+    for slot in cached_slots[..cached_len]
+        .iter_mut()
+        .filter_map(Option::take)
+    {
         recycle_h2_slot(slot);
     }
 }
@@ -148741,13 +154236,15 @@ impl H2DirectTransport {
         peers: StreamPeers,
         is_head: bool,
         recycled_headers: HeaderMap,
-    ) {
+    ) -> bool {
         let Self {
             peers: slot_peers,
             state,
         } = self;
+        let peers_changed: bool = *slot_peers != peers;
         *slot_peers = peers;
         state.reinit(send_response, is_head, recycled_headers);
+        peers_changed
     }
 }
 unsafe impl Sync for H2DirectTransport {}
@@ -148816,14 +154313,16 @@ impl H2StreamGuard {
         is_head: bool,
         recycled_headers: HeaderMap,
     ) {
-        let _: Option<()> = stream
+        let peers_changed: bool = stream
             .get_mut_stream()
             .as_any_mut()
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
-            .map(|transport: &mut H2DirectTransport| {
-                transport.reinit(send_response, peers, is_head, recycled_headers);
+            .is_some_and(|transport: &mut H2DirectTransport| {
+                transport.reinit(send_response, peers, is_head, recycled_headers)
             });
-        stream.clear_cached_addrs();
+        if peers_changed {
+            stream.clear_cached_addrs();
+        }
         stream.set_closed(false);
     }
     #[inline(always)]
@@ -149535,6 +155034,7 @@ pub(crate) fn validate_status_code(status_code: usize) -> Result<(), ResponseErr
     }
     Ok(())
 }
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v2_cpu_max(content: &str) -> Option<usize> {
     let mut parts: SplitWhitespace<'_> = content.split_whitespace();
     let quota_str: &str = parts.next()?;
@@ -149549,6 +155049,7 @@ pub(crate) fn parse_cgroup_v2_cpu_max(content: &str) -> Option<usize> {
     }
     Some(usize::try_from(quota.div_ceil(period)).unwrap_or(1).max(1))
 }
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v1_cpu_quota(quota_str: &str, period_str: &str) -> Option<usize> {
     let quota: i64 = quota_str.trim().parse::<i64>().ok()?;
     let period: i64 = period_str.trim().parse::<i64>().ok()?;
@@ -149563,6 +155064,7 @@ pub(crate) fn parse_cgroup_v1_cpu_quota(quota_str: &str, period_str: &str) -> Op
             .max(1),
     )
 }
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn read_cgroup_cpu_limit_from_paths(
     v2_path: &str,
     v1_quota_path: &str,
@@ -149577,6 +155079,7 @@ pub(crate) fn read_cgroup_cpu_limit_from_paths(
     let period: String = fs::read_to_string(v1_period_path).ok()?;
     parse_cgroup_v1_cpu_quota(&quota, &period)
 }
+#[cfg(any(target_os = "linux", test))]
 #[inline(always)]
 pub(crate) fn resolve_effective_workers(
     tokio_workers: usize,
@@ -149587,6 +155090,7 @@ pub(crate) fn resolve_effective_workers(
         None => tokio_workers.max(1),
     }
 }
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn effective_worker_count(tokio_workers: usize) -> usize {
     resolve_effective_workers(
         tokio_workers,
@@ -149613,7 +155117,7 @@ pub(crate) const TLS_RECORD_BUFFER_SIZE: usize = 18 * 1024;
 pub(crate) const TLS_MAX_INCOMING_BUFFER: usize = 64 * 1024;
 pub(crate) const TLS_MAX_OUTGOING_BUFFER: usize = 256 * 1024;
 pub(crate) const TLS_MAX_PLAINTEXT_CHUNK: usize = 16 * 1024;
-pub(crate) const TLS_STACK_READ_BUF_SIZE: usize = 8 * 1024;
+pub(crate) const TLS_STACK_READ_BUF_SIZE: usize = 16 * 1024 + 512;
 pub(crate) const TLS_TRANSMIT_WRITE_ZERO: &str = "tcp write zero during tls transmit";
 pub(crate) const TLS_SMALL_STACK_WRITE_BUF_SIZE: usize = 256;
 pub(crate) const TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP: usize = 192;
@@ -150587,6 +156091,7 @@ pub(crate) struct TlsTransport<T = TcpStream> {
     pub(super) write_closed: bool,
     pub(super) needs_process: bool,
 }
+#[repr(align(64))]
 pub(crate) struct ConnectionShared {
     pub(crate) server: Server,
     pub(crate) pipeline: CompiledPipeline,
@@ -150598,7 +156103,7 @@ pub(crate) struct ConnectionShared {
 pub(crate) struct ConnectionEnv {
     pub(crate) shared: Arc<ConnectionShared>,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StreamPeers {
     pub(crate) local: SocketAddr,
     pub(crate) remote: SocketAddr,
@@ -150701,38 +156206,77 @@ pub(crate) fn find_head_end(buffer: &[u8]) -> Option<usize> {
 }
 #[inline(always)]
 fn find_lf_offset(bytes: &[u8]) -> Option<usize> {
-    let len: usize = bytes.len();
-    let mut index: usize = 0;
-    while index + 8 <= len {
-        let word: u64 = u64::from_ne_bytes([
-            bytes[index],
-            bytes[index + 1],
-            bytes[index + 2],
-            bytes[index + 3],
-            bytes[index + 4],
-            bytes[index + 5],
-            bytes[index + 6],
-            bytes[index + 7],
-        ]);
-        let xored: u64 = word ^ PROTOCOL_SWAR_LF_MASK;
-        let has_match: u64 =
-            xored.wrapping_sub(PROTOCOL_SWAR_LO_ONES) & !xored & PROTOCOL_SWAR_HI_BITS;
-        if has_match != 0 {
-            #[cfg(target_endian = "little")]
-            let bit_index: usize = has_match.trailing_zeros() as usize;
-            #[cfg(target_endian = "big")]
-            let bit_index: usize = has_match.leading_zeros() as usize;
-            return Some(index + (bit_index >> 3));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut index: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vlf: uint8x16_t = vdupq_n_u8(LF_U8);
+            while index + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(index));
+                let eq: uint8x16_t = vceqq_u8(chunk, vlf);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(index + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                index += 16;
+            }
         }
-        index += 8;
-    }
-    while index < len {
-        if bytes[index] == LF_U8 {
-            return Some(index);
+        for (offset, &byte) in bytes[index..].iter().enumerate() {
+            if byte == LF_U8 {
+                return Some(index + offset);
+            }
         }
-        index += 1;
+        None
     }
-    None
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut index: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vlf: __m128i = _mm_set1_epi8(LF_U8 as i8);
+            while index + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(index).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vlf));
+                if mask != 0 {
+                    return Some(index + (mask.trailing_zeros() as usize));
+                }
+                index += 16;
+            }
+        }
+        for (offset, &byte) in bytes[index..].iter().enumerate() {
+            if byte == LF_U8 {
+                return Some(index + offset);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut index: usize = 0;
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let xored: u64 = word ^ PROTOCOL_SWAR_LF_MASK;
+            let has_match: u64 =
+                xored.wrapping_sub(PROTOCOL_SWAR_LO_ONES) & !xored & PROTOCOL_SWAR_HI_BITS;
+            if has_match != 0 {
+                return Some(index + ((has_match.trailing_zeros() as usize) >> 3));
+            }
+            index += 8;
+        }
+        for (offset, &byte) in tail.iter().enumerate() {
+            if byte == LF_U8 {
+                return Some(index + offset);
+            }
+        }
+        None
+    }
 }
 #[cfg(test)]
 pub(crate) fn find_line_end(bytes: &[u8]) -> Option<usize> {
@@ -150887,15 +156431,22 @@ fn try_parse_fast_200_head(
 }
 #[inline(always)]
 pub(crate) fn format_usize_digits(mut value: usize, buf: &mut [u8; B_20]) -> &[u8] {
-    if value == 0 {
-        buf[B_20 - 1] = ZERO_STR_U8;
-        return &buf[B_20 - 1..];
-    }
     let mut pos: usize = B_20;
-    while value > 0 {
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = PROTOCOL_DIGITS_200[pair];
+        buf[pos + 1] = PROTOCOL_DIGITS_200[pair + 1];
+    }
+    if value < 10 {
         pos -= 1;
-        buf[pos] = ZERO_STR_U8 + (value % 10) as u8;
-        value /= 10;
+        buf[pos] = ZERO_STR_U8 + (value as u8);
+    } else {
+        let pair: usize = value * 2;
+        pos -= 2;
+        buf[pos] = PROTOCOL_DIGITS_200[pair];
+        buf[pos + 1] = PROTOCOL_DIGITS_200[pair + 1];
     }
     &buf[pos..]
 }
@@ -151409,10 +156960,10 @@ where
 {
     if InlineStorage::<INLINE_FUTURE_WORDS>::fits_in_bytes::<F>(slot_len) {
         let dst: RawPtr<F> = RawPtr::from_ptr(slot.cast::<F>());
-        unsafe {
+        let guard: InlineDropGuard<F> = unsafe {
             dst.write(future);
-        }
-        let guard: InlineDropGuard<F> = InlineDropGuard::new(dst);
+            InlineDropGuard::new(dst)
+        };
         match unsafe { InlineStorage::<INLINE_FUTURE_WORDS>::poll_in_place::<F>(slot, cx) } {
             Poll::Ready(status) => {
                 drop(guard);
@@ -151694,9 +157245,12 @@ impl RouteTrie {
                 let mut matched_single: bool = false;
                 for (existing_key, existing_val) in params.iter_mut() {
                     if existing_key.as_str() == param_name {
-                        existing_val.clear();
-                        existing_val.push_str(part);
+                        if existing_val.as_str() != part {
+                            existing_val.clear();
+                            existing_val.push_str(part);
+                        }
                         matched_single = true;
+                        break;
                     }
                 }
                 if matched_single {
@@ -151705,21 +157259,18 @@ impl RouteTrie {
             } else {
                 let mut all_present: bool = true;
                 for slot in &captured[..captured_len] {
-                    let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
-                    if !params.contains_key(param_name) {
+                    let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                    if let Some(existing) = params.get_mut(param_name) {
+                        if existing.as_str() != part {
+                            existing.clear();
+                            existing.push_str(part);
+                        }
+                    } else {
                         all_present = false;
                         break;
                     }
                 }
                 if all_present {
-                    for slot in &captured[..captured_len] {
-                        let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
-                        let _: Option<()> =
-                            params.get_mut(param_name).map(|existing: &mut String| {
-                                existing.clear();
-                                existing.push_str(part);
-                            });
-                    }
                     return Some(hook);
                 }
             }
@@ -152018,6 +157569,7 @@ impl CompiledPipeline {
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut min_static_len: usize = usize::MAX;
         let mut max_static_len: usize = 0;
+        let mut static_len_mask: u64 = 0;
         for (path, handler) in matcher.get_static_route().iter() {
             let len: usize = path.len();
             if len < min_static_len {
@@ -152026,6 +157578,9 @@ impl CompiledPipeline {
             if len > max_static_len {
                 max_static_len = len;
             }
+            if len < 64 {
+                static_len_mask |= 1u64 << len;
+            }
             let compiled: CompiledHook = lookup_inline_hook(handler);
             if static_count <= SMALL_STATIC_ROUTE_LIMIT {
                 small_static_routes.push((path.clone(), compiled));
@@ -152033,6 +157588,11 @@ impl CompiledPipeline {
                 static_routes.insert(path.clone(), compiled);
             }
         }
+        small_static_routes.sort_unstable_by(
+            |a: &(String, CompiledHook), b: &(String, CompiledHook)| {
+                a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0))
+            },
+        );
         let max_dyn_seg: usize = matcher
             .get_dynamic_route()
             .keys()
@@ -152086,6 +157646,7 @@ impl CompiledPipeline {
             static_routes,
             min_static_len,
             max_static_len,
+            static_len_mask,
             dynamic_tries,
             has_dynamic,
             regex_tries,
@@ -152106,6 +157667,7 @@ impl CompiledPipeline {
             static_routes,
             min_static_len,
             max_static_len,
+            static_len_mask,
             dynamic_tries,
             has_dynamic,
             regex_tries,
@@ -152114,7 +157676,10 @@ impl CompiledPipeline {
             ..
         } = self;
         let path_len: usize = path.len();
-        if path_len >= *min_static_len && path_len <= *max_static_len {
+        if path_len >= *min_static_len
+            && path_len <= *max_static_len
+            && (path_len >= 64 || ((*static_len_mask >> path_len) & 1) != 0)
+        {
             if !small_static_routes.is_empty() {
                 let path_bytes: &[u8] = path.as_bytes();
                 for (route_path, hook) in small_static_routes.iter() {
@@ -152139,7 +157704,8 @@ impl CompiledPipeline {
             return None;
         }
         let trimmed: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
-        let mut stack_segs: [&str; MAX_STACK_ROUTE_SEGS] = [EMPTY_STR; MAX_STACK_ROUTE_SEGS];
+        let mut stack_segs: [MaybeUninit<&str>; MAX_STACK_ROUTE_SEGS] =
+            [const { MaybeUninit::uninit() }; MAX_STACK_ROUTE_SEGS];
         let mut overflow_segs: Option<Vec<&str>> = None;
         let mut segment_count: usize = 0;
         let mut has_empty_segment: bool = false;
@@ -152154,10 +157720,14 @@ impl CompiledPipeline {
                         has_empty_segment = true;
                     }
                     if segment_count < MAX_STACK_ROUTE_SEGS {
-                        stack_segs[segment_count] = part;
+                        stack_segs[segment_count].write(part);
                     } else {
-                        let vec: &mut Vec<&str> =
-                            overflow_segs.get_or_insert_with(|| stack_segs.to_vec());
+                        let vec: &mut Vec<&str> = overflow_segs.get_or_insert_with(|| {
+                            unsafe {
+                                RawCast::uninit_slice_assume_init(&stack_segs, MAX_STACK_ROUTE_SEGS)
+                            }
+                            .to_vec()
+                        });
                         vec.push(part);
                     }
                     segment_count += 1;
@@ -152169,16 +157739,19 @@ impl CompiledPipeline {
                 has_empty_segment = true;
             }
             if segment_count < MAX_STACK_ROUTE_SEGS {
-                stack_segs[segment_count] = last_part;
+                stack_segs[segment_count].write(last_part);
             } else {
-                let vec: &mut Vec<&str> = overflow_segs.get_or_insert_with(|| stack_segs.to_vec());
+                let vec: &mut Vec<&str> = overflow_segs.get_or_insert_with(|| {
+                    unsafe { RawCast::uninit_slice_assume_init(&stack_segs, MAX_STACK_ROUTE_SEGS) }
+                        .to_vec()
+                });
                 vec.push(last_part);
             }
             segment_count += 1;
         }
         let seg_slice: &[&str] = match overflow_segs.as_deref() {
             Some(vec) => vec,
-            None => &stack_segs[..segment_count],
+            None => unsafe { RawCast::uninit_slice_assume_init(&stack_segs, segment_count) },
         };
         if !has_empty_segment {
             if *has_dynamic
@@ -152353,6 +157926,7 @@ pub(crate) struct CompiledPipeline {
     pub(super) static_routes: HashMapXxHash3_64<String, CompiledHook>,
     pub(super) min_static_len: usize,
     pub(super) max_static_len: usize,
+    pub(super) static_len_mask: u64,
     pub(super) dynamic_tries: CompiledRouteTries,
     pub(super) has_dynamic: bool,
     pub(super) regex_tries: CompiledRouteTries,
@@ -154083,7 +159657,7 @@ use super::*;
 #[test]
 fn test_body_empty_has_no_bytes() {
     let body: Body = Body::empty();
-    assert!(body.get_bytes().as_slice().is_empty());
+    assert!(body.get_bytes().is_empty());
     assert!(body.as_slice().is_empty());
     assert!(body.get_bytes().is_empty());
     assert_eq!(body.as_str(), Some(""));
@@ -154092,7 +159666,7 @@ fn test_body_empty_has_no_bytes() {
 fn test_body_default_equals_empty() {
     let body: Body = Body::default();
     assert_eq!(body, Body::empty());
-    assert!(body.get_bytes().as_slice().is_empty());
+    assert!(body.get_bytes().is_empty());
 }
 #[test]
 fn test_body_from_bytes_accepts_str_and_vec() {
@@ -154104,7 +159678,7 @@ fn test_body_from_bytes_accepts_str_and_vec() {
         from_vec.get_bytes().as_slice()
     );
     assert_eq!(from_str.as_str(), Some("hi"));
-    assert_eq!(from_str.get_bytes().as_slice().len(), 2usize);
+    assert_eq!(from_str.get_bytes().len(), 2usize);
 }
 #[test]
 fn test_body_from_bytes_accepts_slice() {
@@ -154863,7 +160437,7 @@ fn test_http_request_get_sets_method_and_url() {
     assert_eq!(request.get_url(), "http://example.com/a");
     assert_eq!(request.get_url(), "http://example.com/a");
     assert!(request.get_headers().is_empty());
-    assert!(request.get_body().get_bytes().as_slice().is_empty());
+    assert!(request.get_body().get_bytes().is_empty());
 }
 #[test]
 fn test_http_request_post_sets_method_and_url() {
@@ -154884,7 +160458,7 @@ fn test_http_request_default_is_empty_request() {
     assert_eq!(request.url, "");
     assert!(request.get_method().is_unknown());
     assert!(request.get_headers().is_empty());
-    assert!(request.get_body().get_bytes().as_slice().is_empty());
+    assert!(request.get_body().get_bytes().is_empty());
     assert_eq!(
         *request.get_config().get_http_version(),
         HttpVersion::Http1_1
@@ -154975,7 +160549,7 @@ fn test_http_request_set_body_replaces_previous() {
     assert_eq!(request.get_body().get_bytes().as_slice(), b"data");
     assert_eq!(request.get_body().as_str(), Some("data"));
     request.set_body(Body::empty());
-    assert!(request.get_body().get_bytes().as_slice().is_empty());
+    assert!(request.get_body().get_bytes().is_empty());
     assert_eq!(request.body, Body::empty());
 }
 #[test]
@@ -155424,7 +160998,7 @@ fn test_builder_new_builds_empty_request() {
     assert_eq!(request.get_url(), "");
     assert!(request.get_method().is_unknown());
     assert!(request.get_headers().is_empty());
-    assert!(request.get_body().get_bytes().as_slice().is_empty());
+    assert!(request.get_body().get_bytes().is_empty());
 }
 #[test]
 fn test_builder_get_sets_method_and_url() {
@@ -155510,7 +161084,7 @@ fn test_builder_body_text_stores_utf8_bytes() {
     let mut builder: RequestBuilder = RequestBuilder::new();
     let request: HttpRequest = builder.post("http://a.test/").body_text("héllo").build();
     assert_eq!(request.get_body().as_str(), Some("héllo"));
-    assert_eq!(request.get_body().get_bytes().as_slice().len(), 6usize);
+    assert_eq!(request.get_body().get_bytes().len(), 6usize);
 }
 #[test]
 fn test_builder_body_json_serialises_value() {
@@ -160548,6 +166122,15 @@ use {
     serde::de::DeserializeOwned,
     serde_json::from_slice,
 };
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{
+    uint8x16_t, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vreinterpret_u64_u8,
+    vreinterpretq_u16_u8, vshrn_n_u16,
+};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+};
 ```
 # Path: hyperlane/request/src/pool/const.rs
 ```rust
@@ -161276,7 +166859,7 @@ pub(crate) const INVALID_PEM_CERT_ERROR: &str = "Invalid PEM root certificate";
 use super::*;
 pub(crate) static DEFAULT_H1_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 pub(crate) static DEFAULT_H2_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-pub(crate) static CUSTOM_TLS_CONFIG_CACHE: OnceLock<Mutex<CustomTlsConfigMap>> = OnceLock::new();
+pub(crate) static CUSTOM_TLS_CONFIG_CACHE: OnceLock<RwLock<CustomTlsConfigMap>> = OnceLock::new();
 ```
 # Path: hyperlane/request/src/tls/fn.rs
 ```rust
@@ -161325,18 +166908,18 @@ pub(crate) fn resolve_tls_client_config(
         }));
     };
     let key: (u64, bool) = (custom.fingerprint, enable_h2);
-    let cache_lock: &Mutex<CustomTlsConfigMap> =
-        CUSTOM_TLS_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_lock: &RwLock<CustomTlsConfigMap> =
+        CUSTOM_TLS_CONFIG_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     {
-        let cache: MutexGuard<'_, CustomTlsConfigMap> =
-            cache_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache: RwLockReadGuard<'_, CustomTlsConfigMap> =
+            cache_lock.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = cache.get(&key) {
             return Arc::clone(existing);
         }
     }
     let built: Arc<ClientConfig> = build_client_config(custom.store.clone(), enable_h2);
-    let mut cache: MutexGuard<'_, CustomTlsConfigMap> =
-        cache_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache: RwLockWriteGuard<'_, CustomTlsConfigMap> =
+        cache_lock.write().unwrap_or_else(PoisonError::into_inner);
     if cache.len() >= CUSTOM_TLS_CONFIG_CACHE_CAP {
         cache.clear();
     }
@@ -165575,6 +171158,7 @@ pub(crate) const TOO_MANY_INTERIM_RESPONSES: &str = "Too many interim HTTP respo
 pub(crate) const CHUNK_EXTENSION_SEPARATOR: u8 = b';';
 pub(crate) const REQ_SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 pub(crate) const REQ_SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const REQ_SWAR_LF_MASK: u64 = REQ_SWAR_LO_ONES * (b'\n' as u64);
 ```
 # Path: hyperlane/request/src/request/parser/enum.rs
@@ -165686,13 +171270,22 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
         Some(end) => line[..end].trim_ascii_end(),
         None => line,
     };
-    if size_bytes.is_empty() || !size_bytes.iter().all(u8::is_ascii_hexdigit) {
+    if size_bytes.is_empty() {
         return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
     }
-    let size: usize = from_utf8(size_bytes)
-        .ok()
-        .and_then(|value: &str| usize::from_str_radix(value, 16).ok())
-        .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+    let mut size: usize = 0;
+    for &byte in size_bytes {
+        let nibble: usize = match byte {
+            b'0'..=b'9' => usize::from(byte - b'0'),
+            b'a'..=b'f' => usize::from(byte - b'a' + 10),
+            b'A'..=b'F' => usize::from(byte - b'A' + 10),
+            _ => return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest)),
+        };
+        size = size
+            .checked_mul(16)
+            .and_then(|v: usize| v.checked_add(nibble))
+            .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+    }
     if size > MAX_RESPONSE_CHUNK_SIZE {
         return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
     }
@@ -165754,37 +171347,92 @@ pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, Reque
 }
 #[inline(always)]
 fn find_lf_swar(bytes: &[u8]) -> Option<usize> {
-    let len: usize = bytes.len();
-    let mut index: usize = 0;
-    while index + 8 <= len {
-        let word: u64 = u64::from_ne_bytes([
-            bytes[index],
-            bytes[index + 1],
-            bytes[index + 2],
-            bytes[index + 3],
-            bytes[index + 4],
-            bytes[index + 5],
-            bytes[index + 6],
-            bytes[index + 7],
-        ]);
-        let xored: u64 = word ^ REQ_SWAR_LF_MASK;
-        let has_match: u64 = xored.wrapping_sub(REQ_SWAR_LO_ONES) & !xored & REQ_SWAR_HI_BITS;
-        if has_match != 0 {
-            #[cfg(target_endian = "little")]
-            let bit_index: usize = has_match.trailing_zeros() as usize;
-            #[cfg(not(target_endian = "little"))]
-            let bit_index: usize = has_match.leading_zeros() as usize;
-            return Some(index + (bit_index >> 3));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut index: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vlf: uint8x16_t = vdupq_n_u8(b'\n');
+            while index + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(index));
+                let eq: uint8x16_t = vceqq_u8(chunk, vlf);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(index + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                index += 16;
+            }
         }
-        index += 8;
-    }
-    while index < len {
-        if bytes[index] == b'\n' {
-            return Some(index);
+        while index < len {
+            if bytes[index] == b'\n' {
+                return Some(index);
+            }
+            index += 1;
         }
-        index += 1;
+        None
     }
-    None
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut index: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vlf: __m128i = _mm_set1_epi8(b'\n' as i8);
+            while index + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(index).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vlf));
+                if mask != 0 {
+                    return Some(index + (mask.trailing_zeros() as usize));
+                }
+                index += 16;
+            }
+        }
+        while index < len {
+            if bytes[index] == b'\n' {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let len: usize = bytes.len();
+        let mut index: usize = 0;
+        while index + 8 <= len {
+            let word: u64 = u64::from_ne_bytes([
+                bytes[index],
+                bytes[index + 1],
+                bytes[index + 2],
+                bytes[index + 3],
+                bytes[index + 4],
+                bytes[index + 5],
+                bytes[index + 6],
+                bytes[index + 7],
+            ]);
+            let xored: u64 = word ^ REQ_SWAR_LF_MASK;
+            let has_match: u64 = xored.wrapping_sub(REQ_SWAR_LO_ONES) & !xored & REQ_SWAR_HI_BITS;
+            if has_match != 0 {
+                #[cfg(target_endian = "little")]
+                let bit_index: usize = has_match.trailing_zeros() as usize;
+                #[cfg(not(target_endian = "little"))]
+                let bit_index: usize = has_match.leading_zeros() as usize;
+                return Some(index + (bit_index >> 3));
+            }
+            index += 8;
+        }
+        while index < len {
+            if bytes[index] == b'\n' {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
 }
 pub(crate) fn find_double_crlf(data: &[u8], start: usize) -> Option<usize> {
     let len: usize = data.len();
